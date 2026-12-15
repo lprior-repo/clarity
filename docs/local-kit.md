@@ -1,6 +1,6 @@
 # Clarity local planning kit
 
-For private use on x86-64 Linux with glibc 2.34 or newer and libgcc. This development build includes the Clarity CLI and CUE. Local interviews run offline without a provider, Python or a Rust installation.
+For private use on x86-64 Linux with libgcc and a compatible glibc. The minimum glibc depends on the build host. For the Debian 13 build use glibc 2.39 or newer. This development build includes the Clarity CLI and CUE. Local interviews run offline without a provider, Python or a Rust installation.
 
 After extracting the archive, open the `clarity-local` directory.
 
