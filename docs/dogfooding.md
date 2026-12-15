@@ -20,6 +20,8 @@ scripts/clarity-plan --resume SESSION_ID --output ./continued-plan
 
 If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. Scripts using the binary directly should pass `--expected-seq` with the `last_seq` from `--json interview resume`.
 
+If another command has the same database open, the CLI returns `DatabaseAlreadyOpen` with exit code 6. Wait for the command to finish and resume the session. After an interruption, check `interview status SESSION_ID` before retrying. The answer may already have been saved even if the terminal did not display the next question. Never remove the database lock file to force a retry.
+
 The final three prompts ask for testable requirements. For example, a CLI that saves plans might use these statements.
 
 - The CLI shall preserve saved answers across restarts.
@@ -78,3 +80,8 @@ Each checklist contains one role's scope, allowed event IDs, missing evidence an
 Save each independent assessment as a private JSON object with two fields. Use the checklist's `bundle_hash` and a `report` object conforming to `#ReviewerReport` in [the CUE schema](../schemas/reviewer-report.cue). Copy the checklist's `reviewed_event_prefix_hash` into the report. Use category keys from `eligible_event_ids` as claim `gate_id` values. Repeat `--report` for up to six distinct roles. Keep the report files alongside the bundle for later checks. The command reads them locally and writes status JSON to stdout.
 
 The checker returns 4 for pending release review, 5 for an invalid bundle or report and 7 for an unavailable tool. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
+
+
+## Check local recovery
+
+Run `moon run clarity-web:test --updateCache -- --test fjall_recovery` to exercise two writers competing for one sequence, cross-process contention, isolation between database roots and reopening after an abrupt process exit. The tests use temporary databases. Abrupt exit occurs after a successful synchronous write. This covers process loss at that boundary. Power loss, disk failure and interrupted writes before sync require separate testing.

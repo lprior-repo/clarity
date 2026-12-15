@@ -12,7 +12,7 @@
 //! is the canonical storage foundation for `MASTER_DOC.md` event-sourced CLI
 //! sessions.
 
-use std::path::Path;
+use std::{path::Path, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,15 @@ const SESSION_HASH_BYTES: usize = 16;
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum FjallStoreError {
+  #[error("database is already open")]
+  DatabaseAlreadyOpen,
+
+  #[error("event sequence {received} does not follow the current session head")]
+  SequenceConflict { received: u64 },
+
+  #[error("event writer is unavailable after an interrupted append")]
+  WriterUnavailable,
+
   #[error("fjall operation failed: {message}")]
   Fjall { message: String },
 
@@ -31,6 +40,9 @@ pub enum FjallStoreError {
 
 impl From<fjall::Error> for FjallStoreError {
   fn from(error: fjall::Error) -> Self {
+    if matches!(error, fjall::Error::Locked) {
+      return Self::DatabaseAlreadyOpen;
+    }
     Self::Fjall {
       message: error.to_string(),
     }
@@ -53,6 +65,7 @@ pub struct EventEnvelope {
 }
 
 pub struct FjallEventStore {
+  writer: Mutex<()>,
   db: fjall::Database,
   events: fjall::Keyspace,
   snapshots: fjall::Keyspace,
@@ -73,6 +86,7 @@ impl FjallEventStore {
   pub fn open(path: impl AsRef<Path>) -> Result<Self, FjallStoreError> {
     let db = fjall::Database::builder(path.as_ref()).open()?;
     Ok(Self {
+      writer: Mutex::new(()),
       events: open_keyspace(&db, "events")?,
       snapshots: open_keyspace(&db, "snapshots")?,
       locks: open_keyspace(&db, "locks")?,
@@ -88,12 +102,37 @@ impl FjallEventStore {
   ///
   /// # Errors
   ///
-  /// Returns `FjallStoreError` when serialization, batch commit, or fsync fails.
+  /// Rejects stale, skipped and zero sequence numbers. Returns a storage error
+  /// when the head cannot be read, serialized, committed or synced.
   pub fn append_event_sync_all(&self, event: &EventEnvelope) -> Result<(), FjallStoreError> {
     let key = event_key(&event.session_id, event.seq);
     let value = serde_json::to_vec(event).map_err(|error| FjallStoreError::Serialization {
       message: error.to_string(),
     })?;
+    // Fjall excludes other processes. Serialize the head check through SyncAll
+    // for callers sharing this store within one process.
+    let _writer = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    let head = self
+      .events
+      .prefix(session_key_prefix(&event.session_id))
+      .next_back()
+      .map(fjall::Guard::key)
+      .transpose()?;
+    let follows_head = match (head, event.seq.checked_sub(1)) {
+      (None, Some(0)) => true,
+      (Some(previous), Some(seq)) if seq > 0 => {
+        previous.as_ref() == event_key(&event.session_id, seq)
+      }
+      _ => false,
+    };
+    if !follows_head {
+      return Err(FjallStoreError::SequenceConflict {
+        received: event.seq,
+      });
+    }
     let mut batch = self.db.batch();
     batch.insert(&self.events, key, value);
     batch.commit()?;

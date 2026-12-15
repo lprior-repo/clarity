@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod interview;
+use clarity_web::storage::fjall_event_store::FjallStoreError;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -359,8 +360,24 @@ fn open_store(
     message: error.to_string(),
     remediation: Some("fix local data directory permissions"),
   })?;
-  FjallEventStore::open(&db_root)
-    .map_err(|error| storage_failure(command, session_id, error.to_string()))
+  FjallEventStore::open(&db_root).map_err(|error| match error {
+    FjallStoreError::DatabaseAlreadyOpen => CliFailure {
+      command,
+      session_id,
+      state: None,
+      last_seq: 0,
+      exit_code: 6,
+      error_code: "DatabaseAlreadyOpen",
+      message: format!(
+        "Another process has the Clarity database open at {}",
+        db_root.display()
+      ),
+      remediation: Some(
+        "Wait for the other command to finish, then check interview status before retrying.",
+      ),
+    },
+    other => storage_failure(command, session_id, other.to_string()),
+  })
 }
 
 fn default_db_root() -> Result<PathBuf, String> {
