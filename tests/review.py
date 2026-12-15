@@ -79,6 +79,7 @@ with tempfile.TemporaryDirectory() as tmp:
     terminal = dict(multi, unrecoverable=True, required_questions=[])
     assert submit(dict(failed, confidence=0.74, blocking_findings=[terminal])) == "unrecoverable"
     assert review("--report", source)["reviewers"]["wardley"]["confidence"] == 0.74
+    assert review("--report", source)["reviewers"]["wardley"]["low_confidence"] is True
     unsupported = dict(terminal, evidence_event_ids=[req_id])
     assert submit(dict(failed, confidence=0.74, blocking_findings=[unsupported])) == "invalid_evidence"
     assert submit(dict(failed, required_questions=["What alternative was considered?"])) == "repair_requested"

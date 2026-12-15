@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+MIN_CONFIDENCE = 0.75
 HERE = Path(__file__).resolve().parent
 SCHEMA = HERE.parent / "schemas/reviewer-report.cue"
 ARTIFACTS = ("kirk.json", "spec.json", "assessment.json", "bead.json")
@@ -148,7 +149,7 @@ def check_report(report, evidence):
         return "repair_requested" if any(q.strip() for q in questions) else "invalid_failure"
     if report["blocking_findings"] or report["required_questions"] or report["required_gate_rechecks"]:
         return "repair_requested"
-    if report["confidence"] < 0.75:
+    if report["confidence"] < MIN_CONFIDENCE:
         return "low_confidence"
     if covered != set(evidence):
         return "missing_categories"
@@ -177,6 +178,7 @@ def apply_report(path, result, stage, seen):
     slot = result["reviewers"][role]
     slot["report_hash"] = digest(raw)
     slot["confidence"] = report["confidence"]
+    slot["low_confidence"] = report["confidence"] < MIN_CONFIDENCE
     if (envelope["bundle_hash"] != result["bundle_hash"]
             or report["reviewed_event_prefix_hash"] != result["event_prefix_hash"]):
         slot["status"] = "stale"

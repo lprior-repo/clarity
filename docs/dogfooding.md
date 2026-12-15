@@ -99,7 +99,7 @@ Each checklist contains one role's scope, allowed event IDs, missing evidence an
 
 Save each independent assessment as a private JSON object with two fields. Use the checklist's `bundle_hash` and a `report` object conforming to `#ReviewerReport` in [the CUE schema](../schemas/reviewer-report.cue). Copy the checklist's `reviewed_event_prefix_hash` into the report. Use category keys from `eligible_event_ids` as claim `gate_id` values. Repeat `--report` for up to six distinct roles. Keep the report files alongside the bundle for later checks. The command reads them locally and writes status JSON to stdout.
 
-Supply all required lists explicitly, even when empty. Cite at least one eligible event per category and keep all citations within the combined eligible events. Low confidence and unrecoverable findings can both apply.
+Supply all required lists explicitly, even when empty. Cite at least one eligible event per category and keep all citations within the combined eligible events. The `low_confidence` flag records confidence below 0.75 even when the status is `unrecoverable`.
 
 The checker returns 4 for pending release review, 5 for an invalid bundle or report and 7 for an unavailable tool. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
 
