@@ -83,7 +83,7 @@ fn historical_assessment_scores_round_trip_byte_for_byte() -> Result<()> {
 
 #[tokio::test]
 async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
-  use std::{os::unix::process::ExitStatusExt, time::Duration};
+  use std::time::Duration;
   use tokio::{
     io::{AsyncBufReadExt, BufReader},
     time::timeout,
@@ -99,6 +99,8 @@ async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .spawn()?;
+  // Child::wait closes attached stdin. Keep the pipe open so EOF cannot race SIGINT.
+  let input = child.stdin.take().context("stdin")?;
   let mut lines = BufReader::new(child.stdout.take().context("stdout")?).lines();
   let first = timeout(Duration::from_secs(15), lines.next_line()).await??;
   assert!(first.is_some_and(|line| line.starts_with("Resume with ")));
@@ -106,10 +108,8 @@ async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
     rustix::process::Pid::from_raw(i32::try_from(child.id().context("child")?)?).context("pid")?;
   rustix::process::kill_process(pid, rustix::process::Signal::INT)?;
   let status = timeout(Duration::from_secs(5), child.wait()).await??;
-  assert!(
-    status.signal() == Some(2) || status.code() == Some(130),
-    "{status}"
-  );
+  drop(input);
+  assert_eq!(status.code(), Some(130));
   assert!(!output.try_exists()?);
   Ok(())
 }
