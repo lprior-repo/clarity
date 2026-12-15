@@ -9,7 +9,7 @@ sha256sum -c SHA256SUMS
 ./clarity plan --output "$HOME/my-first-plan"
 ```
 
-Choose a new output directory. Each of the 17 prompts accepts a single line. Enter `/pause` to save your place. If you close the terminal, use the saved session ID to continue.
+Choose a new output directory under an existing parent. Each of the 17 prompts accepts a single line. Enter `/pause` to save your place. If you close the terminal, use the saved session ID to continue.
 
 ```sh
 ./clarity sessions list

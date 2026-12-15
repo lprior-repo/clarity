@@ -368,24 +368,32 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
 
 pub fn list(limit: usize, after: Option<&str>) -> Output {
   const CMD: &str = "sessions list";
-  let (heads, next) = open_store(CMD, None)?
-    .session_page(limit, after)
-    .map_err(|e| {
-      if matches!(e, super::FjallStoreError::InvalidPage) {
-        let mut err = failure(
-          CMD,
-          "",
-          2,
-          "InvalidPage",
-          "Choose a limit from 1 to 1000 and a cursor returned by sessions list.",
-        );
-        err.session_id = None;
-        err.remediation = None;
-        err
-      } else {
-        storage_failure(CMD, None, e.to_string())
-      }
-    })?;
+  let store = open_store(CMD, None)?;
+  let page = if after.is_some_and(|token| {
+    !token
+      .split_once("/clarity-")
+      .is_some_and(|(_, id)| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
+  }) {
+    Err(super::FjallStoreError::InvalidPage)
+  } else {
+    store.session_page(limit, after)
+  };
+  let (heads, next) = page.map_err(|e| {
+    if matches!(e, super::FjallStoreError::InvalidPage) {
+      let mut err = failure(
+        CMD,
+        "",
+        2,
+        "InvalidPage",
+        "Choose a limit from 1 to 1000 and a cursor returned by sessions list.",
+      );
+      err.session_id = None;
+      err.remediation = None;
+      err
+    } else {
+      storage_failure(CMD, None, e.to_string())
+    }
+  })?;
   let rows:Vec<_>=heads.iter().map(|e|json!({"session_id":e.session_id,"state":state_after_event(&e.event_type),"last_seq":e.seq,"updated_at":e.created_at})).collect();
   let mut human = heads
     .iter()

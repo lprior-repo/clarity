@@ -141,6 +141,46 @@ async fn preserve_conditions_and_defer_unknown_fixtures_and_access() -> Result<(
   }
   vet(root, &bead, "#ClarityEnhancedBead", false).await?;
   bead["contracts"]["preconditions"]["auth_required"] = json!(true);
+  vet(root, &bead, "#ValidBead", false).await?;
+  vet(root, &bead, "#ClarityEnhancedBead", false).await?;
+  bead["clarifications"]["open_clarifications"] = json!([]);
   vet(root, &bead, "#ClarityEnhancedBead", true).await?;
   vet(root, &bead, "#ValidBead", true).await
+}
+
+#[tokio::test]
+async fn each_ears_list_is_required_independently() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let base = draft(tmp.path()).await?;
+  for mask in 0..8 {
+    let mut bead = base.clone();
+    for (bit, key) in [(1, "ubiquitous"), (2, "event_driven"), (4, "unwanted")] {
+      if mask & bit != 0 {
+        bead["ears_requirements"][key] = json!([]);
+      }
+    }
+    vet(tmp.path(), &bead, "#ClarityEnhancedBead", mask == 0).await?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn resolved_fixtures_are_nonblank() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let mut bead = draft(tmp.path()).await?;
+  bead["contracts"]["preconditions"]["auth_required"] = json!(true);
+  bead["clarifications"]["clarification_status"] = json!("RESOLVED");
+  bead["clarifications"]["open_clarifications"] = json!([]);
+  for key in ["happy_paths", "error_paths"] {
+    bead["acceptance_tests"][key][0]["real_input"] = json!("fixture");
+  }
+  vet(tmp.path(), &bead, "#ValidBead", true).await?;
+  for key in ["happy_paths", "error_paths"] {
+    for blank in ["", " \t\n", "\u{a0}"] {
+      let mut invalid_fixture = bead.clone();
+      invalid_fixture["acceptance_tests"][key][0]["real_input"] = json!(blank);
+      vet(tmp.path(), &invalid_fixture, "#ValidBead", false).await?;
+    }
+  }
+  Ok(())
 }

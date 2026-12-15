@@ -466,8 +466,21 @@ async fn verify_pages(db: &Workspace<'_>) -> Result<()> {
   }
   assert_eq!(paged, rows);
   db.run(&["sessions", "list", "--limit", "0"], "", 2).await?;
-  db.run(&["sessions", "list", "--after", "invalid"], "", 2)
-    .await?;
+  for cursor in [
+    "invalid",
+    "/",
+    "garbage/foo",
+    "2026-02-30T00:00:00Z/clarity-00000000-0000-4000-8000-000000000000",
+    "2026-02-01T00:00:00Z/clarity-wrong",
+    "2026-01-01T00:00:00Z/",
+    "2026-01-01T00:00:00Z/not-a-session",
+    "2026-01-01T00:00:00Z/id/extra",
+  ] {
+    let error = db
+      .run(&["sessions", "list", "--after", cursor], "", 2)
+      .await?;
+    assert_eq!(field(&error, "/error/error_code")?, "InvalidPage");
+  }
   Ok(())
 }
 

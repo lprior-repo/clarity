@@ -106,7 +106,9 @@ import "strings"
 	}]
 
 	// Validation: No open questions allowed for implementation
-	_ready_for_implementation: clarification_status == "RESOLVED"
+	if clarification_status == "RESOLVED" {
+		open_clarifications?: []
+	}
 }
 
 // ============================================================================
@@ -115,11 +117,11 @@ import "strings"
 
 #EarsRequirements: {
 	// Pattern 1: Universal truths (always true)
-	ubiquitous: [...#UbiquitousRequirement]
+	ubiquitous: [...#UbiquitousRequirement] & [_, ...]
 	ubiquitous_actors?: [...string]
 
 	// Pattern 2: Trigger-response pairs
-	event_driven: [...#EventDrivenRequirement]
+	event_driven: [...#EventDrivenRequirement] & [_, ...]
 
 	// Pattern 3: Behavior during states
 	state_driven?: [...#StateDrivenRequirement]
@@ -128,13 +130,10 @@ import "strings"
 	optional?: [...#OptionalRequirement]
 
 	// Pattern 5: Things that must NEVER happen
-	unwanted: [...#UnwantedRequirement]  // Required - inversion thinking
+	unwanted: [...#UnwantedRequirement] & [_, ...]  // Required - inversion thinking
 
 	// Pattern 6: State + Event combinations
 	complex?: [...#ComplexRequirement]
-
-	// Validation: Must have at least ubiquitous and event_driven
-	_valid: len(ubiquitous) > 0 & len(event_driven) > 0 & len(unwanted) > 0
 }
 
 #UbiquitousRequirement: string & =~"^THE SYSTEM SHALL .+"
@@ -603,9 +602,11 @@ import "strings"
 // ============================================================================
 
 // A bead is only valid if it passes ALL quality gates
+#Fixture: string & =~"[^\\s\\p{Z}\\x{0085}\\x{000B}]"
+
 #ConcreteTests: {
-	happy_paths: [...{real_input: string, ...}]
-	error_paths: [...{real_input: string, ...}]
+	happy_paths: [...{real_input: #Fixture, ...}]
+	error_paths: [...{real_input: #Fixture, ...}]
 	...
 }
 

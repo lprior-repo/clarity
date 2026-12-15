@@ -91,19 +91,19 @@ struct Slot {
 #[derive(Serialize)]
 struct Submission {
   report_hash: String,
-  confidence: f64,
+  confidence: Box<serde_json::value::RawValue>,
   low_confidence: bool,
 }
 
 #[derive(Serialize)]
 struct Summary {
-  session_id: String,
-  event_prefix_hash: String,
   bundle_hash: String,
+  event_prefix_hash: String,
   hashes: BTreeMap<&'static str, String>,
+  notice: &'static str,
   release_ready: bool,
   reviewers: BTreeMap<&'static str, Slot>,
-  notice: &'static str,
+  session_id: String,
 }
 
 fn read_file(path: &Path, limit: u64, error: Error) -> Result<Vec<u8>> {
@@ -231,6 +231,25 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
   })
 }
 
+async fn validate_report(stage: &Path, candidate: &Path) -> Result<bool> {
+  let mut cmd = Command::new("cue");
+  cmd
+    .arg("export")
+    .arg(stage.join(SCHEMA_FILE))
+    .arg(candidate)
+    .args(["-d", "#ReviewerReport", "-e", "confidence < 0.75"])
+    .kill_on_drop(true)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+  let output = timeout(Duration::from_secs(15), cmd.output())
+    .await
+    .map_err(|_| Error::ReviewUnavailable)??;
+  if !output.status.success() {
+    return Err(Error::InvalidReport);
+  }
+  Ok(serde_json::from_slice(&output.stdout)?)
+}
+
 async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Result<()> {
   let raw = read_file(path, REPORT_LIMIT, Error::InvalidReport)?;
   // Typed deserialization rejects duplicate keys and missing lists, including
@@ -241,16 +260,8 @@ async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Resul
   } = serde_json::from_slice(&raw).map_err(|_| Error::InvalidReport)?;
   let candidate = stage.join("report.json");
   fs::write(&candidate, serde_json::to_vec(&report)?)?;
-  run(
-    Command::new("cue")
-      .arg("vet")
-      .arg(stage.join(SCHEMA_FILE))
-      .arg(candidate)
-      .args(["-d", "#ReviewerReport", "-c"]),
-    15,
-    Error::InvalidReport,
-  )
-  .await?;
+  // Evaluate the original decimal in CUE. An f64 conversion can change a verdict.
+  let low_confidence = validate_report(stage, &candidate).await?;
   let slot = summary
     .reviewers
     .get_mut(report.reviewer.as_str())
@@ -258,18 +269,18 @@ async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Resul
   if slot.submission.is_some() {
     return Err(Error::DuplicateReviewer);
   }
-  slot.submission = Some(Submission {
-    report_hash: digest(&raw),
-    confidence: report.confidence,
-    low_confidence: report.low_confidence(),
-  });
   slot.status = if bundle_hash == summary.bundle_hash
     && report.reviewed_event_prefix_hash == summary.event_prefix_hash
   {
-    report.check(&slot.evidence)
+    report.check(&slot.evidence, low_confidence)
   } else {
     "stale"
   };
+  slot.submission = Some(Submission {
+    report_hash: digest(&raw),
+    confidence: report.confidence,
+    low_confidence,
+  });
   Ok(())
 }
 
@@ -318,7 +329,7 @@ fn prepare(destination: &Path, summary: &Summary) -> Result<()> {
   Ok(())
 }
 
-async fn review(args: Args) -> Result<Value> {
+async fn review(args: Args) -> Result<String> {
   if args.report.len() > ROLES.len() {
     return Err(Error::TooManyReports);
   }
@@ -332,7 +343,7 @@ async fn review(args: Args) -> Result<Value> {
   if let Some(destination) = args.prepare {
     prepare(&destination, &result)?;
   }
-  Ok(serde_json::to_value(result)?)
+  Ok(serde_json::to_string_pretty(&result)?)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -345,10 +356,13 @@ async fn main() -> ExitCode {
       } else {
         5
       };
-      (code, json!({"error":error,"release_ready":false}))
+      (
+        code,
+        format!("{:#}", json!({"error":error,"release_ready":false})),
+      )
     }
   };
-  if writeln!(io::stdout().lock(), "{output:#}").is_err() {
+  if writeln!(io::stdout().lock(), "{output}").is_err() {
     return ExitCode::from(7);
   }
   ExitCode::from(code)

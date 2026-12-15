@@ -21,7 +21,7 @@ pub struct Report {
   pass_claims: Vec<PassClaim>,
   required_questions: Vec<String>,
   required_gate_rechecks: Vec<String>,
-  pub confidence: f64,
+  pub confidence: Box<serde_json::value::RawValue>,
   pub reviewed_event_prefix_hash: String,
 }
 
@@ -88,10 +88,6 @@ impl Blocker {
 }
 
 impl Report {
-  pub fn low_confidence(&self) -> bool {
-    self.confidence < 0.75
-  }
-
   fn valid_citations(&self, evidence: &Evidence) -> bool {
     let eligible = evidence.values().flatten().collect();
     self
@@ -126,7 +122,7 @@ impl Report {
     }
   }
 
-  pub fn check(&self, evidence: &Evidence) -> &'static str {
+  pub fn check(&self, evidence: &Evidence, low_confidence: bool) -> &'static str {
     if !self.valid_citations(evidence) {
       return "invalid_evidence";
     }
@@ -139,7 +135,7 @@ impl Report {
     {
       return "repair_requested";
     }
-    if self.low_confidence() {
+    if low_confidence {
       return "low_confidence";
     }
     if !evidence
@@ -156,11 +152,11 @@ impl Report {
 mod tests {
   use super::*;
 
-  fn report() -> Report {
-    Report {
+  fn report() -> serde_json::Result<Report> {
+    Ok(Report {
       reviewer: "wardley".into(),
       verdict: Verdict::Pass,
-      confidence: 0.75,
+      confidence: serde_json::value::to_raw_value(&0.75)?,
       reviewed_event_prefix_hash: String::new(),
       warnings: vec![],
       blocking_findings: vec![],
@@ -173,7 +169,7 @@ mod tests {
           evidence_event_ids: vec![gate.into()],
         })
         .to_vec(),
-    }
+    })
   }
 
   fn evidence() -> Evidence {
@@ -181,24 +177,22 @@ mod tests {
   }
 
   #[test]
-  fn structural_checks_require_valid_category_coverage() {
-    let mut r = report();
-    assert_eq!(r.check(&evidence()), "evidence_checked");
-    r.confidence = 0.74;
-    assert_eq!(r.check(&evidence()), "low_confidence");
-    r.confidence = 1.0;
+  fn structural_checks_require_valid_category_coverage() -> serde_json::Result<()> {
+    let mut r = report()?;
+    assert_eq!(r.check(&evidence(), false), "evidence_checked");
+    assert_eq!(r.check(&evidence(), true), "low_confidence");
     r.pass_claims.truncate(1);
-    assert_eq!(r.check(&evidence()), "missing_categories");
+    assert_eq!(r.check(&evidence(), false), "missing_categories");
     if let Some(first) = r.pass_claims.first_mut() {
       first.evidence_event_ids.push("a".into());
     }
-    assert_eq!(r.check(&evidence()), "invalid_evidence");
+    assert_eq!(r.check(&evidence(), false), "invalid_evidence");
+    Ok(())
   }
 
   #[test]
-  fn multiple_gates_and_low_confidence_preserve_evidenced_blockers() {
-    let mut r = report();
-    r.confidence = 0.4;
+  fn multiple_gates_and_low_confidence_preserve_evidenced_blockers() -> serde_json::Result<()> {
+    let mut r = report()?;
     r.verdict = Verdict::Fail;
     r.pass_claims.clear();
     r.blocking_findings.push(Blocker {
@@ -209,11 +203,12 @@ mod tests {
       unrecoverable: true,
       finding_id: "gap".into(),
     });
-    assert_eq!(r.check(&evidence()), "unrecoverable");
+    assert_eq!(r.check(&evidence(), true), "unrecoverable");
     if let Some(f) = r.blocking_findings.first_mut() {
       f.evidence_event_ids.truncate(1);
     }
-    assert_eq!(r.check(&evidence()), "invalid_evidence");
+    assert_eq!(r.check(&evidence(), false), "invalid_evidence");
+    Ok(())
   }
 
   #[test]

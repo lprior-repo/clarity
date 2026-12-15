@@ -113,3 +113,22 @@ async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
   assert!(!output.try_exists()?);
   Ok(())
 }
+
+#[test]
+fn invalid_output_parent_fails_before_opening_a_session() -> Result<()> {
+  let root = tempfile::tempdir()?;
+  fs::write(root.path().join("file"), "unchanged")?;
+  for name in ["missing", "file"] {
+    let db = root.path().join("db");
+    let out = Command::new(PLAN)
+      .arg("--output")
+      .arg(root.path().join(name).join("draft"))
+      .env("CLARITY_FJALL_ROOT", &db)
+      .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
+      .output()?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8(out.stderr)?.contains("parent"));
+    assert!(!db.try_exists()?);
+  }
+  Ok(())
+}

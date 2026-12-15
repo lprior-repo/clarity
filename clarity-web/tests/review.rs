@@ -382,3 +382,30 @@ async fn multi_category_findings_require_relevant_distinct_evidence() -> Result<
     .await?;
   Ok(())
 }
+
+#[tokio::test]
+async fn confidence_does_not_round_across_report_boundaries() -> Result<()> {
+  let session = Interview::create().await?;
+  session.write_report(&session.pass()?, at(&session.initial, "/bundle_hash")?)?;
+  let raw = fs::read_to_string(&session.source)?;
+  for (number, status) in [
+    ("0.74999999999999999", "low_confidence"),
+    ("7.5e-1", "evidence_checked"),
+    ("1.0000000000000001", "InvalidReport"),
+    ("-1e-400", "InvalidReport"),
+  ] {
+    let exact = raw.replace("\"confidence\":0.9", &format!("\"confidence\":{number}"));
+    fs::write(&session.source, exact)?;
+    let invalid = status == "InvalidReport";
+    let result = session
+      .review(&["--report"], if invalid { 5 } else { 4 })
+      .await?;
+    let pointer = if invalid {
+      "/error"
+    } else {
+      "/reviewers/wardley/status"
+    };
+    assert_eq!(at(&result, pointer)?, status, "{number}");
+  }
+  Ok(())
+}

@@ -180,6 +180,14 @@ fn revise(cli: &Runner, state: &State, number: usize) -> Result<State, Failure> 
 fn run(cli: &Runner, args: &Args) -> Result<(), Failure> {
   let output = args.output.as_ref().map(std::path::absolute).transpose()?;
   if output
+    .as_deref()
+    .and_then(Path::parent)
+    .is_some_and(|parent| !parent.is_dir())
+  {
+    eprintln!("Choose an output path with an existing parent directory.");
+    return Err(Failure::Child(2));
+  }
+  if output
     .as_ref()
     .is_some_and(|p| p.symlink_metadata().is_ok())
   {

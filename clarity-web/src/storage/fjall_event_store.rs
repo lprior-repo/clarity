@@ -20,6 +20,20 @@ use thiserror::Error;
 
 const SESSION_HASH_BYTES: usize = 16;
 
+fn valid_cursor(cursor: &str) -> bool {
+  let Some((stamp, id)) = cursor.split_once('/') else {
+    return false;
+  };
+  cursor.len() <= 512
+    && !id.is_empty()
+    && !id.contains('/')
+    && !id.chars().any(char::is_whitespace)
+    && chrono::DateTime::parse_from_rfc3339(stamp).is_ok_and(|instant| {
+      instant.offset().local_minus_utc() == 0
+        && instant.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, stamp.ends_with('Z')) == stamp
+    })
+}
+
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum FjallStoreError {
   #[error("commit outcome unknown for sequence {attempted} after {previous}: {message}")]
@@ -203,7 +217,7 @@ impl FjallEventStore {
     limit: usize,
     after: Option<&str>,
   ) -> Result<(Vec<EventEnvelope>, Option<String>), FjallStoreError> {
-    if !(1..=1000).contains(&limit) || after.is_some_and(|s| s.len() > 512 || !s.contains('/')) {
+    if !(1..=1000).contains(&limit) || after.is_some_and(|s| !valid_cursor(s)) {
       return Err(FjallStoreError::InvalidPage);
     }
     // Keys group each session by hash, then sequence. Walking backwards selects

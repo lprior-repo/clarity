@@ -7,7 +7,7 @@ moon run clarity-web:build --updateCache
 scripts/clarity-plan --profile rust-cli --output ./my-first-plan
 ```
 
-Use a new directory for each draft. Omit `--output` to print the draft in the terminal without running CUE. All profiles currently share the same 17 prompts. A profile labels the draft. It does not tailor the questions yet.
+Choose a new directory under an existing parent for each draft. Omit `--output` to print the draft in the terminal without running CUE. All profiles currently share the same 17 prompts. A profile labels the draft. It does not tailor the questions yet.
 
 ## During the interview
 
@@ -20,7 +20,7 @@ scripts/clarity-plan --resume SESSION_ID --output ./continued-plan
 
 The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, unexpected end of input exits 1 and Ctrl-C exits 130. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
 
-Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the returned `next_cursor` to `--after` for the next page.
+Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the returned `next_cursor` unchanged to `--after` for the next page. A malformed cursor returns `InvalidPage` and exit code 2.
 
 If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. Scripts using the binary directly must pass `--expected-seq` with the `last_seq` from `--json interview resume`.
 
@@ -69,7 +69,7 @@ Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change
 
 The task maps one scenario to success and failure tests, research questions, implementation steps and verification checkpoints. Its source event IDs connect the proposal to the interview. The ID is stable for the same session, task, schema and payload.
 
-The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires concrete values. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. No issue is sent to an external tracker.
+The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires a confirmed access decision, nonblank fixtures for both paths and no open clarifications. Each of the three required EARS lists must contain at least one requirement. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. No issue is sent to an external tracker.
 
 ## Verify locally
 
@@ -102,7 +102,7 @@ Each checklist contains one role's scope, allowed event IDs, missing evidence an
 
 Save each independent assessment as a private JSON object with two fields. Use the checklist's `bundle_hash` and a `report` object conforming to `#ReviewerReport` in [the CUE schema](../schemas/reviewer-report.cue). Copy the checklist's `reviewed_event_prefix_hash` into the report. Use category keys from `eligible_event_ids` as claim `gate_id` values. Repeat `--report` for up to six distinct roles. Keep the report files alongside the bundle for later checks. The command reads them locally and writes status JSON to stdout.
 
-Supply all required lists explicitly, even when empty. Cite at least one eligible event per category and keep all citations within the combined eligible events. The `low_confidence` flag records confidence below 0.75 even when the status is `unrecoverable`.
+Supply all required lists explicitly, even when empty. Cite at least one eligible event per category and keep all citations within the combined eligible events. CUE compares the submitted decimal directly. The `low_confidence` flag records confidence below 0.75 even when the status is `unrecoverable`.
 
 The checker returns 4 for pending release review, 5 for an invalid bundle or report and 7 for an unavailable tool. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
 
