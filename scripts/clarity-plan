@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Guide one private local interview, with a saved checkpoint after each answer."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = os.environ.get("CLARITY_BIN", ROOT / "target/debug/clarity-web")
+
+
+def command(*args, answer=None):
+    result = subprocess.run([CLI, "--json", *args], input=answer, text=True,
+                            capture_output=True, timeout=30, check=False)
+    if result.returncode:
+        try:
+            error = json.loads(result.stderr)["error"]
+        except (KeyError, ValueError):
+            sys.exit(result.stderr)
+        print(error["message"], file=sys.stderr)
+        if error["error_code"] == "InvalidAnswer":
+            return None
+        sys.exit(result.returncode)
+    return json.loads(result.stdout)
+
+
+def save_draft(sid, destination):
+    draft = command("spec", "compile", sid)["data"]
+    with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+        for name, schema, definition in (("kirk", "kirk", "#KirkContract16"),
+                                         ("spec", "clarity-spec", "#ClaritySpec")):
+            path = Path(stage) / f"{name}.json"
+            path.write_text(json.dumps(draft[name], indent=2) + "\n", encoding="utf-8")
+            subprocess.run(["cue", "vet", ROOT / "schemas" / f"{schema}.cue",
+                            path, "-d", definition, "-c"], check=True, timeout=30)
+        destination.mkdir(mode=0o700)
+        for path in Path(stage).iterdir():
+            path.rename(destination / path.name)
+    print(f"Private draft saved in {destination}. Both CUE schemas passed. Review pending.")
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--profile", default="rust-cli")
+    group.add_argument("--resume", metavar="SESSION_ID")
+    parser.add_argument("--output", type=Path, metavar="NEW_DIRECTORY",
+                        help="validate and save private JSON drafts with CUE instead of printing them")
+    args = parser.parse_args()
+    if args.output and args.output.exists():
+        parser.error("Choose a new output directory to preserve existing files.")
+    state = (command("interview", "resume", args.resume) if args.resume
+             else command("interview", "start", "--profile", args.profile))
+    sid = state["session_id"]
+    print(f"Resume with clarity-plan --resume {sid}")
+    print("Answers are stored locally in plaintext. Omit secrets. Type /pause to stop.")
+    while state["data"]["question"]:
+        counts = state["data"]["question_counts"]
+        print(f"\n{counts['answered'] + 1}/{counts['total']}  {state['data']['question']}")
+        try:
+            line = input("> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if line.strip() == "/pause":
+            return
+        state = command("interview", "answer", sid, "--expected-seq",
+                        str(state["last_seq"]), answer=line) or state
+    if args.output:
+        save_draft(sid, args.output)
+        return
+    subprocess.run([CLI, "spec", "compile", sid], check=True, timeout=30)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

@@ -1,10 +1,3 @@
-# Moon toolchain configuration
-# This file defines the toolchain used for the project
-
-# Rust toolchain
-rust:
-  version: "1.80.0"
-  components:
-    - rustfmt
-    - clippy
-    - llvm-tools
+# The Rust tasks in tasks/rust.yml use the system toolchain.
+# Fjall 3 requires Rust 1.90 or newer. Install rustfmt and clippy for :quick.
+{}

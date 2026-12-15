@@ -66,96 +66,24 @@ fn test_connection_refused_to_nonexistent_server() {
   }
 }
 
-#[test]
-fn test_connection_timeout_to_unroutable_ip() {
-  // Test connection timeout to an unroutable IP (using a reserved IP that won't respond)
+#[tokio::test]
+async fn test_timeout_on_unresponsive_server() -> Result<(), Box<dyn std::error::Error>> {
+  // A queued connection completes the handshake but never receives HTTP headers.
+  let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
   let provider = OpenCodeProvider::new(
-    "http://192.0.2.1:9999".to_string(), // TEST-NET-1, reserved for documentation
+    format!("http://{}", listener.local_addr()?),
     "test-session-timeout".to_string(),
+  )?;
+  let result = tokio::time::timeout(
+    Duration::from_secs(35),
+    provider.extract_fields("test input", &create_test_context()),
   )
-  .expect("provider should be created");
-
-  let rt = tokio::runtime::Runtime::new().expect("runtime should be created");
-
-  // The operation should timeout within 30 seconds (DEFAULT_TIMEOUT_SECS)
-  let start = std::time::Instant::now();
-  let result = rt.block_on(provider.extract_fields("test input", &create_test_context()));
-  let elapsed = start.elapsed();
-
-  println!("Timeout test completed in: {elapsed:?}");
-
-  // Should timeout and return an error, not hang indefinitely
-  // The timeout is 30 seconds, but connection might fail faster
+  .await?;
   assert!(
-    elapsed < Duration::from_secs(35),
-    "Should timeout within 35 seconds, took {elapsed:?}"
+    matches!(result, Err(ExtractionError::Timeout { timeout_ms: 30_000 })),
+    "{result:?}"
   );
-
-  match result {
-    Err(ExtractionError::Timeout { timeout_ms }) => {
-      println!("Got timeout error with timeout_ms: {timeout_ms}");
-      assert_eq!(
-        timeout_ms, 30000,
-        "Timeout should match DEFAULT_TIMEOUT_SECS (30s)"
-      );
-    }
-    Err(ExtractionError::NetworkError(msg)) => {
-      // Network errors are also acceptable (might fail before timeout)
-      println!("Got network error instead of timeout (acceptable): {msg}");
-    }
-    Err(other) => {
-      panic!("Expected Timeout or NetworkError, got: {other:?}");
-    }
-    Ok(_) => {
-      panic!("Should not succeed with unroutable IP");
-    }
-  }
-}
-
-#[test]
-fn test_invalid_hostname() {
-  // Test with an invalid hostname that DNS cannot resolve
-  let provider = OpenCodeProvider::new(
-    "http://this-domain-definitely-does-not-exist-12345.invalid".to_string(),
-    "test-session-invalid-host".to_string(),
-  )
-  .expect("provider should be created");
-
-  let rt = tokio::runtime::Runtime::new().expect("runtime should be created");
-
-  let start = std::time::Instant::now();
-  let result = rt.block_on(provider.extract_fields("test input", &create_test_context()));
-  let elapsed = start.elapsed();
-
-  println!("Invalid hostname test completed in: {elapsed:?}");
-
-  // Should fail quickly with DNS error
-  assert!(
-    elapsed < Duration::from_secs(10),
-    "DNS failure should be fast, took {elapsed:?}"
-  );
-
-  match result {
-    Err(ExtractionError::NetworkError(msg)) => {
-      println!("DNS resolution error: {msg}");
-      // DNS errors often mention "dns", "resolve", or "name"
-      let msg_lower = msg.to_lowercase();
-      assert!(
-        msg_lower.contains("dns")
-          || msg_lower.contains("resolve")
-          || msg_lower.contains("name")
-          || msg_lower.contains("connection")
-          || msg_lower.contains("connect"),
-        "Error should indicate DNS/resolution issue, got: {msg}"
-      );
-    }
-    Err(other) => {
-      panic!("Expected NetworkError for DNS failure, got: {other:?}");
-    }
-    Ok(_) => {
-      panic!("Should not succeed with invalid hostname");
-    }
-  }
+  Ok(())
 }
 
 #[test]

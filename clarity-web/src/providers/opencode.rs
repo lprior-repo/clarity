@@ -588,6 +588,42 @@ mod tests {
   use super::*;
   use serde_json::json;
 
+  // Inject a resolver here so the DNS test cannot turn into a proxy HTTP response.
+  struct MissingHost;
+
+  impl reqwest::dns::Resolve for MissingHost {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+      assert_eq!(name.as_str(), "missing.invalid");
+      Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()) })
+    }
+  }
+
+  #[tokio::test]
+  async fn test_invalid_hostname() -> Result<(), Box<dyn std::error::Error>> {
+    let mut provider = OpenCodeProvider::new("http://missing.invalid".into(), "dns-test".into())?;
+    provider.client = Client::builder()
+      .no_proxy()
+      .dns_resolver(std::sync::Arc::new(MissingHost))
+      .build()?;
+    let context = ExtractionContext {
+      document_type: None,
+      locale: None,
+      schema: None,
+      extra: json!({}),
+    };
+    let result = tokio::time::timeout(
+      std::time::Duration::from_secs(10),
+      provider.extract_fields("test input", &context),
+    )
+    .await?;
+    assert!(
+      matches!(result, Err(ExtractionError::NetworkError(ref message))
+      if message.contains("Failed to connect") && message.contains("missing.invalid")),
+      "{result:?}"
+    );
+    Ok(())
+  }
+
   #[test]
   fn test_new_provider() {
     let provider = OpenCodeProvider::new(

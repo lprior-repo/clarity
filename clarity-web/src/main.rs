@@ -10,6 +10,7 @@
 #![allow(clippy::result_large_err)]
 #![forbid(unsafe_code)]
 
+mod interview;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -63,6 +64,12 @@ enum InterviewCommand {
     #[arg(long)]
     profile: RustProfile,
   },
+  /// Read one answer from stdin. Finish a line with Enter.
+  Answer {
+    session_id: String,
+    #[arg(long)]
+    expected_seq: Option<u64>,
+  },
   Resume {
     session_id: String,
   },
@@ -81,7 +88,12 @@ enum InterviewCommand {
 
 #[derive(Subcommand)]
 enum GatesCommand {
-  Run { session_id: String },
+  Run {
+    session_id: String,
+    /// Only check interview coverage. Never certifies release readiness.
+    #[arg(long)]
+    draft: bool,
+  },
 }
 
 #[derive(Subcommand)]
@@ -175,34 +187,26 @@ fn run_cli(cli: Cli) -> Result<CliOutput, CliFailure> {
 fn run_interview(command: InterviewCommand) -> Result<CliOutput, CliFailure> {
   match command {
     InterviewCommand::Start { profile } => start_interview(profile),
+    InterviewCommand::Answer {
+      session_id,
+      expected_seq,
+    } => interview::answer(&session_id, expected_seq),
     InterviewCommand::Resume { session_id } => summarize_session("interview resume", &session_id),
     InterviewCommand::Status { session_id } => summarize_session("interview status", &session_id),
-    InterviewCommand::Export { session_id, raw } => export_not_ready(&session_id, raw),
+    InterviewCommand::Export { session_id, raw } => interview::export(&session_id, raw),
     InterviewCommand::Abort { session_id } => abort_session(&session_id),
   }
 }
 
 fn run_gates(command: GatesCommand) -> Result<CliOutput, CliFailure> {
   match command {
-    GatesCommand::Run { session_id } => Err(foundation_pending(
-      "gates run",
-      Some(session_id),
-      "GateScoreBelowThreshold",
-      "deterministic gate evaluator implementation is not complete",
-      4,
-    )),
+    GatesCommand::Run { session_id, draft } => interview::gates(&session_id, draft),
   }
 }
 
 fn run_spec(command: SpecCommand) -> Result<CliOutput, CliFailure> {
   match command {
-    SpecCommand::Compile { session_id } => Err(foundation_pending(
-      "spec compile",
-      Some(session_id),
-      "ArtifactGenerationIncomplete",
-      "KIRK16 and CUE artifact compiler implementation is not complete",
-      5,
-    )),
+    SpecCommand::Compile { session_id } => interview::compile(&session_id),
   }
 }
 
@@ -227,13 +231,7 @@ fn run_beads(command: BeadsCommand) -> Result<CliOutput, CliFailure> {
 
 fn run_sessions(command: SessionsCommand) -> Result<CliOutput, CliFailure> {
   match command {
-    SessionsCommand::List => Err(foundation_pending(
-      "sessions list",
-      None,
-      "ArtifactGenerationIncomplete",
-      "session index keyspace read model is not complete",
-      5,
-    )),
+    SessionsCommand::List => interview::list(),
   }
 }
 
@@ -248,67 +246,19 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
       error.to_string(),
     )
   })?;
-  Ok(CliOutput {
-    command: "interview start",
-    session_id: Some(session_id.clone()),
-    state: Some("Interviewing"),
-    last_seq: 1,
-    data: json!({
-      "session_id": session_id,
-      "profile": profile.as_str(),
-      "state": "Interviewing",
-      "next_action": "answer the first Double Diamond prompt",
-      "storage": "fjall"
-    }),
-    warnings: Vec::new(),
-    human: "Started Clarity interview session in Fjall event store.".to_string(),
-  })
+  interview::summary("interview start", &session_id, &[event])
 }
 
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {
   let store = open_store(command, Some(session_id.to_string()))?;
-  let events = store
-    .load_events(session_id)
-    .map_err(|error| storage_failure(command, Some(session_id.to_string()), error.to_string()))?;
-  let last_seq = events
-    .iter()
-    .map(|event| event.seq)
-    .max()
-    .map_or(0, |seq| seq);
-  let state = events
-    .last()
-    .map_or("New", |event| state_after_event(&event.event_type));
-  Ok(CliOutput {
-    command,
-    session_id: Some(session_id.to_string()),
-    state: Some(state),
-    last_seq,
-    data: json!({
-      "session_id": session_id,
-      "state": state,
-      "last_seq": last_seq,
-      "event_count": events.len(),
-      "storage": "fjall"
-    }),
-    warnings: Vec::new(),
-    human: format!("Session state: {state}; last_seq: {last_seq}"),
-  })
+  let events = interview::load(&store, command, session_id)?;
+  interview::summary(command, session_id, &events)
 }
 
 fn abort_session(session_id: &str) -> Result<CliOutput, CliFailure> {
   let store = open_store("interview abort", Some(session_id.to_string()))?;
-  let events = store.load_events(session_id).map_err(|error| {
-    storage_failure(
-      "interview abort",
-      Some(session_id.to_string()),
-      error.to_string(),
-    )
-  })?;
-  let next_seq = events
-    .iter()
-    .map(|event| event.seq)
-    .max()
-    .map_or(1, |seq| seq.saturating_add(1));
+  let events = interview::load(&store, "interview abort", session_id)?;
+  let next_seq = interview::next_seq(&events)?;
   let event = session_event(
     session_id,
     next_seq,
@@ -332,21 +282,6 @@ fn abort_session(session_id: &str) -> Result<CliOutput, CliFailure> {
     warnings: Vec::new(),
     human: "Session aborted.".to_string(),
   })
-}
-
-fn export_not_ready(session_id: &str, raw: bool) -> Result<CliOutput, CliFailure> {
-  let error_code = if raw {
-    "RawExportRequiresExplicitConsent"
-  } else {
-    "ArtifactGenerationIncomplete"
-  };
-  Err(foundation_pending(
-    "interview export",
-    Some(session_id.to_string()),
-    error_code,
-    "export writer and redaction pipeline are not complete",
-    9,
-  ))
 }
 
 fn interview_started_event(session_id: &str, profile: RustProfile) -> EventEnvelope {

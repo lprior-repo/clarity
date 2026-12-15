@@ -89,40 +89,8 @@ fn test_error_messages_are_user_friendly() {
 
 #[test]
 fn test_timeout_error_message_includes_duration() {
-  // Test that timeout errors include the duration so users know how long to wait
-  let provider = OpenCodeProvider::new(
-    "http://192.0.2.1:9999".to_string(), // TEST-NET-1
-    "test-session-timeout-message".to_string(),
-  )
-  .expect("provider should be created");
-
-  let rt = tokio::runtime::Runtime::new().expect("runtime should be created");
-
-  let result = rt.block_on(provider.extract_fields("test input", &create_test_context()));
-
-  match result {
-    Err(ExtractionError::Timeout { timeout_ms }) => {
-      let error_msg = format!("Timeout after {timeout_ms}ms");
-
-      println!("Timeout error message: {error_msg}");
-
-      // The error message should mention the timeout duration
-      assert!(
-        error_msg.contains("30000") || error_msg.contains("30"),
-        "Timeout error should mention the duration: {error_msg}"
-      );
-    }
-    Err(ExtractionError::NetworkError(_)) => {
-      // Connection might fail before timeout - acceptable
-      println!("Connection failed before timeout (acceptable)");
-    }
-    Err(other) => {
-      panic!("Unexpected error: {other:?}");
-    }
-    Ok(_) => {
-      panic!("Should not succeed");
-    }
-  }
+  let error = ExtractionError::Timeout { timeout_ms: 30_000 };
+  assert_eq!(error.to_string(), "Operation timed out after 30000ms");
 }
 
 #[test]

@@ -101,6 +101,37 @@ impl FjallEventStore {
     Ok(())
   }
 
+  /// Read session heads in key order, including sessions predating the index.
+  ///
+  /// # Errors
+  /// Returns an error for unreadable events or excessive session counts.
+  pub fn session_heads(&self) -> Result<Vec<EventEnvelope>, FjallStoreError> {
+    self
+      .events
+      .iter()
+      .try_fold(Vec::<EventEnvelope>::new(), |mut heads, guard| {
+        let value = guard.value()?;
+        let event: EventEnvelope = serde_json::from_slice(value.as_ref()).map_err(|error| {
+          FjallStoreError::Serialization {
+            message: error.to_string(),
+          }
+        })?;
+        if let Some(head) = heads
+          .last_mut()
+          .filter(|head| head.session_id == event.session_id)
+        {
+          *head = event;
+        } else if heads.len() < 10_000 {
+          heads.push(event);
+        } else {
+          return Err(FjallStoreError::Fjall {
+            message: "session limit exceeded".into(),
+          });
+        }
+        Ok(heads)
+      })
+  }
+
   /// Load all events for a session from the canonical event keyspace.
   ///
   /// # Errors

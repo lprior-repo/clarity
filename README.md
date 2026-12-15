@@ -2,7 +2,16 @@
 
 > **Source of truth:** The target product PRD, architecture spec, domain contract, and bead-decomposition contract live in [`MASTER_DOC.md`](./MASTER_DOC.md). This README may describe current repository/development context; do not use it as the end-state specification.
 
-A modern desktop application built with Rust and Dioxus following functional programming principles and test-driven development.
+## Try the local planning CLI
+
+Clarity guides a Rust planning interview, saves each answer in Fjall and produces a private draft. See the [dogfooding guide](docs/dogfooding.md) for setup, resuming an interview and validating the output.
+
+```sh
+moon run clarity-web:build --updateCache
+scripts/clarity-plan --profile rust-cli --output ./my-first-plan
+```
+
+The desktop development notes below are historical. The CLI is the active entry point.
 
 ## Table of Contents
 
