@@ -3,10 +3,14 @@ set -eu
 umask 077
 root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 export PATH="$root/bin:$PATH"
+if [ -z "${HOME:-}" ] && [ -z "${XDG_CACHE_HOME:-}" ] && [ -n "${CLARITY_FJALL_ROOT:-}" ]; then
+  export XDG_CACHE_HOME="$CLARITY_FJALL_ROOT/.cache"
+fi
 export CLARITY_BIN="$root/bin/clarity-web"
 case "${1:-}" in
   plan)
     shift
+    export CLARITY_PLAN_LAUNCHER="$root/clarity"
     exec "$root/scripts/clarity-plan" "$@" ;;
   review)
     shift

@@ -32,4 +32,8 @@ assert len(data['reviewers']) == 6 and data['release_ready'] is False
 PY
 test -f "$work/saved plan/bead.json"
 test -d "$HOME/.local/share/clarity/fjall"
+# Headless jobs may have an explicit database root and no login home.
+env -i PATH=/usr/bin:/bin CLARITY_FJALL_ROOT="$HOME/.local/share/clarity/fjall" \
+  "$kit" review "$work/saved plan" >headless.json || test "$?" -eq 4
+cmp review.json headless.json
 echo "Relocated kit passed in $work"

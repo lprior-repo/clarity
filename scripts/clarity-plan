@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -67,7 +68,9 @@ def main():
     state = (command("interview", "resume", args.resume) if args.resume
              else command("interview", "start", "--profile", args.profile))
     sid = state["session_id"]
-    print(f"Resume with clarity-plan --resume {sid}")
+    kit = os.environ.get("CLARITY_PLAN_LAUNCHER")
+    launcher = f"{shlex.quote(kit)} plan" if kit else "clarity-plan"
+    print(f"Resume with {launcher} --resume {sid}", flush=True)
     print("Answers are stored locally in plaintext. Omit secrets. Type /pause to stop.")
     while state["data"]["question"]:
         counts = state["data"]["question_counts"]
