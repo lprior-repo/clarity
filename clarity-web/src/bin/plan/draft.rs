@@ -64,6 +64,18 @@ fn publish(
   Ok(())
 }
 
+pub fn check_cue(cli: &Runner) -> Result<(), Failure> {
+  match cli.execute(Command::new("cue").arg("version"), None) {
+    Ok(result) if result.status.success() => Ok(()),
+    Ok(_) | Err(_) => {
+      eprintln!(
+        "Cannot run 'cue version'. Install CUE on PATH, use the offline kit, or omit --output to print the draft."
+      );
+      Err(Failure::Child(7))
+    }
+  }
+}
+
 fn save_files(
   cli: &Runner,
   dir: &Path,

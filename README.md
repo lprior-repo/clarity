@@ -8,8 +8,10 @@ Clarity guides a Rust planning interview, saves each answer in Fjall and produce
 
 ```sh
 moon run clarity-web:build --updateCache
-scripts/clarity-plan --profile rust-cli --output ./my-first-plan
+scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 ```
+
+Saved drafts require CUE on PATH. Keep plaintext plans outside your checkout. If you have the [offline Linux kit](docs/local-kit.md), it includes CUE and runs without a build.
 
 The desktop development notes below are historical. The CLI is the active entry point.
 

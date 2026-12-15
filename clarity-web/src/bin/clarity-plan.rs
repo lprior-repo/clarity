@@ -26,7 +26,7 @@ struct Args {
   profile: Option<String>,
   #[arg(long, value_name = "SESSION_ID")]
   resume: Option<String>,
-  /// Validate and save the private draft instead of printing it.
+  /// Validate and save the private draft with CUE. Omit to print without CUE.
   #[arg(long, value_name = "NEW_DIRECTORY")]
   output: Option<PathBuf>,
   /// Replace answer N in a new session. Omit N for a menu.
@@ -193,6 +193,9 @@ fn run(cli: &Runner, args: &Args) -> Result<(), Failure> {
   {
     eprintln!("Choose a new output directory to preserve existing files.");
     return Err(Failure::Child(2));
+  }
+  if output.is_some() {
+    draft::check_cue(cli)?;
   }
   let mut state: State = match args.resume.as_deref() {
     Some(id) => cli.json(&["interview", "resume", id], None)?,

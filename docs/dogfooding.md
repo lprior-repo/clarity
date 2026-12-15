@@ -4,10 +4,12 @@ The verified local toolchain uses Rust 1.94.0 with Cargo, rustfmt and Clippy, Mo
 
 ```sh
 moon run clarity-web:build --updateCache
-scripts/clarity-plan --profile rust-cli --output ./my-first-plan
+scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 ```
 
-Choose a new directory under an existing parent for each draft. Omit `--output` to print the draft in the terminal without running CUE. All profiles currently share the same 17 prompts. A profile labels the draft. It does not tailor the questions yet.
+Choose a new directory under an existing parent for each draft. Omit `--output` to print the draft in the terminal without running CUE. With `--output`, the runner checks `cue version` before starting or resuming. Exit 7 with a CUE setup message means no session changes were made. Install CUE or use the [offline Linux kit](local-kit.md) and retry. Keep plaintext drafts outside version control.
+
+All profiles currently share the same 17 prompts. A profile labels the draft. It does not tailor the questions yet.
 
 ## During the interview
 
@@ -15,7 +17,7 @@ Each answer is one line of up to 8 KiB. The runner saves it before asking the ne
 
 ```sh
 target/debug/clarity-web sessions list
-scripts/clarity-plan --resume SESSION_ID --output ./continued-plan
+scripts/clarity-plan --resume SESSION_ID --output "$HOME/continued-plan"
 ```
 
 The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, unexpected end of input exits 1 and Ctrl-C exits 130. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
@@ -37,7 +39,7 @@ The final three prompts ask for testable requirements. For example, a CLI that s
 Run this command with a partial or completed session. Choose an answered question from the menu, then enter the replacement on one line. You can also use `--revise 15` to go directly to question 15.
 
 ```sh
-scripts/clarity-plan --resume SESSION_ID --revise --output ./revised-plan
+scripts/clarity-plan --resume SESSION_ID --revise --output "$HOME/revised-plan"
 ```
 
 The revision gets a new session ID. All other answers carry over, so check that later answers still make sense. A partial interview continues at the next unanswered question. The original database entries and saved files remain intact. Prior reviews apply only to the original session. Revisions cannot erase sensitive data from the source.
@@ -92,8 +94,8 @@ CUE_ARCHIVE=/path/to/cue_linux_amd64.tar.gz tests/local-kit.sh
 Use the same session database and toolchain that produced the saved bundle.
 
 ```sh
-scripts/clarity-review ./my-first-plan --prepare ./review-checklists
-scripts/clarity-review ./my-first-plan --report ./wardley-report.json
+scripts/clarity-review "$HOME/my-first-plan" --prepare "$HOME/review-checklists"
+scripts/clarity-review "$HOME/my-first-plan" --report ./wardley-report.json
 ```
 
 The checker rebuilds the plan from the live session and compares all four saved files byte for byte. Reformatting JSON also changes the bytes. If they differ, keep the originals and resume the session into a new directory. A bundle hash binds the exact files and reviewer schema. A separate event prefix hash identifies the source history.

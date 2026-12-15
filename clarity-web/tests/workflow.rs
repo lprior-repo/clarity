@@ -132,3 +132,34 @@ fn invalid_output_parent_fails_before_opening_a_session() -> Result<()> {
   }
   Ok(())
 }
+
+#[test]
+fn missing_cue_blocks_only_saved_drafts_before_opening_a_session() -> Result<()> {
+  let root = tempfile::tempdir()?;
+  let db = root.path().join("db");
+  let plan = || {
+    let mut command = Command::new(PLAN);
+    command
+      .env("PATH", root.path())
+      .env("CLARITY_FJALL_ROOT", &db)
+      .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"));
+    command
+  };
+  let draft = root.path().join("draft");
+  for broken in [false, true] {
+    if broken {
+      let cue = root.path().join("cue");
+      fs::write(&cue, "#!/bin/sh\nexit 1\n")?;
+      fs::set_permissions(cue, fs::Permissions::from_mode(0o700))?;
+    }
+    let out = plan().arg("--output").arg(&draft).output()?;
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let msg = String::from_utf8(out.stderr)?;
+    assert!(msg.contains("CUE") && msg.contains("offline kit"), "{msg}");
+    assert!(!db.try_exists()?);
+    assert!(!draft.try_exists()?);
+  }
+  let out = plan().output()?;
+  assert!(String::from_utf8(out.stdout)?.contains("Resume with "));
+  Ok(())
+}
