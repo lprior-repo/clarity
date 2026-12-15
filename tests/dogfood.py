@@ -118,6 +118,11 @@ with tempfile.TemporaryDirectory() as root:
                            capture_output=True, timeout=15, check=True)
     active = run("sessions", "list")["data"]["sessions"][0]["session_id"]
     assert active in pause.stdout and run("interview", "status", active)["last_seq"] == 2
+    partial = run("interview", "revise", active, "--question", "1", "--expected-seq",
+                  "2", answer="A revised CLI project")
+    assert partial["data"]["question_counts"]["answered"] == 1
+    assert "What exact Rust work scope" in partial["data"]["answered_questions"][0]["prompt"]
+    assert partial["data"]["question"] == run("interview", "status", active)["data"]["question"]
     finished = subprocess.run([runner, "--resume", active], env=env, text=True,
                               input="Example answer\n" * 13 + "\n".join(requirements) + "\n",
                               capture_output=True, timeout=30, check=True)
@@ -138,3 +143,47 @@ with tempfile.TemporaryDirectory() as root:
     duplicate = subprocess.run([runner, "--resume", active, "--output", destination], env=env,
                                capture_output=True, text=True, timeout=30, check=False)
     assert duplicate.returncode != 0
+
+    # Corrections produce a distinct session, preserving prior reviews and evidence.
+    original = run("spec", "compile", active)
+    def revise(question, text, seq=18, code=0):
+        return run("interview", "revise", active, "--question", str(question),
+                   "--expected-seq", str(seq), answer=text, code=code)
+
+    before = run("sessions", "list")
+    revise(15, "vague", code=2)
+    revise(18, "No question", code=2)
+    revise(1, "Lost edit", seq=17, code=3)
+    assert run("sessions", "list") == before
+    changed = "The CLI shall preserve the session after a restart."
+    edited = revise(15, changed)
+    new_id = edited["session_id"]
+    assert active != new_id and edited["last_seq"] == 18
+    assert edited["data"]["revision_of"] == active and changed not in str(edited)
+    revised = run("spec", "compile", new_id)
+    assert revised["data"]["spec"]["requirements"][0]["text"] == changed
+    assert revised["data"]["spec"]["requirements"][1]["text"] == requirements[1]
+    assert run("spec", "compile", active) == original
+    assert run("beads", "generate", new_id)["data"]["beads"][0]["id"] != saved_bead["id"]
+    old_ids = original["data"]["spec"]["gate_results"][0]["evidence_event_ids"]
+    new_ids = revised["data"]["spec"]["gate_results"][0]["evidence_event_ids"]
+    assert set(old_ids).isdisjoint(new_ids)
+    out = Path(root) / "revision"
+    subprocess.run([runner, "--resume", active, "--revise", "15", "--output", out],
+                   env=env, input="bad\n" + changed + "\n", capture_output=True,
+                   text=True, timeout=30, check=True)
+    assert json.loads((out / "spec.json").read_text())["requirements"][0]["text"] == changed
+    assert run("spec", "compile", active) == original
+    # Simulate a write failure immediately before the staged bundle is published.
+    import runpy
+    from unittest.mock import patch
+    workflow = runpy.run_path(str(runner))
+    failed = Path(root) / "interrupted"
+    with patch.object(Path, "rename", side_effect=OSError("interrupted")):
+        try:
+            workflow["save_draft"](active, failed)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("publish did not run")
+    assert not failed.exists()

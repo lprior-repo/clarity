@@ -204,6 +204,12 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
     .get(count)
     .filter(|_| state == "Interviewing")
     .map(|(_, q)| *q);
+  let answered: Vec<_> = QUESTIONS
+    .iter()
+    .take(count)
+    .map(|(name, prompt)| json!({"title":name,"prompt":prompt}))
+    .collect();
+  let revision_of = events.first().and_then(|e| e.payload.get("revision_of"));
   let action = match (state, question) {
     ("Aborted", _) => "Session aborted.".to_string(),
     (_, Some(q)) => format!(
@@ -217,7 +223,14 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
     session_id: Some(id.into()),
     state: Some(state),
     last_seq: head.seq,
-    data: json!({"assessment":Assessment::from_events(events),"gates":draft_gates(events),"release_ready":false,"session_id":id,"profile":profile,"state":state,"question":question,"next_action":action,"last_seq":head.seq,"event_count":events.len(),"storage":"fjall","question_counts":{"answered":count,"total":QUESTIONS.len()}}),
+    data: json!({
+      "revision_of":revision_of,"answered_questions":answered,
+      "assessment":Assessment::from_events(events),"gates":draft_gates(events),
+      "release_ready":false,"session_id":id,"profile":profile,"state":state,
+      "question":question,"next_action":action,"last_seq":head.seq,
+      "event_count":events.len(),"storage":"fjall",
+      "question_counts":{"answered":count,"total":QUESTIONS.len()}
+    }),
     warnings: Vec::new(),
     human: format!(
       "{id}  {state}  {count}/{} answered\n{action}",
@@ -226,23 +239,41 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   })
 }
 
-pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
-  const CMD: &str = "interview answer";
+fn read_answer(cmd: &'static str, id: &str) -> Result<String, CliFailure> {
   let mut text = String::new();
   std::io::stdin()
     .lock()
     .take(8193)
     .read_line(&mut text)
-    .map_err(|e| failure(CMD, id, 2, "InvalidAnswer", &e.to_string()))?;
+    .map_err(|e| failure(cmd, id, 2, "InvalidAnswer", &e.to_string()))?;
   if text.len() > 8192 || text.trim().is_empty() || text.trim().chars().any(char::is_control) {
     return Err(failure(
-      CMD,
+      cmd,
       id,
       2,
       "InvalidAnswer",
       "Enter one nonempty line of at most 8192 bytes including newline",
     ));
   }
+  Ok(text.trim().to_owned())
+}
+
+fn validate_answer(
+  cmd: &'static str,
+  id: &str,
+  index: usize,
+  text: &str,
+) -> Result<(), CliFailure> {
+  assessment::validate(index, text).map_err(|msg| failure(cmd, id, 2, "InvalidAnswer", msg))?;
+  if index >= 14 {
+    validate_requirement(index, text).map_err(|msg| failure(cmd, id, 2, "InvalidAnswer", msg))?;
+  }
+  Ok(())
+}
+
+pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
+  const CMD: &str = "interview answer";
+  let text = read_answer(CMD, id)?;
   let store = open_store(CMD, Some(id.into()))?;
   let mut events = load(&store, CMD, id)?;
   if expected_seq.is_some_and(|seq| events.last().is_none_or(|e| e.seq != seq)) {
@@ -264,12 +295,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
       "All questions answered",
     )
   })?;
-  assessment::validate(index, text.trim())
-    .map_err(|msg| failure(CMD, id, 2, "InvalidAnswer", msg))?;
-  if index >= 14 {
-    validate_requirement(index, text.trim())
-      .map_err(|msg| failure(CMD, id, 2, "InvalidAnswer", msg))?;
-  }
+  validate_answer(CMD, id, index, &text)?;
   let mut event = session_event(
     id,
     next_seq(&events)?,
@@ -284,6 +310,73 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
   events.push(event);
   summary(CMD, id, &events)
+}
+
+/// Copy the answered prefix into a separate session. The source remains replayable.
+pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
+  const CMD: &str = "interview revise";
+  let text = read_answer(CMD, id)?;
+  let store = open_store(CMD, Some(id.into()))?;
+  let source = load(&store, CMD, id)?;
+  if source.last().is_none_or(|head| head.seq != expected_seq) {
+    return Err(failure(
+      CMD,
+      id,
+      3,
+      "StaleQuestion",
+      "The source session changed. Resume it before revising.",
+    ));
+  }
+  let index = question
+    .checked_sub(1)
+    .filter(|_| question < source.len())
+    .ok_or_else(|| {
+      failure(
+        CMD,
+        id,
+        2,
+        "InvalidQuestion",
+        "Choose an already answered question.",
+      )
+    })?;
+  validate_answer(CMD, id, index, &text)?;
+  let new_id = format!("clarity-{}", Uuid::new_v4());
+  let events: Vec<_> = source
+    .iter()
+    .enumerate()
+    .map(|(position, original)| {
+      let mut event = session_event(
+        &new_id,
+        original.seq,
+        &original.event_type,
+        CMD,
+        "Interviewing",
+      );
+      event.actor.clone_from(&original.actor);
+      event.payload = if position == 0 {
+        json!({
+          "kind":"session", "command":CMD, "source_state":"New",
+          "destination_state":"Interviewing", "profile":original.payload.get("profile"),
+          "revision_of":id, "source_seq":expected_seq, "changed_question":question
+        })
+      } else {
+        let answer = if position == question {
+          Some(text.as_str())
+        } else {
+          original.payload.get("answer").and_then(Value::as_str)
+        };
+        json!({
+          "section":original.payload.get("section"), "answer":answer,
+          "source_event_id":original.event_id
+        })
+      };
+      event
+    })
+    .collect();
+  store
+    .append_batch_sync_all(&events)
+    .map_err(|e| storage_failure(CMD, Some(new_id.clone()), e.to_string()))?;
+  summary(CMD, &new_id, &events)
 }
 
 pub fn list() -> Output {

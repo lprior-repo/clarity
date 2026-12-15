@@ -71,6 +71,14 @@ enum InterviewCommand {
     #[arg(long)]
     expected_seq: Option<u64>,
   },
+  /// Create a new session with one replaced answer read from stdin.
+  Revise {
+    session_id: String,
+    #[arg(long)]
+    question: usize,
+    #[arg(long)]
+    expected_seq: u64,
+  },
   Resume {
     session_id: String,
   },
@@ -192,6 +200,11 @@ fn run_interview(command: InterviewCommand) -> Result<CliOutput, CliFailure> {
       session_id,
       expected_seq,
     } => interview::answer(&session_id, expected_seq),
+    InterviewCommand::Revise {
+      session_id,
+      question,
+      expected_seq,
+    } => interview::revise(&session_id, question, expected_seq),
     InterviewCommand::Resume { session_id } => summarize_session("interview resume", &session_id),
     InterviewCommand::Status { session_id } => summarize_session("interview status", &session_id),
     InterviewCommand::Export { session_id, raw } => interview::export(&session_id, raw),

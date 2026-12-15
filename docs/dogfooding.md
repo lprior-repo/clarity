@@ -28,6 +28,18 @@ The final three prompts ask for testable requirements. For example, a CLI that s
 - When an interview resumes, the CLI shall display the first unanswered question.
 - If an answer is stale, the CLI shall not save it.
 
+## Correct an answer
+
+Run this command with a partial or completed session. Choose an answered question from the menu, then enter the replacement on one line. You can also use `--revise 15` to go directly to question 15.
+
+```sh
+scripts/clarity-plan --resume SESSION_ID --revise --output ./revised-plan
+```
+
+The revision gets a new session ID. All other answers carry over, so check that later answers still make sense. A partial interview continues at the next unanswered question. The original database entries and saved files remain intact. Prior reviews apply only to the original session. Revisions cannot erase sensitive data from the source.
+
+For automation, read the source sequence from `interview status SESSION_ID --json`, then supply the replacement on standard input to `interview revise SESSION_ID --question N --expected-seq SEQ`. The operation checks the source sequence and writes the revised history in one synchronous batch. Aborted sessions reject revisions.
+
 ## Score the proposal
 
 A freeform answer works for each prompt. To get text scores, enter the following answers on one line each. The vertical bar separates parts.
@@ -39,7 +51,7 @@ These scores use word counts, numbers and keywords. They cannot verify claims or
 
 ## Review the result
 
-The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner also writes one proposed implementation task in `bead.json`. It checks all three artifacts against their CUE schemas before creating the output directory. If validation fails, fix the environment and resume the session to retry compilation. A completed interview has no in-place editing command.
+The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner also writes one proposed implementation task in `bead.json`. It checks all three artifacts against their CUE schemas before creating the output directory. If validation fails, fix the environment and resume the session to retry compilation. The runner validates and syncs all four files in a staging folder before publishing the folder in one rename.
 
 **Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. Raw export is disabled.
 

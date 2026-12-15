@@ -28,6 +28,9 @@ pub enum FjallStoreError {
   #[error("event sequence {received} does not follow the current session head")]
   SequenceConflict { received: u64 },
 
+  #[error("a batch must contain 1 to 128 consecutive events from one session")]
+  InvalidBatch,
+
   #[error("event writer is unavailable after an interrupted append")]
   WriterUnavailable,
 
@@ -105,10 +108,32 @@ impl FjallEventStore {
   /// Rejects stale, skipped and zero sequence numbers. Returns a storage error
   /// when the head cannot be read, serialized, committed or synced.
   pub fn append_event_sync_all(&self, event: &EventEnvelope) -> Result<(), FjallStoreError> {
-    let key = event_key(&event.session_id, event.seq);
-    let value = serde_json::to_vec(event).map_err(|error| FjallStoreError::Serialization {
-      message: error.to_string(),
-    })?;
+    self.append_batch_sync_all(std::slice::from_ref(event))
+  }
+
+  /// Commit a bounded, contiguous session update in a single Fjall batch.
+  ///
+  /// # Errors
+  /// Rejects empty, oversized, mixed-session, non-contiguous or stale batches.
+  /// A persistence error requires reopening and checking the committed head.
+  pub fn append_batch_sync_all(&self, events: &[EventEnvelope]) -> Result<(), FjallStoreError> {
+    let event = events
+      .first()
+      .filter(|_| events.len() <= 128)
+      .ok_or(FjallStoreError::InvalidBatch)?;
+    let mut batch = self.db.batch();
+    for (offset, item) in events.iter().enumerate() {
+      let expected = u64::try_from(offset)
+        .ok()
+        .and_then(|n| event.seq.checked_add(n));
+      if item.session_id != event.session_id || Some(item.seq) != expected {
+        return Err(FjallStoreError::InvalidBatch);
+      }
+      let value = serde_json::to_vec(item).map_err(|error| FjallStoreError::Serialization {
+        message: error.to_string(),
+      })?;
+      batch.insert(&self.events, event_key(&item.session_id, item.seq), value);
+    }
     // Fjall excludes other processes. Serialize the head check through SyncAll
     // for callers sharing this store within one process.
     let _writer = self
@@ -133,8 +158,6 @@ impl FjallEventStore {
         received: event.seq,
       });
     }
-    let mut batch = self.db.batch();
-    batch.insert(&self.events, key, value);
     batch.commit()?;
     self.db.persist(fjall::PersistMode::SyncAll)?;
     Ok(())

@@ -36,4 +36,19 @@ test -d "$HOME/.local/share/clarity/fjall"
 env -i PATH=/usr/bin:/bin CLARITY_FJALL_ROOT="$HOME/.local/share/clarity/fjall" \
   "$kit" review "$work/saved plan" >headless.json || test "$?" -eq 4
 cmp review.json headless.json
+printf '15\nThe CLI shall retain every accepted answer after a restart.\n' | \
+  "$kit" plan --resume "$sid" --revise --output "$work/revised" >revision.log
+grep -q 'Write one testable requirement' revision.log
+"$kit" review "$work/revised" >revised.json || test "$?" -eq 4
+"$kit" review "$work/saved plan" >original.json || test "$?" -eq 4
+cmp review.json original.json
+python3 - <<'PY'
+import json
+from pathlib import Path
+old = json.loads(Path("original.json").read_text())
+new = json.loads(Path("revised.json").read_text())
+assert old["session_id"] != new["session_id"]
+assert old["bundle_hash"] != new["bundle_hash"]
+assert old["event_prefix_hash"] != new["event_prefix_hash"]
+PY
 echo "Relocated kit passed in $work"

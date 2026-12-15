@@ -127,3 +127,26 @@ fn synced_event_survives_abrupt_process_exit() -> TestResult {
   assert_eq!(output["last_seq"], 1);
   Ok(())
 }
+
+#[test]
+fn rejected_batch_never_publishes_a_partial_session() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let db = FjallEventStore::open(root.path())?;
+  let first = event(1, "one");
+  let mut foreign = event(2, "other");
+  foreign.session_id = "different".into();
+  assert!(db.append_batch_sync_all(&[first.clone(), foreign]).is_err());
+  assert!(db
+    .append_batch_sync_all(&[first.clone(), event(3, "gap")])
+    .is_err());
+  assert!(db.load_events(SESSION)?.is_empty());
+  assert!(db.load_events("different")?.is_empty());
+  let batch = [first, event(2, "two")];
+  db.append_batch_sync_all(&batch)?;
+  drop(db);
+  assert_eq!(
+    FjallEventStore::open(root.path())?.load_events(SESSION)?,
+    batch
+  );
+  Ok(())
+}

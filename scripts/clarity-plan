@@ -28,6 +28,14 @@ def command(*args, answer=None):
     return json.loads(result.stdout)
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def save_draft(sid, destination):
     compiled = command("spec", "compile", sid)
     draft = compiled["data"]
@@ -38,7 +46,9 @@ def save_draft(sid, destination):
             or report["data"]["gates"] != draft["spec"]["gate_results"]):
         sys.exit("Session changed during compilation. Resume to retry.")
     draft["bead"] = task["data"]["beads"][0]
-    with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp) / "bundle"
+        stage.mkdir(mode=0o700)
         for name, schema, definition in (("kirk", "kirk", "#KirkContract16"),
                                          ("spec", "clarity-spec", "#ClaritySpec"),
                                          ("bead", "enhanced-bead", "#ClarityEnhancedBead")):
@@ -48,10 +58,44 @@ def save_draft(sid, destination):
                             path, "-d", definition, "-c"], check=True, timeout=30)
         (Path(stage) / "assessment.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        destination.mkdir(mode=0o700)
-        for path in Path(stage).iterdir():
-            path.rename(destination / path.name)
+        for path in stage.iterdir():
+            with path.open("rb") as saved:
+                os.fsync(saved.fileno())
+        sync_directory(stage)
+        if os.path.lexists(destination):
+            sys.exit("Output directory already exists. Resume with a new destination.")
+        stage.rename(destination)
+        sync_directory(destination.parent)
     print(f"Private draft saved in {destination}. All three CUE schemas passed. Review pending.")
+
+
+def revise(state, number):
+    questions = state["data"]["answered_questions"]
+    if not questions:
+        sys.exit("This session has no saved answers yet.")
+    if number == 0:
+        for index, question in enumerate(questions, 1):
+            print(f"{index:2}. {question['title']}")
+        try:
+            number = int(input("Question number to revise > "))
+        except ValueError:
+            sys.exit("Enter a question number.")
+    if not 1 <= number <= len(questions):
+        sys.exit(f"Choose a saved question between 1 and {len(questions)}.")
+    selected = questions[number - 1]
+    print(f"Question {number}: {selected['title']}")
+    print(selected["prompt"])
+    print("Enter a replacement to create a separate session. Type /pause to cancel.")
+    while True:
+        line = input("> ")
+        if line.strip() == "/pause":
+            sys.exit(0)
+        updated = command("interview", "revise", state["session_id"],
+                          "--expected-seq", str(state["last_seq"]),
+                          "--question", str(number), answer=line)
+        if updated:
+            print(f"Original session preserved: {state['session_id']}")
+            return updated
 
 
 def main():
@@ -62,11 +106,21 @@ def main():
     group.add_argument("--resume", metavar="SESSION_ID")
     parser.add_argument("--output", type=Path, metavar="NEW_DIRECTORY",
                         help="validate and save private JSON drafts with CUE instead of printing them")
+    parser.add_argument("--revise", metavar="N", type=int, nargs="?", const=0,
+                        help="with --resume, replace answer N in a new session. Omit N for a menu")
     args = parser.parse_args()
+    if args.revise is not None and not args.resume:
+        parser.error("--revise requires --resume SESSION_ID")
     if args.output and args.output.exists():
         parser.error("Choose a new output directory to preserve existing files.")
     state = (command("interview", "resume", args.resume) if args.resume
              else command("interview", "start", "--profile", args.profile))
+    if args.revise is not None:
+        try:
+            state = revise(state, args.revise)
+        except (EOFError, KeyboardInterrupt):
+            print("Revision cancelled.")
+            return
     sid = state["session_id"]
     kit = os.environ.get("CLARITY_PLAN_LAUNCHER")
     launcher = f"{shlex.quote(kit)} plan" if kit else "clarity-plan"
