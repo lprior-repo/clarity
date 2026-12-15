@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+umask 077
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+export PATH="$root/bin:$PATH"
+export CLARITY_BIN="$root/bin/clarity-web"
+case "${1:-}" in
+  plan)
+    shift
+    exec "$root/scripts/clarity-plan" "$@" ;;
+  review)
+    shift
+    exec "$root/scripts/clarity-review" "$@" ;;
+  ""|--help|-h)
+    printf '%s\n' "Local workflows" "  clarity plan     Run or resume an interview" "  clarity review   Verify a saved plan against the live session" ""
+    exec "$CLARITY_BIN" --help ;;
+  *)
+    exec "$CLARITY_BIN" "$@" ;;
+esac
