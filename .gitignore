@@ -82,14 +82,13 @@ CONTINUOUS_*.md
 DOCUMENTATION_*.md
 REMAINING_*.md
 
-# All other markdown files except AGENTS.md, CLAUDE.md, docs/, and kitty-specs/
+# Ignore generated Markdown except the project documents listed below.
 *.md
 !MASTER_DOC.md
 !architecture-spec.md
 !AGENTS.md
 !CLAUDE.md
 !docs/**/*.md
-!kitty-specs/**/*.md
 # Domain/contracts authored by `rust-contract` and proof plan/review/writeup
 # artifacts authored by `proof-planner` / `proof-reviewer` / `proof-writer`.
 # These are substantive machine-readable specs that go-skill relies on; they
@@ -108,7 +107,7 @@ REMAINING_*.md
 # fastembed model cache
 .fastembed_cache
 
-# Added by Spec Kitty CLI (auto-managed)
+# Local agent directories
 .codex/
 .opencode/
 .windsurf/
@@ -120,7 +119,6 @@ REMAINING_*.md
 .roo/
 .amazonq/
 .github/copilot/
-.kittify/.dashboard
 
 # Dolt database files (added by bd init)
 .dolt/
