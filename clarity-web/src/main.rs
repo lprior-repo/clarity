@@ -90,7 +90,7 @@ enum InterviewCommand {
 enum GatesCommand {
   Run {
     session_id: String,
-    /// Only check interview coverage. Never certifies release readiness.
+    /// Check interview coverage, scenario gaps and requirement patterns. Never certifies release readiness.
     #[arg(long)]
     draft: bool,
   },

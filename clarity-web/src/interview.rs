@@ -2,6 +2,7 @@ use super::{
   json, open_store, session_event, state_after_event, storage_failure, CliFailure, CliOutput,
   EventEnvelope, FjallEventStore, Uuid, Value,
 };
+use clarity_web::domain::HolePunchingResults;
 use clarity_web::storage::canonical_sha256;
 use std::io::{BufRead, Read, Write};
 
@@ -213,7 +214,7 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
     session_id: Some(id.into()),
     state: Some(state),
     last_seq: head.seq,
-    data: json!({"session_id":id,"profile":profile,"state":state,"question":question,"next_action":action,"last_seq":head.seq,"event_count":events.len(),"storage":"fjall","question_counts":{"answered":count,"total":QUESTIONS.len()}}),
+    data: json!({"gates":draft_gates(events),"release_ready":false,"session_id":id,"profile":profile,"state":state,"question":question,"next_action":action,"last_seq":head.seq,"event_count":events.len(),"storage":"fjall","question_counts":{"answered":count,"total":QUESTIONS.len()}}),
     warnings: Vec::new(),
     human: format!(
       "{id}  {state}  {count}/{} answered\n{action}",
@@ -357,12 +358,67 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
       "Missing answers. Use interview resume to see the next question.",
     ));
   }
+  if draft_gates(&events).iter().any(|gate| !gate.passed) {
+    return Err(failure(
+      cmd,
+      id,
+      4,
+      "GateScoreBelowThreshold",
+      "Draft checks failed. Inspect interview status for evidence.",
+    ));
+  }
   Ok(events)
 }
 
-fn coverage(events: &[EventEnvelope]) -> Value {
-  let ids: Vec<_> = events.iter().skip(1).map(|e| &e.event_id).collect();
-  json!([{"gate_id":"interview-coverage","passed":ids.len()==QUESTIONS.len(),"evidence_event_ids":ids}])
+#[derive(serde::Serialize)]
+struct DraftGate<'a> {
+  gate_id: &'static str,
+  passed: bool,
+  evidence_event_ids: Vec<&'a str>,
+}
+
+fn draft_gates(events: &[EventEnvelope]) -> [DraftGate<'_>; 3] {
+  let answers: Vec<_> = events
+    .iter()
+    .filter(|e| e.event_type == "AnswerRecorded")
+    .collect();
+  let answer = |i: usize| {
+    answers
+      .get(i)
+      .and_then(|event| event.payload.get("answer"))
+      .and_then(Value::as_str)
+  };
+  let evidence = |start, count| {
+    answers
+      .iter()
+      .skip(start)
+      .take(count)
+      .map(|event| event.event_id.as_str())
+      .collect::<Vec<_>>()
+  };
+  let holes = HolePunchingResults {
+    discovery_hole: answer(11).map(str::to_owned),
+    edge_case_hole: answer(12).map(str::to_owned),
+    motivation_dropoff: answer(13).map(str::to_owned),
+  };
+  let ears = (14..=16).all(|i| answer(i).is_some_and(|s| validate_requirement(i, s).is_ok()));
+  [
+    DraftGate {
+      gate_id: "interview-coverage",
+      passed: answers.len() == QUESTIONS.len(),
+      evidence_event_ids: evidence(0, QUESTIONS.len()),
+    },
+    DraftGate {
+      gate_id: "hole-punching",
+      passed: holes.is_complete(),
+      evidence_event_ids: evidence(11, 3),
+    },
+    DraftGate {
+      gate_id: "ears",
+      passed: ears,
+      evidence_event_ids: evidence(14, 3),
+    },
+  ]
 }
 
 pub fn gates(id: &str, draft: bool) -> Output {
@@ -379,15 +435,15 @@ pub fn gates(id: &str, draft: bool) -> Output {
     );
     pending.last_seq = out.last_seq;
     pending.state = out.state;
-    pending.remediation =
-      Some("Use gates run SESSION_ID --draft to check interview coverage only.");
+    pending.remediation = Some("Use gates run SESSION_ID --draft to inspect the draft checks.");
     return Err(pending);
   }
-  out.data = json!({"gates":coverage(&events),"release_ready":false});
-  out.human = "All draft questions answered. Release gates and review pending.".into();
+  out.data = json!({"gates":draft_gates(&events),"release_ready":false});
+  out.human =
+    "All draft questions answered. Scenario gaps and requirement patterns checked.".into();
   out
     .warnings
-    .push("Only interview coverage was checked.".into());
+    .push("Further scoring and independent review pending.".into());
   Ok(out)
 }
 
@@ -402,7 +458,7 @@ pub fn compile(id: &str) -> Output {
     serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?;
   let hash = canonical_sha256(&bytes);
   let profile = events.first().and_then(|e| e.payload.get("profile"));
-  let gates = coverage(&events);
+  let gates = draft_gates(&events);
   let mut sections: Vec<_> = QUESTIONS
     .iter()
     .take(14)

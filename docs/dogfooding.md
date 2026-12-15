@@ -32,7 +32,7 @@ The output directory contains `kirk.json` with 16 ordered sections and `spec.jso
 
 **Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. Raw export is disabled.
 
-`gates run SESSION_ID --draft` checks interview coverage only. Without `--draft`, the command exits with code 4 while release gates are pending. The draft still requires substantive review. Full scoring, independent reviewer approval, enhanced bead generation and external issue emission remain unavailable. No interview is promoted to `SpecComplete`.
+`gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. The draft still requires substantive review. Full scoring, independent reviewer approval, enhanced bead generation and external issue emission remain unavailable. No interview is promoted to `SpecComplete`.
 
 ## Verify locally
 

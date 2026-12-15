@@ -30,6 +30,9 @@ with tempfile.TemporaryDirectory() as root:
                     "If saving fails, the CLI shall not report success."]
     for i in range(17):
         before = run("interview", "resume", sid)
+        if i == 14:
+            gates = {g["gate_id"]: g for g in before["data"]["gates"]}
+            assert gates["hole-punching"]["passed"] and not gates["ears"]["passed"]
         if i == 1:
             conflict = run("interview", "answer", sid, "--expected-seq", "1", answer="stale", code=3)
             assert conflict["error"]["error_code"] == "StaleQuestion"
@@ -41,11 +44,19 @@ with tempfile.TemporaryDirectory() as root:
         run("interview", "answer", sid, answer=answer)
     run("interview", "answer", sid, answer="extra", code=3)
     run("gates", "run", sid, code=4)
-    assert run("gates", "run", sid, "--draft")["data"]["release_ready"] is False
+    report = run("gates", "run", sid, "--draft")["data"]
+    assert report["release_ready"] is False
+    checked = {g["gate_id"]: g for g in report["gates"]}
+    for gate in ("hole-punching", "ears"):
+        assert checked[gate]["passed"]
+        assert len(set(checked[gate]["evidence_event_ids"])) == 3
+    assert run("interview", "status", sid)["data"]["gates"] == report["gates"]
     draft = run("spec", "compile", sid)
     assert draft["state"] != "SpecComplete"
     assert len(draft["data"]["kirk"]["sections"]) == 16
     assert [r["text"] for r in draft["data"]["spec"]["requirements"]] == requirements
+    assert draft["data"]["spec"]["gate_results"] == report["gates"]
+    assert draft["data"]["kirk"]["sections"][-1]["metadata"]["gate_results"] == report["gates"]
     assert draft == run("spec", "compile", sid)
     export = run("interview", "export", sid)["data"]
     assert Path(export["export_path"]).parent == Path(root)
