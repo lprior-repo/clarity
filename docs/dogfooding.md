@@ -55,8 +55,26 @@ The task starts with open questions. Confirm source paths, concrete fixtures, ac
 
 ```sh
 python3 tests/dogfood.py
+python3 tests/review.py
 moon run clarity-web:test -- --no-fail-fast
 moon run clarity-web:quick
 ```
 
 The Python test uses temporary sessions, exercises pause and resume in separate processes, checks stale submissions and validates both output files with CUE.
+
+## Check an independent review
+
+Use the same session database and toolchain that produced the saved bundle.
+
+```sh
+scripts/clarity-review ./my-first-plan --prepare ./review-checklists
+scripts/clarity-review ./my-first-plan --report ./wardley-report.json
+```
+
+The checker rebuilds the plan from the live session and compares all four saved files byte for byte. Reformatting JSON also changes the bytes. If they differ, keep the originals and resume the session into a new directory. A bundle hash binds the exact files and reviewer schema. A separate event prefix hash identifies the source history.
+
+Each checklist contains one role's scope, allowed event IDs, missing evidence and the two hashes. The checklists omit answer text and verdicts. Reviewers need to examine the relevant evidence separately. An event ID alone cannot establish that a claim is correct.
+
+Save each independent assessment as a private JSON object with two fields. Use the checklist's `bundle_hash` and a `report` object conforming to `#ReviewerReport` in [the CUE schema](../schemas/reviewer-report.cue). Copy the checklist's `reviewed_event_prefix_hash` into the report. Use category keys from `eligible_event_ids` as claim `gate_id` values. Repeat `--report` for up to six distinct roles. Keep the report files alongside the bundle for later checks. The command reads them locally and writes status JSON to stdout.
+
+The checker returns 4 for pending release review, 5 for an invalid bundle or report and 7 for an unavailable tool. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
