@@ -5,6 +5,7 @@ use super::{
   EventEnvelope, FjallEventStore, Uuid, Value,
 };
 use assessment::Assessment;
+use bead::validate_requirement;
 use clarity_web::domain::HolePunchingResults;
 use clarity_web::storage::canonical_sha256;
 use std::io::{BufRead, Read, Write};
@@ -69,34 +70,6 @@ const QUESTIONS: [(&str, &str); 17] = [
   ),
 ];
 
-fn validate_requirement(index: usize, answer: &str) -> Result<(), &'static str> {
-  let lower = answer.to_ascii_lowercase();
-  let Some((subject, behavior)) = lower.split_once(" shall ") else {
-    return Err("Include a subject, shall and an observable behavior");
-  };
-  if behavior.trim_matches([' ', '.']).is_empty() {
-    return Err("Describe the expected behavior after shall");
-  }
-  let condition = |prefix: &str| {
-    subject
-      .strip_prefix(prefix)
-      .and_then(|s| s.split_once(','))
-      .is_some_and(|(trigger, actor)| !trigger.trim().is_empty() && !actor.trim().is_empty())
-  };
-  match index {
-    14 if subject.starts_with("the ") && !behavior.starts_with("not ") => Ok(()),
-    15 if condition("when ") => Ok(()),
-    16 if condition("if ")
-      && behavior
-        .strip_prefix("not ")
-        .is_some_and(|s| !s.trim_matches([' ', '.']).is_empty()) =>
-    {
-      Ok(())
-    }
-    _ => Err("Use the requirement pattern shown in the question."),
-  }
-}
-
 fn failure(
   command: &'static str,
   id: &str,
@@ -152,12 +125,17 @@ pub fn load(
     }
     match event.event_type.as_str() {
       "AnswerRecorded"
-        if index <= QUESTIONS.len()
+        if index
+          .checked_sub(1)
+          .and_then(|n| QUESTIONS.get(n))
+          .is_some_and(|(label, _)| {
+            event.payload.get("section").and_then(Value::as_str) == Some(*label)
+          })
           && event
             .payload
             .get("answer")
             .and_then(Value::as_str)
-            .is_some() => {}
+            .is_some_and(|answer| !answer.trim().is_empty()) => {}
       "InterviewAborted" if Some(events.len()) == index.checked_add(1) => {
         if !matches!(cmd, "interview status" | "interview export") {
           return Err(failure(
@@ -273,10 +251,19 @@ fn validate_answer(
 
 pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
   const CMD: &str = "interview answer";
+  let expected_seq = expected_seq.ok_or_else(|| {
+    failure(
+      CMD,
+      id,
+      2,
+      "ExpectedSequenceRequired",
+      "Pass --expected-seq with the last_seq of the prompt you answered.",
+    )
+  })?;
   let text = read_answer(CMD, id)?;
   let store = open_store(CMD, Some(id.into()))?;
   let mut events = load(&store, CMD, id)?;
-  if expected_seq.is_some_and(|seq| events.last().is_none_or(|e| e.seq != seq)) {
+  if events.last().is_none_or(|e| e.seq != expected_seq) {
     return Err(failure(
       CMD,
       id,
@@ -307,7 +294,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
   event.payload = json!({"section":section,"answer":text.trim()});
   store
     .append_event_sync_all(&event)
-    .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
+    .map_err(|e| super::write_failure(CMD, id, &e))?;
   events.push(event);
   summary(CMD, id, &events)
 }
@@ -375,18 +362,32 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
     .collect();
   store
     .append_batch_sync_all(&events)
-    .map_err(|e| storage_failure(CMD, Some(new_id.clone()), e.to_string()))?;
+    .map_err(|e| super::write_failure(CMD, &new_id, &e))?;
   summary(CMD, &new_id, &events)
 }
 
-pub fn list() -> Output {
+pub fn list(limit: usize, after: Option<&str>) -> Output {
   const CMD: &str = "sessions list";
-  let mut heads = open_store(CMD, None)?
-    .session_heads()
-    .map_err(|e| storage_failure(CMD, None, e.to_string()))?;
-  heads.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+  let (heads, next) = open_store(CMD, None)?
+    .session_page(limit, after)
+    .map_err(|e| {
+      if matches!(e, super::FjallStoreError::InvalidPage) {
+        let mut err = failure(
+          CMD,
+          "",
+          2,
+          "InvalidPage",
+          "Choose a limit from 1 to 1000 and a cursor returned by sessions list.",
+        );
+        err.session_id = None;
+        err.remediation = None;
+        err
+      } else {
+        storage_failure(CMD, None, e.to_string())
+      }
+    })?;
   let rows:Vec<_>=heads.iter().map(|e|json!({"session_id":e.session_id,"state":state_after_event(&e.event_type),"last_seq":e.seq,"updated_at":e.created_at})).collect();
-  let human = heads
+  let mut human = heads
     .iter()
     .map(|e| {
       format!(
@@ -398,12 +399,16 @@ pub fn list() -> Output {
     })
     .collect::<Vec<_>>()
     .join("\n");
+  if let Some(cursor) = &next {
+    human =
+      format!("{human}\nMore sessions: clarity sessions list --limit {limit} --after {cursor}");
+  }
   Ok(CliOutput {
     command: CMD,
     session_id: None,
     state: None,
     last_seq: 0,
-    data: json!({"sessions":rows}),
+    data: json!({"sessions":rows,"next_cursor":next}),
     warnings: Vec::new(),
     human: if heads.is_empty() {
       "No sessions yet.".into()

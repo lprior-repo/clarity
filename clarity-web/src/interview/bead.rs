@@ -47,27 +47,97 @@ fn split<'a>(text: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)> {
   ))
 }
 
-fn ears(s: &Scenario<'_>) -> Option<Value> {
-  let (_, always) = split(s.invariant, " shall ")?;
-  let (when, response) = split(s.event, " shall ")?;
-  let (trigger, _) = when.split_once(',')?;
-  let (condition, forbidden) = split(s.unwanted, " shall not ")?;
-  let (cause, _) = condition.split_once(',')?;
-  Some(json!({
-    "ubiquitous":[format!("THE SYSTEM SHALL {always}")],
-    "event_driven":[{"trigger":format!("WHEN {}",trigger.get(5..)?.trim()),"shall":format!("THE SYSTEM SHALL {response}")}],
-    "unwanted":[{"condition":format!("IF {}",cause.get(3..)?.trim()),"shall_not":format!("THE SYSTEM SHALL NOT {forbidden}"),
-      "because":format!("Prevent this failure: {}",s.edge)}]
-  }))
+struct Requirement<'a> {
+  condition: &'a str,
+  actor: &'a str,
+  behavior: &'a str,
 }
 
-fn tests(s: &Scenario<'_>) -> Value {
-  json!({
-    "happy_paths":[{"name":"test_scenario_success","given":s.persona,"when":s.trigger,
-       "then":[s.event,s.invariant],"real_input":s.trigger,"expected_output":s.outcome}],
-    "error_paths":[{"name":"test_scenario_failure","given":s.trigger,"when":s.edge,
-       "then":[s.unwanted],"real_input":s.edge,"expected_output":null,"expected_error":s.unwanted}]
+fn parse_requirement(index: usize, text: &str) -> Option<Requirement<'_>> {
+  let (subject, response) = split(text, " shall ")?;
+  let (condition, actor) = match index {
+    14 if subject.to_ascii_lowercase().starts_with("the ") => ("", subject),
+    15 | 16 => {
+      let prefix = if index == 15 { "when " } else { "if " };
+      let (clause, actor) = subject.rsplit_once(',')?;
+      if !clause.to_ascii_lowercase().starts_with(prefix) {
+        return None;
+      }
+      let body = clause.get(prefix.len()..)?.trim();
+      if body.is_empty() {
+        return None;
+      }
+      (body, actor.trim())
+    }
+    _ => return None,
+  };
+  let lower = response.to_ascii_lowercase();
+  let behavior = match index {
+    16 if lower.starts_with("not ") => response.get(4..)?.trim(),
+    16 => return None,
+    14 if lower.starts_with("not ") => return None,
+    _ => response,
+  };
+  if actor.is_empty()
+    || actor.eq_ignore_ascii_case("the")
+    || behavior.trim_matches([' ', '.']).is_empty()
+  {
+    return None;
+  }
+  Some(Requirement {
+    condition,
+    actor,
+    behavior,
   })
+}
+
+pub(super) fn validate_requirement(index: usize, answer: &str) -> Result<(), &'static str> {
+  parse_requirement(index, answer).map(|_| ()).ok_or(
+    "Use the requirement pattern shown in the question with an actor and observable behavior.",
+  )
+}
+
+struct Requirements<'a> {
+  invariant: Requirement<'a>,
+  event: Requirement<'a>,
+  unwanted: Requirement<'a>,
+}
+
+impl<'a> Requirements<'a> {
+  fn parse(s: &Scenario<'a>) -> Option<Self> {
+    Some(Self {
+      invariant: parse_requirement(14, s.invariant)?,
+      event: parse_requirement(15, s.event)?,
+      unwanted: parse_requirement(16, s.unwanted)?,
+    })
+  }
+
+  fn trigger(&self) -> String {
+    format!("WHEN {}", self.event.condition)
+  }
+  fn failure(&self) -> String {
+    format!("IF {}", self.unwanted.condition)
+  }
+
+  fn ears(&self) -> Value {
+    json!({
+      "ubiquitous":[format!("THE SYSTEM SHALL {}", self.invariant.behavior)],
+      "ubiquitous_actors":[self.invariant.actor],
+      "event_driven":[{"trigger":self.trigger(),"actor":self.event.actor,"shall":format!("THE SYSTEM SHALL {}", self.event.behavior)}],
+      "unwanted":[{"condition":self.failure(),"actor":self.unwanted.actor,
+        "shall_not":format!("THE SYSTEM SHALL NOT {}",self.unwanted.behavior),
+        "because":format!("The recorded failure condition is {}",self.unwanted.condition)}]
+    })
+  }
+
+  fn tests(&self, s: &Scenario<'_>) -> Value {
+    json!({
+      "happy_paths":[{"name":"test_scenario_success","given":s.persona,"when":self.trigger(),
+        "then":[s.event,s.invariant],"real_input":null,"expected_output":self.event.behavior}],
+      "error_paths":[{"name":"test_scenario_failure","given":s.trigger,"when":self.failure(),
+        "then":[s.unwanted],"real_input":null,"expected_output":null}]
+    })
+  }
 }
 
 fn gate(name: &str, before: &str, check: &str, evidence: &str) -> Value {
@@ -103,13 +173,14 @@ fn review(s: &Scenario<'_>) -> Value {
     "open_clarifications":[{"question":"[NEEDS CLARIFICATION: Which source files, permissions and test fixtures apply to this change?]",
       "context":s.scope,"options":["Confirm the proposed scope","Revise the task boundary"],
       "default_if_unresolved":"Hold implementation for review."}],
-    "assumptions":[{"assumption":"Priority 2, two hours and no new authorization requirement are provisional.",
+    "assumptions":[{"assumption":"Priority 2 and two hours are provisional. Authentication requirements await confirmation.",
       "validation_method":"Confirm ownership, access requirements and effort before scheduling.",
       "risk_if_wrong":"The estimate or access contract may be incorrect."}]
   })
 }
 
 fn payload(s: &Scenario<'_>, ids: &[&str]) -> Option<Value> {
+  let req = Requirements::parse(s)?;
   let title: String = s.scope.chars().take(110).collect();
   Some(json!({
     "canonical_task_id":TASK,"title":format!("Scenario: {title}"),"type":"task","priority":2,"effort_estimate":"2hr",
@@ -118,18 +189,20 @@ fn payload(s: &Scenario<'_>, ids: &[&str]) -> Option<Value> {
       "path":"kirk.json","evidence_event_ids":ids}],
     "verification_lanes":["unit","integration","manual-qa"],"moon_commands":[TEST,"moon run :ci"],
     "security_privacy_notes":["Contains private interview text. Review before sharing."],
-    "clarifications":review(s),"ears_requirements":ears(s)?,
-    "contracts":{"preconditions":{"auth_required":false,"required_inputs":[],"system_state":[s.trigger]},
+    "clarifications":review(s),"ears_requirements":req.ears(),
+    "contracts":{"preconditions":{"auth_required":null,"required_inputs":[],"system_state":[s.trigger]},
       "postconditions":{"state_changes":[s.outcome],"return_guarantees":[{"field":"outcome","guarantee":s.event}]},
       "invariants":[s.invariant,s.unwanted]},
     "research_requirements":{"files_to_read":[{"path":"spec.json","what_to_extract":"Requirements and supporting events"}],
-      "research_questions":[{"question":"Which existing behavior must remain unchanged?","answered":false}],
+      "research_questions":[{"question":"Which existing behavior must remain unchanged?","answered":false},
+        {"question":"What concrete inputs exercise each path, and what error or observable state proves the failure handling?","answered":false},
+        {"question":format!("How should this additional edge case be tested? {}",s.edge),"answered":false}],
       "research_complete_when":["Reproduce the problem and confirm the change boundary with the owner."]},
-    "inversions":{"integration_failures":[{"failure":s.edge,"prevention":s.unwanted,"test_for_it":"test_scenario_failure"}]},
-    "acceptance_tests":tests(s),
+    "inversions":{"integration_failures":[{"failure":req.failure(),"prevention":s.unwanted,"test_for_it":"test_scenario_failure"}]},
+    "acceptance_tests":req.tests(s),
     "e2e_tests":{"pipeline_test":{"name":"test_full_scenario","description":s.scope,"setup":{},
       "execute":{"command":TEST,"timeout_ms":300_000},"verify":{"exit_code":0}},
-      "e2e_scenarios":[{"name":"Primary scenario","description":s.problem,"steps":[{"action":s.trigger,"verify":s.outcome},{"action":s.edge,"verify":s.unwanted}]}]},
+      "e2e_scenarios":[{"name":"Primary scenario","description":s.problem,"steps":[{"action":req.trigger(),"verify":s.event},{"action":req.failure(),"verify":s.unwanted}]}]},
     "verification_checkpoints":{
       "gate_0_research":gate("Research","Tests",s.problem,"Reproduction notes"),
       "gate_1_tests":gate("Tests","Implementation",s.event,"Failing test output"),

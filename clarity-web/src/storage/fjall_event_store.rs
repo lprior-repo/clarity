@@ -12,7 +12,7 @@
 //! is the canonical storage foundation for `MASTER_DOC.md` event-sourced CLI
 //! sessions.
 
-use std::{path::Path, sync::Mutex};
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,16 @@ const SESSION_HASH_BYTES: usize = 16;
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum FjallStoreError {
+  #[error("commit outcome unknown for sequence {attempted} after {previous}: {message}")]
+  CommitOutcomeUnknown {
+    previous: u64,
+    attempted: u64,
+    message: String,
+  },
+
+  #[error("invalid session page size or cursor")]
+  InvalidPage,
+
   #[error("database is already open")]
   DatabaseAlreadyOpen,
 
@@ -68,7 +78,7 @@ pub struct EventEnvelope {
 }
 
 pub struct FjallEventStore {
-  writer: Mutex<()>,
+  writer: Mutex<bool>,
   db: fjall::Database,
   events: fjall::Keyspace,
   snapshots: fjall::Keyspace,
@@ -89,7 +99,7 @@ impl FjallEventStore {
   pub fn open(path: impl AsRef<Path>) -> Result<Self, FjallStoreError> {
     let db = fjall::Database::builder(path.as_ref()).open()?;
     Ok(Self {
-      writer: Mutex::new(()),
+      writer: Mutex::new(true),
       events: open_keyspace(&db, "events")?,
       snapshots: open_keyspace(&db, "snapshots")?,
       locks: open_keyspace(&db, "locks")?,
@@ -117,6 +127,14 @@ impl FjallEventStore {
   /// Rejects empty, oversized, mixed-session, non-contiguous or stale batches.
   /// A persistence error requires reopening and checking the committed head.
   pub fn append_batch_sync_all(&self, events: &[EventEnvelope]) -> Result<(), FjallStoreError> {
+    self.append_with_sync(events, |db| db.persist(fjall::PersistMode::SyncAll))
+  }
+
+  fn append_with_sync(
+    &self,
+    events: &[EventEnvelope],
+    sync: impl FnOnce(&fjall::Database) -> Result<(), fjall::Error>,
+  ) -> Result<(), FjallStoreError> {
     let event = events
       .first()
       .filter(|_| events.len() <= 128)
@@ -136,10 +154,13 @@ impl FjallEventStore {
     }
     // Fjall excludes other processes. Serialize the head check through SyncAll
     // for callers sharing this store within one process.
-    let _writer = self
+    let mut writable = self
       .writer
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    if !*writable {
+      return Err(FjallStoreError::WriterUnavailable);
+    }
     let head = self
       .events
       .prefix(session_key_prefix(&event.session_id))
@@ -158,40 +179,64 @@ impl FjallEventStore {
         received: event.seq,
       });
     }
-    batch.commit()?;
-    self.db.persist(fjall::PersistMode::SyncAll)?;
+    let attempted = events.last().ok_or(FjallStoreError::InvalidBatch)?.seq;
+    if let Err(error) = batch.commit().and_then(|()| sync(&self.db)) {
+      // The commit may already be visible. Force a reopen before any new write.
+      *writable = false;
+      drop(writable);
+      return Err(FjallStoreError::CommitOutcomeUnknown {
+        previous: event.seq.saturating_sub(1),
+        attempted,
+        message: error.to_string(),
+      });
+    }
     Ok(())
   }
 
-  /// Read session heads in key order, including sessions predating the index.
+  /// Return newest sessions first. The exclusive cursor encodes timestamp and
+  /// session ID, so ties remain stable and the cursor needs no separate lookup.
   ///
   /// # Errors
-  /// Returns an error for unreadable events or excessive session counts.
-  pub fn session_heads(&self) -> Result<Vec<EventEnvelope>, FjallStoreError> {
-    self
-      .events
-      .iter()
-      .try_fold(Vec::<EventEnvelope>::new(), |mut heads, guard| {
-        let value = guard.value()?;
-        let event: EventEnvelope = serde_json::from_slice(value.as_ref()).map_err(|error| {
-          FjallStoreError::Serialization {
-            message: error.to_string(),
-          }
+  /// Rejects unreadable records, invalid cursor formats and unbounded page sizes.
+  pub fn session_page(
+    &self,
+    limit: usize,
+    after: Option<&str>,
+  ) -> Result<(Vec<EventEnvelope>, Option<String>), FjallStoreError> {
+    if !(1..=1000).contains(&limit) || after.is_some_and(|s| s.len() > 512 || !s.contains('/')) {
+      return Err(FjallStoreError::InvalidPage);
+    }
+    // Keys group each session by hash, then sequence. Walking backwards selects
+    // the latest event once. Keep only one page in memory, never the transcripts.
+    let mut page = BTreeMap::new();
+    let mut previous = None;
+    let mut more = false;
+    for entry in self.events.iter().rev() {
+      let value = entry.value()?;
+      let mut event: EventEnvelope =
+        serde_json::from_slice(value.as_ref()).map_err(|error| FjallStoreError::Serialization {
+          message: error.to_string(),
         })?;
-        if let Some(head) = heads
-          .last_mut()
-          .filter(|head| head.session_id == event.session_id)
-        {
-          *head = event;
-        } else if heads.len() < 10_000 {
-          heads.push(event);
-        } else {
-          return Err(FjallStoreError::Fjall {
-            message: "session limit exceeded".into(),
-          });
-        }
-        Ok(heads)
-      })
+      if previous.as_ref() == Some(&event.session_id) {
+        continue;
+      }
+      previous = Some(event.session_id.clone());
+      let cursor = format!("{}/{}", event.created_at, event.session_id);
+      if after.is_some_and(|upper| cursor.as_str() >= upper) {
+        continue;
+      }
+      event.payload = serde_json::Value::Null;
+      page.insert(cursor, event);
+      if page.len() > limit {
+        more = true;
+        page.pop_first();
+      }
+    }
+    let next = page
+      .first_key_value()
+      .filter(|_| more)
+      .map(|(cursor, _)| cursor.clone());
+    Ok((page.into_values().rev().collect(), next))
   }
 
   /// Load all events for a session from the canonical event keyspace.
@@ -273,5 +318,84 @@ mod tests {
       event_hash: None,
     };
     store.append_event_sync_all(&event)
+  }
+
+  fn fixture() -> EventEnvelope {
+    EventEnvelope {
+      session_id: "base".into(),
+      seq: 1,
+      event_id: "first".into(),
+      event_type: "InterviewStarted".into(),
+      payload: serde_json::json!({"profile":"rust-cli"}),
+      created_at: "2026-01-01T00:00:00Z".into(),
+      idempotency_key: "start".into(),
+      schema_version: "1.0.0".into(),
+      actor: "System".into(),
+      prev_event_hash: None,
+      event_hash: None,
+    }
+  }
+
+  #[test]
+  fn sync_failure_requires_reconciliation() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let event = fixture();
+    let result = store.append_with_sync(std::slice::from_ref(&event), |_| {
+      Err(std::io::Error::other("injected sync failure").into())
+    });
+    assert_eq!(store.load_events("base")?, std::slice::from_ref(&event));
+    let error = result.expect_err("sync failed");
+    assert!(matches!(
+      error,
+      FjallStoreError::CommitOutcomeUnknown {
+        previous: 0,
+        attempted: 1,
+        ..
+      }
+    ));
+    assert_eq!(
+      store.append_event_sync_all(&event),
+      Err(FjallStoreError::WriterUnavailable)
+    );
+    drop(store);
+    let reopened = FjallEventStore::open(dir.path())?;
+    assert_eq!(reopened.load_events("base")?, std::slice::from_ref(&event));
+    assert!(reopened.append_event_sync_all(&event).is_err());
+    Ok(())
+  }
+
+  #[test]
+  fn discovery_above_ten_thousand() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let mut batch = store.db.batch();
+    for n in 0..=10_000 {
+      let event = EventEnvelope {
+        session_id: format!("session-{n:05}"),
+        ..fixture()
+      };
+      batch.insert(
+        &store.events,
+        event_key(&event.session_id, 1),
+        serde_json::to_vec(&event)?,
+      );
+    }
+    batch.commit()?;
+    let (heads, cursor) = store.session_page(1000, None)?;
+    assert_eq!(heads.len(), 1000);
+    assert_eq!(
+      heads.first().map(|e| e.session_id.as_str()),
+      Some("session-10000")
+    );
+    let (next, _) = store.session_page(1000, cursor.as_deref())?;
+    assert_eq!(
+      next.first().map(|e| e.session_id.as_str()),
+      Some("session-09000")
+    );
+    let (last, end) = store.session_page(1000, Some("2026-01-01T00:00:00Z/session-00001"))?;
+    assert_eq!(last.len(), 1);
+    assert!(end.is_none());
+    Ok(())
   }
 }

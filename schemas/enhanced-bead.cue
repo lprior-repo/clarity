@@ -28,6 +28,11 @@ import "strings"
 	clarifications:       #Clarifications          // Section 0
 	ears_requirements:    #EarsRequirements        // Section 1
 	contracts:            #KirkContracts           // Section 2
+	// Only pending drafts may defer the access decision and concrete fixtures.
+	if clarifications.clarification_status == "RESOLVED" {
+		contracts: preconditions: auth_required: bool
+		acceptance_tests: #ConcreteTests
+	}
 	research_requirements: #ResearchRequirements   // Section 2.5
 	inversions:           #InversionAnalysis       // Section 3
 	acceptance_tests:     #AcceptanceTests         // Section 4
@@ -111,6 +116,7 @@ import "strings"
 #EarsRequirements: {
 	// Pattern 1: Universal truths (always true)
 	ubiquitous: [...#UbiquitousRequirement]
+	ubiquitous_actors?: [...string]
 
 	// Pattern 2: Trigger-response pairs
 	event_driven: [...#EventDrivenRequirement]
@@ -134,6 +140,7 @@ import "strings"
 #UbiquitousRequirement: string & =~"^THE SYSTEM SHALL .+"
 
 #EventDrivenRequirement: {
+	actor?: string
 	trigger: string & =~"^WHEN .+"
 	shall:   string & =~"^THE SYSTEM SHALL .+"
 }
@@ -149,6 +156,7 @@ import "strings"
 }
 
 #UnwantedRequirement: {
+	actor?: string
 	condition: string & =~"^IF .+"
 	shall_not: string & =~"^THE SYSTEM SHALL NOT .+"
 	because:   string & strings.MinRunes(10)  // Must explain why
@@ -171,7 +179,7 @@ import "strings"
 }
 
 #Preconditions: {
-	auth_required:   bool
+	auth_required:   bool | null
 	required_inputs: [...#InputSpec]
 	system_state?:   [...string]
 }
@@ -272,7 +280,7 @@ import "strings"
 	then:  [...string] & [_, ...]  // At least one assertion
 
 	// Real data - no placeholders allowed
-	real_input:      string
+	real_input:      string | null  // null only while a draft awaits a fixture
 	expected_output: string | null  // null for error path tests
 	expected_error?: string
 }
@@ -595,7 +603,17 @@ import "strings"
 // ============================================================================
 
 // A bead is only valid if it passes ALL quality gates
-#ValidBead: #ClarityEnhancedBead
+#ConcreteTests: {
+	happy_paths: [...{real_input: string, ...}]
+	error_paths: [...{real_input: string, ...}]
+	...
+}
+
+#ValidBead: #ClarityEnhancedBead & {
+	clarifications: clarification_status: "RESOLVED"
+	contracts: preconditions: auth_required: bool
+	acceptance_tests: #ConcreteTests
+}
 
 // Lightweight validation for in-progress beads
 #DraftBead: #EnhancedBead & {

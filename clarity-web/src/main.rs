@@ -65,7 +65,7 @@ enum InterviewCommand {
     #[arg(long)]
     profile: RustProfile,
   },
-  /// Read one answer from stdin. Finish a line with Enter.
+  /// Read one answer from stdin. Requires --expected-seq from the displayed prompt.
   Answer {
     session_id: String,
     #[arg(long)]
@@ -116,9 +116,14 @@ enum BeadsCommand {
   Emit { session_id: String },
 }
 
-#[derive(Copy, Clone, Subcommand)]
+#[derive(Clone, Subcommand)]
 enum SessionsCommand {
-  List,
+  List {
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    #[arg(long)]
+    after: Option<String>,
+  },
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -239,7 +244,7 @@ fn run_beads(command: BeadsCommand) -> Result<CliOutput, CliFailure> {
 
 fn run_sessions(command: SessionsCommand) -> Result<CliOutput, CliFailure> {
   match command {
-    SessionsCommand::List => interview::list(),
+    SessionsCommand::List { limit, after } => interview::list(limit, after.as_deref()),
   }
 }
 
@@ -247,13 +252,9 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
   let session_id = format!("clarity-{}", Uuid::new_v4());
   let store = open_store("interview start", None)?;
   let event = interview_started_event(&session_id, profile);
-  store.append_event_sync_all(&event).map_err(|error| {
-    storage_failure(
-      "interview start",
-      Some(session_id.clone()),
-      error.to_string(),
-    )
-  })?;
+  store
+    .append_event_sync_all(&event)
+    .map_err(|error| write_failure("interview start", &session_id, &error))?;
   interview::summary("interview start", &session_id, &[event])
 }
 
@@ -274,13 +275,9 @@ fn abort_session(session_id: &str) -> Result<CliOutput, CliFailure> {
     "interview abort",
     "Aborted",
   );
-  store.append_event_sync_all(&event).map_err(|error| {
-    storage_failure(
-      "interview abort",
-      Some(session_id.to_string()),
-      error.to_string(),
-    )
-  })?;
+  store
+    .append_event_sync_all(&event)
+    .map_err(|error| write_failure("interview abort", session_id, &error))?;
   Ok(CliOutput {
     command: "interview abort",
     session_id: Some(session_id.to_string()),
@@ -404,6 +401,21 @@ fn default_db_root() -> Result<PathBuf, String> {
   )
 }
 
+fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> CliFailure {
+  if let FjallStoreError::CommitOutcomeUnknown {
+    previous,
+    attempted,
+    ..
+  } = error
+  {
+    return CliFailure{command,session_id:Some(id.into()),state:None,last_seq:*previous,exit_code:7,
+      error_code:"CommitOutcomeUnknown",
+      message:format!("Session {id} may already contain sequence {attempted}. The last confirmed sequence was {previous}."),
+      remediation:Some("Reopen the session with interview status before retrying. Do not repeat a write that already advanced the sequence.")};
+  }
+  storage_failure(command, Some(id.into()), error.to_string())
+}
+
 const fn storage_failure(
   command: &'static str,
   session_id: Option<String>,
@@ -513,6 +525,25 @@ const fn serialization_failure(message: String) -> CliFailure {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn uncertain_writes_preserve_the_last_confirmed_sequence() {
+    let failure = write_failure(
+      "interview answer",
+      "session-a",
+      &FjallStoreError::CommitOutcomeUnknown {
+        previous: 4,
+        attempted: 5,
+        message: "sync failed".into(),
+      },
+    );
+    assert_eq!(failure.last_seq, 4);
+    assert_eq!(failure.error_code, "CommitOutcomeUnknown");
+    assert!(failure.message.contains("session-a"));
+    assert!(failure
+      .remediation
+      .is_some_and(|msg| msg.contains("interview status")));
+  }
 
   #[test]
   fn rust_profile_serializes_to_master_doc_values() {

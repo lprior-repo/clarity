@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn test_vorp_score_passes() {
-        let passing = VorpScore::new(0.6, 0.6, 0.6, 0.6);
+        let passing = VorpScore::new(0.75, 0.75, 0.75, 0.75);
         assert!(passing.passes());
 
         let failing = VorpScore::new(0.4, 0.4, 0.4, 0.4);

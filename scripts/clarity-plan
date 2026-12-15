@@ -18,12 +18,17 @@ def command(*args, answer=None):
                             capture_output=True, timeout=30, check=False)
     if result.returncode:
         try:
-            error = json.loads(result.stderr)["error"]
+            failure = json.loads(result.stderr)
+            error = failure["error"]
         except (KeyError, ValueError):
             sys.exit(result.stderr)
         print(error["message"], file=sys.stderr)
         if error["error_code"] == "InvalidAnswer":
             return None
+        if error["error_code"] == "CommitOutcomeUnknown":
+            if failure.get("session_id"):
+                print(f"Check session {failure['session_id']}", file=sys.stderr)
+            print(error.get("remediation") or "Check status before retrying.", file=sys.stderr)
         sys.exit(result.returncode)
     return json.loads(result.stdout)
 
@@ -98,6 +103,16 @@ def revise(state, number):
             return updated
 
 
+def read_input(action):
+    try:
+        return action()
+    except EOFError:
+        sys.exit("Input ended before completion. Resume the saved session to continue.")
+    except KeyboardInterrupt:
+        print("Interrupted. Check your session before retrying.", file=sys.stderr)
+        sys.exit(130)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -116,24 +131,19 @@ def main():
     state = (command("interview", "resume", args.resume) if args.resume
              else command("interview", "start", "--profile", args.profile))
     if args.revise is not None:
-        try:
-            state = revise(state, args.revise)
-        except (EOFError, KeyboardInterrupt):
-            print("Revision cancelled.")
-            return
+        state = read_input(lambda: revise(state, args.revise))
     sid = state["session_id"]
     kit = os.environ.get("CLARITY_PLAN_LAUNCHER")
-    launcher = f"{shlex.quote(kit)} plan" if kit else "clarity-plan"
-    print(f"Resume with {launcher} --resume {sid}", flush=True)
+    resume = [kit, "plan"] if kit else [str(Path(__file__).resolve())]
+    resume.extend(["--resume", sid])
+    if args.output:
+        resume.extend(["--output", str(args.output.absolute())])
+    print(f"Resume with {shlex.join(resume)}", flush=True)
     print("Answers are stored locally in plaintext. Omit secrets. Type /pause to stop.")
     while state["data"]["question"]:
         counts = state["data"]["question_counts"]
         print(f"\n{counts['answered'] + 1}/{counts['total']}  {state['data']['question']}")
-        try:
-            line = input("> ")
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return
+        line = read_input(lambda: input("> "))
         if line.strip() == "/pause":
             return
         state = command("interview", "answer", sid, "--expected-seq",

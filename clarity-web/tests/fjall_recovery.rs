@@ -150,3 +150,21 @@ fn rejected_batch_never_publishes_a_partial_session() -> TestResult {
   );
   Ok(())
 }
+
+#[test]
+fn reject_mislabeled_answer_before_replay() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let db = FjallEventStore::open(root.path())?;
+  let mut misplaced = event(2, "second");
+  misplaced.event_type = "AnswerRecorded".into();
+  misplaced.payload = json!({"answer":"A user", "section":"Target Persona"});
+  db.append_batch_sync_all(&[event(1, "first"), misplaced])?;
+  drop(db);
+  let output = cli(root.path())
+    .args(["interview", "resume", SESSION])
+    .output()?;
+  assert_eq!(output.status.code(), Some(7));
+  let error: Value = serde_json::from_slice(&output.stderr)?;
+  assert_eq!(error["error"]["error_code"], "InvalidHistory");
+  Ok(())
+}

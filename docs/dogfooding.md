@@ -18,7 +18,11 @@ target/debug/clarity-web sessions list
 scripts/clarity-plan --resume SESSION_ID --output ./continued-plan
 ```
 
-If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. Scripts using the binary directly should pass `--expected-seq` with the `last_seq` from `--json interview resume`.
+The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, unexpected end of input exits 1 and Ctrl-C exits 130. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
+
+Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the returned `next_cursor` to `--after` for the next page.
+
+If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. Scripts using the binary directly must pass `--expected-seq` with the `last_seq` from `--json interview resume`.
 
 If another command has the same database open, the CLI returns `DatabaseAlreadyOpen` with exit code 6. Wait for the command to finish and resume the session. After an interruption, check `interview status SESSION_ID` before retrying. The answer may already have been saved even if the terminal did not display the next question. Never remove the database lock file to force a retry.
 
@@ -44,8 +48,10 @@ For automation, read the source sequence from `interview status SESSION_ID --jso
 
 A freeform answer works for each prompt. To get text scores, enter the following answers on one line each. The vertical bar separates parts.
 
-- For question 3, enter three risks in the form `technical: reason | adoption: reason | resources: reason`. Other categories are `problem`, `business`, `timing` and `competition`. Give a concrete reason for each risk. Each specificity score must reach 0.30 and the mean must reach 0.60.
+- For question 3, enter three risks in the form `technical: reason | adoption: reason | resources: reason`. Other categories are `problem`, `business`, `timing` and `competition`. Give three distinct reasons. Case, spacing and punctuation alone do not distinguish them. Each specificity score must reach 0.30 and the mean must reach 0.60.
 - For question 7, enter four explanations in order using `benefit | how users notice | evidence of need | how to deliver`. Each dimension must reach 0.70 and the mean must reach 0.75.
+
+Each scored part needs at least four distinct words to earn any points. Use the prefix `freeform:` for a longer shell pipeline with multiple vertical bars to skip scoring. A single pipe in ordinary prose or a logical OR is accepted.
 
 These scores use word counts, numbers and keywords. They cannot verify claims or replace review. Freeform answers appear as unassessed. A low or missing score still allows a draft. Inspect `assessment.json` for the individual scores, source event IDs and pending release status.
 
@@ -63,18 +69,20 @@ Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change
 
 The task maps one scenario to success and failure tests, research questions, implementation steps and verification checkpoints. Its source event IDs connect the proposal to the interview. The ID is stable for the same session, task, schema and payload.
 
-The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2, two hours and no new authentication requirement are provisional defaults. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. No issue is sent to an external tracker.
+The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires concrete values. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. No issue is sent to an external tracker.
 
 ## Verify locally
 
 ```sh
 python3 tests/dogfood.py
 python3 tests/review.py
+python3 tests/workflow.py
+python3 tests/requirements.py
 moon run clarity-web:test -- --no-fail-fast
 moon run clarity-web:quick
 ```
 
-The Python test uses temporary sessions, exercises pause and resume in separate processes, checks stale submissions and validates both output files with CUE.
+The Python tests use temporary sessions to check interruption, revision, scoring, evidence, packaging and CUE validation. Packaging rebuilds the committed HEAD in a clean checkout. Commit intended changes before running `tests/local-kit.sh` with `CUE_ARCHIVE` set.
 
 ## Check an independent review
 
@@ -90,6 +98,8 @@ The checker rebuilds the plan from the live session and compares all four saved 
 Each checklist contains one role's scope, allowed event IDs, missing evidence and the two hashes. The checklists omit answer text and verdicts. Reviewers need to examine the relevant evidence separately. An event ID alone cannot establish that a claim is correct.
 
 Save each independent assessment as a private JSON object with two fields. Use the checklist's `bundle_hash` and a `report` object conforming to `#ReviewerReport` in [the CUE schema](../schemas/reviewer-report.cue). Copy the checklist's `reviewed_event_prefix_hash` into the report. Use category keys from `eligible_event_ids` as claim `gate_id` values. Repeat `--report` for up to six distinct roles. Keep the report files alongside the bundle for later checks. The command reads them locally and writes status JSON to stdout.
+
+Supply all required lists explicitly, even when empty. Cite at least one eligible event per category and keep all citations within the combined eligible events. Low confidence and unrecoverable findings can both apply.
 
 The checker returns 4 for pending release review, 5 for an invalid bundle or report and 7 for an unavailable tool. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
 

@@ -23,7 +23,9 @@ with tempfile.TemporaryDirectory() as root:
     assert start["data"]["question"]
     assert run("sessions", "list")["data"]["sessions"][0]["session_id"] == sid
     run("interview", "abort", "absent", code=7)
-    run("interview", "answer", sid, answer="   ", code=2)
+    missing = run("interview", "answer", sid, answer="unguarded", code=2)
+    assert missing["error"]["error_code"] == "ExpectedSequenceRequired"
+    run("interview", "answer", sid, "--expected-seq", "1", answer="   ", code=2)
     run("gates", "run", sid, code=4)
     run("spec", "compile", sid, code=4)
     run("beads", "generate", sid, code=4)
@@ -54,14 +56,14 @@ with tempfile.TemporaryDirectory() as root:
         answer = f"Private example {i} for planning" if i < 14 else requirements[i - 14]
         if i == 2:
             answer = risks
-            run("interview", "answer", sid, answer="technical: one | invalid: two | adoption: three", code=2)
+            run("interview", "answer", sid, "--expected-seq", str(i+1), answer="technical: one | invalid: two | adoption: three", code=2)
         if i == 6:
             answer = value
-            run("interview", "answer", sid, answer="a | b | c", code=2)
+            run("interview", "answer", sid, "--expected-seq", str(i+1), answer="a | b | c", code=2)
         if i >= 14:
-            run("interview", "answer", sid, answer="Vague", code=2)
-        run("interview", "answer", sid, answer=answer)
-    run("interview", "answer", sid, answer="extra", code=3)
+            run("interview", "answer", sid, "--expected-seq", str(i+1), answer="Vague", code=2)
+        run("interview", "answer", sid, "--expected-seq", str(i+1), answer=answer)
+    run("interview", "answer", sid, "--expected-seq", "18", answer="extra", code=3)
     run("gates", "run", sid, code=4)
     report = run("gates", "run", sid, "--draft")["data"]
     assert report["release_ready"] is False
@@ -114,7 +116,7 @@ with tempfile.TemporaryDirectory() as root:
 
     runner = binary.parents[2] / "scripts" / "clarity-plan"
     env = dict(os.environ, CLARITY_BIN=str(binary))
-    pause = subprocess.run([runner], env=env, text=True, input="A CLI project\n",
+    pause = subprocess.run([runner], env=env, text=True, input="A CLI project\n/pause\n",
                            capture_output=True, timeout=15, check=True)
     active = run("sessions", "list")["data"]["sessions"][0]["session_id"]
     assert active in pause.stdout and run("interview", "status", active)["last_seq"] == 2
@@ -187,3 +189,17 @@ with tempfile.TemporaryDirectory() as root:
         else:
             raise AssertionError("publish did not run")
     assert not failed.exists()
+
+    # Traverse the bounded list without losing sessions at page boundaries.
+    all_rows = run("sessions", "list")["data"]["sessions"]
+    paged = []
+    cursor = []
+    for _ in all_rows:
+        page = run("sessions", "list", "--limit", "1", *cursor)["data"]
+        paged.extend(page["sessions"])
+        if not page["next_cursor"]:
+            break
+        cursor = ["--after", page["next_cursor"]]
+    assert paged == all_rows
+    run("sessions", "list", "--limit", "0", code=2)
+    run("sessions", "list", "--after", "invalid", code=2)

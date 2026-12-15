@@ -16,6 +16,10 @@ Choose a new output directory. Each of the 17 prompts accepts a single line. Ent
 ./clarity plan --resume SESSION_ID --output "$HOME/my-first-plan"
 ```
 
+The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, unexpected end of input exits 1 and Ctrl-C exits 130. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
+
+Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the returned `next_cursor` to `--after` for the next page.
+
 To change one saved answer, use the following command. It lists the questions, saves a separate session and leaves the original intact.
 
 ```sh

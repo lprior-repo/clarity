@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run after building the CLI. CUE and its license must match the bundled version.
+# Run after committing source changes. CUE and its license must match the bundled version.
 set -eu
 umask 077
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -15,7 +15,13 @@ unset CLARITY_BIN CLARITY_FJALL_ROOT XDG_DATA_HOME
 export HOME="$work/new home"
 export PATH=/usr/bin:/bin
 "$kit" --json sessions list | python3 -c 'import json,sys;assert json.load(sys.stdin)["data"]["sessions"] == []'
-printf 'Build a small Rust CLI\n/pause\n' | "$kit" plan >pause.log
+printf 'Build a small Rust CLI\n/pause\n' | "$kit" plan --output "$work/saved plan" >pause.log
+python3 - <<'CHECK'
+from pathlib import Path
+import shlex
+resume = shlex.split(Path("pause.log").read_text().splitlines()[0].removeprefix("Resume with "))
+assert resume[-2:] == ["--output", str(Path.cwd() / "saved plan")]
+CHECK
 sid=$("$kit" --json sessions list | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"]["sessions"][0]["session_id"])')
 python3 - <<'PY' | "$kit" plan --resume "$sid" --output "$work/saved plan" >resume.log
 print("A private test answer\n" * 13, end="")
@@ -52,3 +58,4 @@ assert old["bundle_hash"] != new["bundle_hash"]
 assert old["event_prefix_hash"] != new["event_prefix_hash"]
 PY
 echo "Relocated kit passed in $work"
+echo "Verified archive: $work/kit.tar.gz"

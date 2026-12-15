@@ -104,10 +104,10 @@ impl VorpScore {
     self
   }
 
-  /// Check if VORP passes threshold.
+  /// Require at least 0.70 in each dimension and a 0.75 mean.
   #[must_use]
   pub fn passes(&self) -> bool {
-    self.score >= 0.5
+    self.score >= 0.75 && self.weakest_dimension().1 >= 0.70
   }
 
   /// Get the weakest dimension.
@@ -136,17 +136,17 @@ impl VorpScore {
   pub fn recommendations(&self) -> Vec<String> {
     let mut recommendations = Vec::new();
 
-    if self.value_score < 0.5 {
+    if self.value_score < 0.70 {
       recommendations.push("Focus on demonstrating clear, measurable value to users".to_string());
     }
-    if self.obvious_score < 0.5 {
+    if self.obvious_score < 0.70 {
       recommendations
         .push("Make the value proposition immediately apparent to new users".to_string());
     }
-    if self.real_score < 0.5 {
+    if self.real_score < 0.70 {
       recommendations.push("Validate that users and problem are real through research".to_string());
     }
-    if self.possible_score < 0.5 {
+    if self.possible_score < 0.70 {
       recommendations.push("Assess technical and resource feasibility more carefully".to_string());
     }
 
@@ -157,5 +157,17 @@ impl VorpScore {
 impl Default for VorpScore {
   fn default() -> Self {
     Self::new(0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn pass_requires_the_dimension_floor_and_mean() {
+    assert!(!VorpScore::new(0.70, 0.70, 0.70, 0.70).passes());
+    assert!(!VorpScore::new(1.0, 0.68, 1.0, 1.0).passes());
+    assert!(VorpScore::new(0.70, 0.80, 0.75, 0.75).passes());
   }
 }

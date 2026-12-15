@@ -50,12 +50,37 @@ with tempfile.TemporaryDirectory() as tmp:
         return review("--report", source)["reviewers"]["wardley"]["status"]
 
     assert submit(report) == "evidence_checked"
+
+    def reject_incomplete(data):
+        source.write_text(json.dumps(dict(bundle_hash=initial["bundle_hash"], report=data)))
+        assert review("--report", source, code=5)["error"] == "InvalidReport"
+
+    for key in ("warnings", "blocking_findings", "pass_claims", "required_questions",
+                "required_gate_rechecks"):
+        reject_incomplete({k: v for k, v in report.items() if k != key})
+    reject_incomplete(dict(report, warnings=[dict(warning_id="warning", claim="No evidence")]))
     source.write_text(json.dumps(dict(bundle_hash="sha256:" + "0"*64, report=report)))
     assert review("--report", source)["reviewers"]["wardley"]["status"] == "stale"
     finding = dict(finding_id="missing-alternative", claim="Alternative needs confirmation.",
                    gate_ids=["build-buy"], evidence_event_ids=slot["evidence"]["build-buy"])
     failed = dict(report, verdict="Fail", pass_claims=[], blocking_findings=[finding])
+    for key in ("gate_ids", "evidence_event_ids"):
+        partial = {k: v for k, v in finding.items() if k != key}
+        reject_incomplete(dict(failed, blocking_findings=[partial]))
     assert submit(failed) == "invalid_failure"
+    evidence = slot["evidence"]
+    ids = [evidence["user-value"][0], evidence["commodity-boundaries"][-1]]
+    multi = dict(finding, gate_ids=["user-value", "commodity-boundaries"],
+                 evidence_event_ids=ids, required_questions=["Which boundaries apply?"])
+    assert submit(dict(failed, blocking_findings=[multi])) == "repair_requested"
+    for bad_ids in (ids[:1], ids + [req_id], ids + ids):
+        invalid = dict(multi, evidence_event_ids=bad_ids)
+        assert submit(dict(failed, blocking_findings=[invalid])) == "invalid_evidence"
+    terminal = dict(multi, unrecoverable=True, required_questions=[])
+    assert submit(dict(failed, confidence=0.74, blocking_findings=[terminal])) == "unrecoverable"
+    assert review("--report", source)["reviewers"]["wardley"]["confidence"] == 0.74
+    unsupported = dict(terminal, evidence_event_ids=[req_id])
+    assert submit(dict(failed, confidence=0.74, blocking_findings=[unsupported])) == "invalid_evidence"
     assert submit(dict(failed, required_questions=["What alternative was considered?"])) == "repair_requested"
     assert submit(dict(failed, blocking_findings=[dict(finding, unrecoverable=True)])) == "unrecoverable"
     assert submit(dict(report, confidence=0.74)) == "low_confidence"

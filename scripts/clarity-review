@@ -99,9 +99,21 @@ def evidence_map(sections):
     return result
 
 
+def require_explicit_lists(report):
+    # CUE can infer omitted open lists as empty. The submitted JSON itself must
+    # include required fields, even when a reviewer has no findings to report.
+    required = {"warnings", "blocking_findings", "pass_claims",
+                "required_questions", "required_gate_rechecks"}
+    if not required <= report.keys():
+        raise Invalid("InvalidReport")
+    for item in report["warnings"] + report["pass_claims"] + report["blocking_findings"]:
+        if "evidence_event_ids" not in item:
+            raise Invalid("InvalidReport")
+    if any("gate_ids" not in finding for finding in report["blocking_findings"]):
+        raise Invalid("InvalidReport")
+
+
 def check_report(report, evidence):
-    if report["confidence"] < 0.75:
-        return "low_confidence"
     eligible = {event for ids in evidence.values() for event in ids}
     for warning in report["warnings"]:
         ids = warning["evidence_event_ids"]
@@ -110,8 +122,12 @@ def check_report(report, evidence):
     for finding in report["blocking_findings"]:
         ids = finding["evidence_event_ids"]
         gates = finding["gate_ids"]
-        if (not finding["claim"].strip() or not gates or not ids or len(set(ids)) != len(ids)
-                or any(not set(ids) <= set(evidence.get(gate, ())) for gate in gates)):
+        # Each gate needs a citation, and each citation must support a named gate.
+        cited = set(ids)
+        allowed = [evidence.get(gate, ()) for gate in set(gates)]
+        if (not finding["claim"].strip() or not gates or not ids or len(cited) != len(ids)
+                or any(cited.isdisjoint(group) for group in allowed)
+                or not cited <= set().union(*allowed)):
             return "invalid_evidence"
     covered = set()
     for claim in report["pass_claims"]:
@@ -132,6 +148,8 @@ def check_report(report, evidence):
         return "repair_requested" if any(q.strip() for q in questions) else "invalid_failure"
     if report["blocking_findings"] or report["required_questions"] or report["required_gate_rechecks"]:
         return "repair_requested"
+    if report["confidence"] < 0.75:
+        return "low_confidence"
     if covered != set(evidence):
         return "missing_categories"
     return "evidence_checked"
@@ -151,12 +169,14 @@ def apply_report(path, result, stage, seen):
                          capture_output=True, timeout=15)
     if vet.returncode:
         raise Invalid("InvalidReport")
+    require_explicit_lists(report)
     role = report["reviewer"]
     if role in seen:
         raise Invalid("DuplicateReviewer")
     seen.add(role)
     slot = result["reviewers"][role]
     slot["report_hash"] = digest(raw)
+    slot["confidence"] = report["confidence"]
     if (envelope["bundle_hash"] != result["bundle_hash"]
             or report["reviewed_event_prefix_hash"] != result["event_prefix_hash"]):
         slot["status"] = "stale"
