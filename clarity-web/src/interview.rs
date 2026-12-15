@@ -1,4 +1,5 @@
 mod assessment;
+pub mod bead;
 use super::{
   json, open_store, session_event, state_after_event, storage_failure, CliFailure, CliOutput,
   EventEnvelope, FjallEventStore, Uuid, Value,

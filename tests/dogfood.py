@@ -1,4 +1,5 @@
 """Black box acceptance test. Run after moon run clarity-web:build."""
+import hashlib
 import json
 from pathlib import Path
 import os
@@ -25,6 +26,7 @@ with tempfile.TemporaryDirectory() as root:
     run("interview", "answer", sid, answer="   ", code=2)
     run("gates", "run", sid, code=4)
     run("spec", "compile", sid, code=4)
+    run("beads", "generate", sid, code=4)
     requirements = ["The CLI shall save the plan.",
                     "When resumed, the CLI shall display the next question.",
                     "If saving fails, the CLI shall not report success."]
@@ -79,6 +81,25 @@ with tempfile.TemporaryDirectory() as root:
     assert draft["data"]["spec"]["gate_results"] == report["gates"]
     assert draft["data"]["kirk"]["sections"][-1]["metadata"]["gate_results"] == report["gates"]
     assert draft == run("spec", "compile", sid)
+    generated = run("beads", "generate", sid)
+    assert generated == run("beads", "generate", sid)
+    data = generated["data"]
+    assert data["draft"] and data["count"] == 1 and generated["state"] != "SpecComplete"
+    bead = data["beads"][0]
+    assert [bead["id"]] == data["bead_artifact_ids"]
+    schema = binary.parents[2] / "schemas/enhanced-bead.cue"
+    assert data["schema_hash"] == "sha256:" + hashlib.sha256(schema.read_bytes()).hexdigest()
+    canonical = json.dumps({"bead": bead, "schema_hash": data["schema_hash"]},
+                           separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+    assert data["content_hash"] == "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+    human = subprocess.run([binary, "beads", "generate", sid], capture_output=True,
+                           text=True, check=True, timeout=15)
+    assert all(r in human.stdout for r in requirements)
+    assert bead["clarifications"]["clarification_status"] == "HAS_OPEN_QUESTIONS"
+    assert bead["bead_evidence"][0]["evidence_event_ids"] == checked["interview-coverage"]["evidence_event_ids"]
+    assert bead["ears_requirements"]["unwanted"][0]["shall_not"] == "THE SYSTEM SHALL NOT report success."
+    assert bead["e2e_tests"]["pipeline_test"]["execute"]["command"] == "moon run :test"
+    run("beads", "emit", sid, code=9)
     export = run("interview", "export", sid)["data"]
     assert Path(export["export_path"]).parent == Path(root)
     lines = Path(export["export_path"]).read_text().splitlines()
@@ -88,6 +109,7 @@ with tempfile.TemporaryDirectory() as root:
     run("interview", "abort", sid, code=3)
     run("interview", "resume", sid, code=3)
     run("spec", "compile", sid, code=3)
+    run("beads", "generate", sid, code=3)
     assert run("interview", "status", sid)["state"] == "Aborted"
 
     runner = binary.parents[2] / "scripts" / "clarity-plan"
@@ -107,6 +129,9 @@ with tempfile.TemporaryDirectory() as root:
                             capture_output=True, text=True, timeout=30, check=True)
     assert len(json.loads((destination / "kirk.json").read_text())["sections"]) == 16
     assert len(json.loads((destination / "spec.json").read_text())["requirements"]) == 3
+    saved_bead = json.loads((destination / "bead.json").read_text())
+    assert saved_bead == run("beads", "generate", active)["data"]["beads"][0]
+    assert saved_bead["id"] != bead["id"]
     saved = json.loads((destination / "assessment.json").read_text())
     assert saved["session_id"] == active and saved["data"]["assessment"] == unscored
     assert "The CLI shall" not in result.stdout

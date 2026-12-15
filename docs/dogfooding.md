@@ -37,11 +37,19 @@ These scores use word counts, numbers and keywords. They cannot verify claims or
 
 ## Review the result
 
-The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner validates both against the repository CUE schemas. If validation fails, fix the environment and resume the session to retry compilation. A completed interview has no in-place editing command.
+The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner also writes one proposed implementation task in `bead.json`. It checks all three artifacts against their CUE schemas before creating the output directory. If validation fails, fix the environment and resume the session to retry compilation. A completed interview has no in-place editing command.
 
 **Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. Raw export is disabled.
 
-`gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. The draft still requires substantive review. Full scoring, independent reviewer approval, enhanced bead generation and external issue emission remain unavailable. No interview is promoted to `SpecComplete`.
+`gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. The draft still requires substantive review. Full scoring, independent reviewer approval and external issue emission remain unavailable. No interview is promoted to `SpecComplete`.
+
+## Review the implementation task
+
+Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change and acceptance criteria. Add `--json` for the full draft, schema hash, content hash and local ID. The command produces a draft in memory. Use `scripts/clarity-plan --resume SESSION_ID --output NEW_DIRECTORY` to validate and save it.
+
+The task maps one scenario to success and failure tests, research questions, implementation steps and verification checkpoints. Its source event IDs connect the proposal to the interview. The ID is stable for the same session, task, schema and payload.
+
+The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2, two hours and no new authentication requirement are provisional defaults. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. No issue is sent to an external tracker.
 
 ## Verify locally
 

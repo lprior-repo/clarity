@@ -31,12 +31,16 @@ def save_draft(sid, destination):
     compiled = command("spec", "compile", sid)
     draft = compiled["data"]
     report = command("gates", "run", sid, "--draft")
-    if (report["last_seq"] != compiled["last_seq"]
+    task = command("beads", "generate", sid)
+    if (task["last_seq"] != compiled["last_seq"]
+            or report["last_seq"] != compiled["last_seq"]
             or report["data"]["gates"] != draft["spec"]["gate_results"]):
         sys.exit("Session changed during compilation. Resume to retry.")
+    draft["bead"] = task["data"]["beads"][0]
     with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
         for name, schema, definition in (("kirk", "kirk", "#KirkContract16"),
-                                         ("spec", "clarity-spec", "#ClaritySpec")):
+                                         ("spec", "clarity-spec", "#ClaritySpec"),
+                                         ("bead", "enhanced-bead", "#ClarityEnhancedBead")):
             path = Path(stage) / f"{name}.json"
             path.write_text(json.dumps(draft[name], indent=2) + "\n", encoding="utf-8")
             subprocess.run(["cue", "vet", ROOT / "schemas" / f"{schema}.cue",
@@ -46,7 +50,7 @@ def save_draft(sid, destination):
         destination.mkdir(mode=0o700)
         for path in Path(stage).iterdir():
             path.rename(destination / path.name)
-    print(f"Private draft saved in {destination}. Both CUE schemas passed. Review pending.")
+    print(f"Private draft saved in {destination}. All three CUE schemas passed. Review pending.")
 
 
 def main():

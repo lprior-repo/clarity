@@ -1,0 +1,198 @@
+//! Compile one private, reviewable task from the interview's single EARS scenario.
+use super::{
+  canonical_sha256, complete_answers, failure, json, summary, CliFailure, EventEnvelope, Output,
+  Value,
+};
+
+const CMD: &str = "beads generate";
+const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
+const TASK: &str = "scenario";
+const TEST: &str = "moon run :test";
+
+struct Scenario<'a> {
+  scope: &'a str,
+  problem: &'a str,
+  solution: &'a str,
+  persona: &'a str,
+  trigger: &'a str,
+  outcome: &'a str,
+  edge: &'a str,
+  invariant: &'a str,
+  event: &'a str,
+  unwanted: &'a str,
+}
+
+fn scenario(events: &[EventEnvelope]) -> Option<Scenario<'_>> {
+  let answer = |seq: usize| events.get(seq)?.payload.get("answer")?.as_str();
+  Some(Scenario {
+    scope: answer(1)?,
+    problem: answer(2)?,
+    persona: answer(4)?,
+    solution: answer(6)?,
+    trigger: answer(9)?,
+    outcome: answer(10)?,
+    edge: answer(13)?,
+    invariant: answer(15)?,
+    event: answer(16)?,
+    unwanted: answer(17)?,
+  })
+}
+
+// ASCII case folding preserves byte offsets in non-English requirement text.
+fn split<'a>(text: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)> {
+  let index = text.to_ascii_lowercase().find(delimiter)?;
+  Some((
+    text.get(..index)?.trim(),
+    text.get(index.checked_add(delimiter.len())?..)?.trim(),
+  ))
+}
+
+fn ears(s: &Scenario<'_>) -> Option<Value> {
+  let (_, always) = split(s.invariant, " shall ")?;
+  let (when, response) = split(s.event, " shall ")?;
+  let (trigger, _) = when.split_once(',')?;
+  let (condition, forbidden) = split(s.unwanted, " shall not ")?;
+  let (cause, _) = condition.split_once(',')?;
+  Some(json!({
+    "ubiquitous":[format!("THE SYSTEM SHALL {always}")],
+    "event_driven":[{"trigger":format!("WHEN {}",trigger.get(5..)?.trim()),"shall":format!("THE SYSTEM SHALL {response}")}],
+    "unwanted":[{"condition":format!("IF {}",cause.get(3..)?.trim()),"shall_not":format!("THE SYSTEM SHALL NOT {forbidden}"),
+      "because":format!("Prevent this failure: {}",s.edge)}]
+  }))
+}
+
+fn tests(s: &Scenario<'_>) -> Value {
+  json!({
+    "happy_paths":[{"name":"test_scenario_success","given":s.persona,"when":s.trigger,
+       "then":[s.event,s.invariant],"real_input":s.trigger,"expected_output":s.outcome}],
+    "error_paths":[{"name":"test_scenario_failure","given":s.trigger,"when":s.edge,
+       "then":[s.unwanted],"real_input":s.edge,"expected_output":null,"expected_error":s.unwanted}]
+  })
+}
+
+fn gate(name: &str, before: &str, check: &str, evidence: &str) -> Value {
+  json!({"name":name,"must_pass_before":before,"checks":[check],"evidence_required":[evidence]})
+}
+
+fn phase(action: &str, done: &str) -> Value {
+  json!({"parallelizable":false,"tasks":[{"task":action,"done_when":done}]})
+}
+
+fn workflow(s: &Scenario<'_>) -> Value {
+  json!({
+    "phase_0_research":phase(s.problem,"Reproduce the problem and identify the source and test files."),
+    "phase_1_tests_first":phase("Write the success and failure tests.","Record the expected failure before implementation."),
+    "phase_2_implementation":phase(s.solution,s.invariant),
+    "phase_3_integration":phase(s.event,s.outcome),
+    "phase_4_verification":phase("Run the full test suite and reproduce the edge case.",s.unwanted)
+  })
+}
+
+fn checklist() -> Value {
+  json!({
+    "tests":["[ ] All acceptance tests written and passing","[ ] All error path tests written and passing",
+      "[ ] E2E pipeline test passing with real data","[ ] No mocks or fake data in any test"],
+    "code":["[ ] Implementation uses Result<T, Error> throughout","[ ] Zero unwrap() or expect() calls"],
+    "ci":["[ ] moon run :ci passes"]
+  })
+}
+
+fn review(s: &Scenario<'_>) -> Value {
+  json!({
+    "clarification_status":"HAS_OPEN_QUESTIONS",
+    "open_clarifications":[{"question":"[NEEDS CLARIFICATION: Which source files, permissions and test fixtures apply to this change?]",
+      "context":s.scope,"options":["Confirm the proposed scope","Revise the task boundary"],
+      "default_if_unresolved":"Hold implementation for review."}],
+    "assumptions":[{"assumption":"Priority 2, two hours and no new authorization requirement are provisional.",
+      "validation_method":"Confirm ownership, access requirements and effort before scheduling.",
+      "risk_if_wrong":"The estimate or access contract may be incorrect."}]
+  })
+}
+
+fn payload(s: &Scenario<'_>, ids: &[&str]) -> Option<Value> {
+  let title: String = s.scope.chars().take(110).collect();
+  Some(json!({
+    "canonical_task_id":TASK,"title":format!("Scenario: {title}"),"type":"task","priority":2,"effort_estimate":"2hr",
+    "labels":["private-draft","needs-review"],"master_doc_refs":["MASTER_DOC.md §15","MASTER_DOC.md §17A.3"],
+    "bead_evidence":[{"kind":"source","description":"Scenario and requirements from committed interview answers.",
+      "path":"kirk.json","evidence_event_ids":ids}],
+    "verification_lanes":["unit","integration","manual-qa"],"moon_commands":[TEST,"moon run :ci"],
+    "security_privacy_notes":["Contains private interview text. Review before sharing."],
+    "clarifications":review(s),"ears_requirements":ears(s)?,
+    "contracts":{"preconditions":{"auth_required":false,"required_inputs":[],"system_state":[s.trigger]},
+      "postconditions":{"state_changes":[s.outcome],"return_guarantees":[{"field":"outcome","guarantee":s.event}]},
+      "invariants":[s.invariant,s.unwanted]},
+    "research_requirements":{"files_to_read":[{"path":"spec.json","what_to_extract":"Requirements and supporting events"}],
+      "research_questions":[{"question":"Which existing behavior must remain unchanged?","answered":false}],
+      "research_complete_when":["Reproduce the problem and confirm the change boundary with the owner."]},
+    "inversions":{"integration_failures":[{"failure":s.edge,"prevention":s.unwanted,"test_for_it":"test_scenario_failure"}]},
+    "acceptance_tests":tests(s),
+    "e2e_tests":{"pipeline_test":{"name":"test_full_scenario","description":s.scope,"setup":{},
+      "execute":{"command":TEST,"timeout_ms":300_000},"verify":{"exit_code":0}},
+      "e2e_scenarios":[{"name":"Primary scenario","description":s.problem,"steps":[{"action":s.trigger,"verify":s.outcome},{"action":s.edge,"verify":s.unwanted}]}]},
+    "verification_checkpoints":{
+      "gate_0_research":gate("Research","Tests",s.problem,"Reproduction notes"),
+      "gate_1_tests":gate("Tests","Implementation",s.event,"Failing test output"),
+      "gate_2_implementation":gate("Implementation","Integration",s.invariant,"Passing test output"),
+      "gate_3_integration":gate("Integration","Completion",s.unwanted,"Full suite and scenario results")},
+    "implementation_tasks":workflow(s),
+    "failure_modes":{"failure_modes":[{"symptom":s.problem,"likely_cause":format!("Investigate this edge case: {}",s.edge),
+      "where_to_look":[{"file":"kirk.json","what_to_check":"Compare scenario trigger and edge case."}],"fix_pattern":s.solution}]},
+    "anti_hallucination":{"read_before_write":[{"file":"spec.json","key_sections_to_understand":["requirements","gate_results"]}],
+      "apis_that_exist":[],"no_placeholder_values":["Verify source paths and interfaces before implementation."],
+      "git_verification":{"before_claiming_done":"git diff --check"}},
+    "context_survival":{"progress_file":{"path":"progress.md","format":"Markdown"},
+      "recovery_instructions":"Read the draft and progress notes, then rerun the last failing scenario."},
+    "completion_checklist":checklist(),
+    "context":{"related_files":[{"path":"kirk.json","relevance":"Scenario, constraints and rationale"},{"path":"spec.json","relevance":"Acceptance requirements"}]},
+    "ai_hints":{"do":[s.solution],"do_not":[format!("Avoid violating this requirement: {}",s.unwanted)],
+      "constitution":["Preserve the recorded requirements and cite test evidence."]}
+  }))
+}
+
+fn hash(value: &Value) -> Result<String, CliFailure> {
+  serde_json::to_vec(value)
+    .map(|bytes| canonical_sha256(&bytes))
+    .map_err(|e| super::super::serialization_failure(e.to_string()))
+}
+
+pub fn generate(id: &str) -> Output {
+  let events = complete_answers(CMD, id)?;
+  let mut out = summary(CMD, id, &events)?;
+  let invalid = || {
+    failure(
+      CMD,
+      id,
+      5,
+      "ArtifactGenerationIncomplete",
+      "Cannot derive a task from the recorded requirements.",
+    )
+  };
+  let s = scenario(&events).ok_or_else(invalid)?;
+  let ids: Vec<_> = events.iter().skip(1).map(|e| e.event_id.as_str()).collect();
+  let mut bead = payload(&s, &ids).ok_or_else(invalid)?;
+  let schema = canonical_sha256(SCHEMA);
+  let digest = hash(&bead)?;
+  let key = canonical_sha256(format!("{id}{TASK}{schema}{digest}").as_bytes());
+  let suffix = key
+    .strip_prefix("sha256:")
+    .and_then(|s| s.get(..12))
+    .ok_or_else(invalid)?;
+  let name = format!("{id}-{TASK}-{suffix}");
+  bead
+    .as_object_mut()
+    .ok_or_else(invalid)?
+    .insert("id".into(), json!(name));
+  let content_hash = hash(&json!({"bead":bead,"schema_hash":schema}))?;
+  out.data = json!({"draft":true,"count":1,"schema_hash":schema,"bead_artifact_ids":[name],
+    "local_bead_id":key,"content_hash":content_hash,"beads":[bead]});
+  out.human = format!(
+    "Private task draft {name}\n{}\n\nProposed change\n{}\n\nAcceptance criteria\n- {}\n- {}\n- {}\n\nReview permissions, scope and estimates before implementation. Use --json for the full task.",
+    s.scope, s.solution, s.invariant, s.event, s.unwanted
+  );
+  out.warnings.push(
+    "Private draft. Use clarity-plan --output for CUE validation. No external issue created."
+      .into(),
+  );
+  Ok(out)
+}

@@ -212,13 +212,7 @@ fn run_spec(command: SpecCommand) -> Result<CliOutput, CliFailure> {
 
 fn run_beads(command: BeadsCommand) -> Result<CliOutput, CliFailure> {
   match command {
-    BeadsCommand::Generate { session_id } => Err(foundation_pending(
-      "beads generate",
-      Some(session_id),
-      "ArtifactGenerationIncomplete",
-      "enhanced bead generator implementation is not complete",
-      5,
-    )),
+    BeadsCommand::Generate { session_id } => interview::bead::generate(&session_id),
     BeadsCommand::Emit { session_id } => Err(foundation_pending(
       "beads emit",
       Some(session_id),
