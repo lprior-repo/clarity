@@ -28,6 +28,17 @@ with tempfile.TemporaryDirectory() as root:
     requirements = ["The CLI shall save the plan.",
                     "When resumed, the CLI shall display the next question.",
                     "If saving fails, the CLI shall not report success."]
+    risks = " | ".join([
+        "technical: Two terminals could save 2 conflicting answers because the database lock expires before commit.",
+        "adoption: Developers might ignore warnings because the CLI only shows them after the session ends.",
+        "resources: Replaying 10000 answers on every write could exceed the memory budget for small machines.",
+    ])
+    value = " | ".join([
+        "Prevent 2 simultaneous submissions from saving answers under the wrong question.",
+        "The developer immediately sees a clear message identifying the stale question.",
+        "A local interview using 2 concurrent terminals reproduced the issue reliably.",
+        "The team can build this using the existing database sequence checks.",
+    ])
     for i in range(17):
         before = run("interview", "resume", sid)
         if i == 14:
@@ -39,6 +50,12 @@ with tempfile.TemporaryDirectory() as root:
             assert run("interview", "status", sid)["last_seq"] == 2
         assert before["last_seq"] == i + 1 and before["data"]["question"]
         answer = f"Private example {i} for planning" if i < 14 else requirements[i - 14]
+        if i == 2:
+            answer = risks
+            run("interview", "answer", sid, answer="technical: one | invalid: two | adoption: three", code=2)
+        if i == 6:
+            answer = value
+            run("interview", "answer", sid, answer="a | b | c", code=2)
         if i >= 14:
             run("interview", "answer", sid, answer="Vague", code=2)
         run("interview", "answer", sid, answer=answer)
@@ -47,6 +64,10 @@ with tempfile.TemporaryDirectory() as root:
     report = run("gates", "run", sid, "--draft")["data"]
     assert report["release_ready"] is False
     checked = {g["gate_id"]: g for g in report["gates"]}
+    assert checked["antithesis"]["passed"] and checked["vorp"]["passed"]
+    assert report["assessment"]["vorp"]["score"] >= 0.75
+    assert len(report["assessment"]["risks"]) == 3
+    assert "conflicting answers" not in str(report)
     for gate in ("hole-punching", "ears"):
         assert checked[gate]["passed"]
         assert len(set(checked[gate]["evidence_event_ids"])) == 3
@@ -79,11 +100,15 @@ with tempfile.TemporaryDirectory() as root:
                               input="Example answer\n" * 13 + "\n".join(requirements) + "\n",
                               capture_output=True, timeout=30, check=True)
     assert "The CLI shall save the plan." in finished.stdout
+    unscored = run("interview", "status", active)["data"]["assessment"]
+    assert unscored["risks"] is None and unscored["vorp"] is None
     destination = Path(root) / "private-plan"
     result = subprocess.run([runner, "--resume", active, "--output", destination], env=env,
                             capture_output=True, text=True, timeout=30, check=True)
     assert len(json.loads((destination / "kirk.json").read_text())["sections"]) == 16
     assert len(json.loads((destination / "spec.json").read_text())["requirements"]) == 3
+    saved = json.loads((destination / "assessment.json").read_text())
+    assert saved["session_id"] == active and saved["data"]["assessment"] == unscored
     assert "The CLI shall" not in result.stdout
     duplicate = subprocess.run([runner, "--resume", active, "--output", destination], env=env,
                                capture_output=True, text=True, timeout=30, check=False)

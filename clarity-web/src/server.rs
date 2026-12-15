@@ -1290,7 +1290,8 @@ pub async fn validate_antithesis(
 }
 
 /// Calculate specificity score for a single antithesis point.
-fn calculate_specificity(text: &str) -> f64 {
+#[must_use]
+pub fn calculate_specificity(text: &str) -> f64 {
   let trimmed = text.trim();
 
   if trimmed.is_empty() {
@@ -1383,7 +1384,8 @@ pub async fn validate_vorp(
 }
 
 /// Validate the Value dimension.
-fn validate_v_dimension(text: &str) -> f64 {
+#[must_use]
+pub fn validate_v_dimension(text: &str) -> f64 {
   let word_count = text.split_whitespace().count();
   let has_quantified_benefit = text.chars().any(char::is_numeric)
     || text.to_lowercase().contains("save")
@@ -1399,7 +1401,8 @@ fn validate_v_dimension(text: &str) -> f64 {
 }
 
 /// Validate the Obvious dimension.
-fn validate_o_dimension(text: &str) -> f64 {
+#[must_use]
+pub fn validate_o_dimension(text: &str) -> f64 {
   let word_count = text.split_whitespace().count();
   let mentions_immediate = text.to_lowercase().contains("immediately")
     || text.to_lowercase().contains("instant")
@@ -1415,7 +1418,8 @@ fn validate_o_dimension(text: &str) -> f64 {
 }
 
 /// Validate the Real dimension.
-fn validate_r_dimension(text: &str) -> f64 {
+#[must_use]
+pub fn validate_r_dimension(text: &str) -> f64 {
   let word_count = text.split_whitespace().count();
   let has_evidence = text.to_lowercase().contains("research")
     || text.to_lowercase().contains("study")
@@ -1432,7 +1436,8 @@ fn validate_r_dimension(text: &str) -> f64 {
 }
 
 /// Validate the Possible dimension.
-fn validate_p_dimension(text: &str) -> f64 {
+#[must_use]
+pub fn validate_p_dimension(text: &str) -> f64 {
   let word_count = text.split_whitespace().count();
   let mentions_resources = text.to_lowercase().contains("can build")
     || text.to_lowercase().contains("technology")

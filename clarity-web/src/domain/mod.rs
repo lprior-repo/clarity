@@ -11,6 +11,7 @@
 #![warn(clippy::nursery)]
 #![forbid(unsafe_code)]
 
+pub mod assessment;
 pub mod error;
 pub mod newtypes;
 pub mod quality;

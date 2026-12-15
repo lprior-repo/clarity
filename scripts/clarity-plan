@@ -28,7 +28,12 @@ def command(*args, answer=None):
 
 
 def save_draft(sid, destination):
-    draft = command("spec", "compile", sid)["data"]
+    compiled = command("spec", "compile", sid)
+    draft = compiled["data"]
+    report = command("gates", "run", sid, "--draft")
+    if (report["last_seq"] != compiled["last_seq"]
+            or report["data"]["gates"] != draft["spec"]["gate_results"]):
+        sys.exit("Session changed during compilation. Resume to retry.")
     with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
         for name, schema, definition in (("kirk", "kirk", "#KirkContract16"),
                                          ("spec", "clarity-spec", "#ClaritySpec")):
@@ -36,6 +41,8 @@ def save_draft(sid, destination):
             path.write_text(json.dumps(draft[name], indent=2) + "\n", encoding="utf-8")
             subprocess.run(["cue", "vet", ROOT / "schemas" / f"{schema}.cue",
                             path, "-d", definition, "-c"], check=True, timeout=30)
+        (Path(stage) / "assessment.json").write_text(
+            json.dumps(report, indent=2) + "\n", encoding="utf-8")
         destination.mkdir(mode=0o700)
         for path in Path(stage).iterdir():
             path.rename(destination / path.name)
@@ -70,6 +77,7 @@ def main():
             return
         state = command("interview", "answer", sid, "--expected-seq",
                         str(state["last_seq"]), answer=line) or state
+    subprocess.run([CLI, "gates", "run", sid, "--draft"], check=True, timeout=30)
     if args.output:
         save_draft(sid, args.output)
         return

@@ -1,7 +1,9 @@
+mod assessment;
 use super::{
   json, open_store, session_event, state_after_event, storage_failure, CliFailure, CliOutput,
   EventEnvelope, FjallEventStore, Uuid, Value,
 };
+use assessment::Assessment;
 use clarity_web::domain::HolePunchingResults;
 use clarity_web::storage::canonical_sha256;
 use std::io::{BufRead, Read, Write};
@@ -18,7 +20,7 @@ const QUESTIONS: [(&str, &str); 17] = [
   ),
   (
     "Antithesis Points",
-    "Give three reasons this proposal could fail.",
+    "Give three reasons this proposal could fail. For scoring, use category: reason | category: reason | category: reason. Categories: problem, adoption, business, technical, timing, competition, resources.",
   ),
   ("Target Persona", "Who needs this, and in what situation?"),
   (
@@ -31,7 +33,7 @@ const QUESTIONS: [(&str, &str); 17] = [
   ),
   (
     "VORP Justification",
-    "What evidence makes it valuable, obvious, real and possible?",
+    "What evidence makes it valuable, obvious, real and possible? For scoring, separate the four explanations with | in that order.",
   ),
   ("Non-Persona", "Who and what use cases are out of scope?"),
   ("Scenario Trigger", "What action starts the scenario?"),
@@ -214,7 +216,7 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
     session_id: Some(id.into()),
     state: Some(state),
     last_seq: head.seq,
-    data: json!({"gates":draft_gates(events),"release_ready":false,"session_id":id,"profile":profile,"state":state,"question":question,"next_action":action,"last_seq":head.seq,"event_count":events.len(),"storage":"fjall","question_counts":{"answered":count,"total":QUESTIONS.len()}}),
+    data: json!({"assessment":Assessment::from_events(events),"gates":draft_gates(events),"release_ready":false,"session_id":id,"profile":profile,"state":state,"question":question,"next_action":action,"last_seq":head.seq,"event_count":events.len(),"storage":"fjall","question_counts":{"answered":count,"total":QUESTIONS.len()}}),
     warnings: Vec::new(),
     human: format!(
       "{id}  {state}  {count}/{} answered\n{action}",
@@ -261,6 +263,8 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
       "All questions answered",
     )
   })?;
+  assessment::validate(index, text.trim())
+    .map_err(|msg| failure(CMD, id, 2, "InvalidAnswer", msg))?;
   if index >= 14 {
     validate_requirement(index, text.trim())
       .map_err(|msg| failure(CMD, id, 2, "InvalidAnswer", msg))?;
@@ -358,7 +362,13 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
       "Missing answers. Use interview resume to see the next question.",
     ));
   }
-  if draft_gates(&events).iter().any(|gate| !gate.passed) {
+  if draft_gates(&events).iter().any(|gate| {
+    !gate.passed
+      && matches!(
+        gate.gate_id,
+        "interview-coverage" | "hole-punching" | "ears"
+      )
+  }) {
     return Err(failure(
       cmd,
       id,
@@ -377,7 +387,7 @@ struct DraftGate<'a> {
   evidence_event_ids: Vec<&'a str>,
 }
 
-fn draft_gates(events: &[EventEnvelope]) -> [DraftGate<'_>; 3] {
+fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
   let answers: Vec<_> = events
     .iter()
     .filter(|e| e.event_type == "AnswerRecorded")
@@ -402,7 +412,7 @@ fn draft_gates(events: &[EventEnvelope]) -> [DraftGate<'_>; 3] {
     motivation_dropoff: answer(13).map(str::to_owned),
   };
   let ears = (14..=16).all(|i| answer(i).is_some_and(|s| validate_requirement(i, s).is_ok()));
-  [
+  let mut gates = vec![
     DraftGate {
       gate_id: "interview-coverage",
       passed: answers.len() == QUESTIONS.len(),
@@ -418,7 +428,23 @@ fn draft_gates(events: &[EventEnvelope]) -> [DraftGate<'_>; 3] {
       passed: ears,
       evidence_event_ids: evidence(14, 3),
     },
-  ]
+  ];
+  let scores = Assessment::from_events(events);
+  if scores.risks.is_some() {
+    gates.push(DraftGate {
+      gate_id: "antithesis",
+      passed: scores.risks_pass(),
+      evidence_event_ids: evidence(2, 1),
+    });
+  }
+  if scores.vorp.is_some() {
+    gates.push(DraftGate {
+      gate_id: "vorp",
+      passed: scores.vorp_pass(),
+      evidence_event_ids: evidence(6, 1),
+    });
+  }
+  gates
 }
 
 pub fn gates(id: &str, draft: bool) -> Output {
@@ -438,9 +464,15 @@ pub fn gates(id: &str, draft: bool) -> Output {
     pending.remediation = Some("Use gates run SESSION_ID --draft to inspect the draft checks.");
     return Err(pending);
   }
-  out.data = json!({"gates":draft_gates(&events),"release_ready":false});
-  out.human =
-    "All draft questions answered. Scenario gaps and requirement patterns checked.".into();
+  out.data = json!({"assessment":Assessment::from_events(&events),"gates":draft_gates(&events),"release_ready":false});
+  let scores = Assessment::from_events(&events);
+  let label = |present, passed| match (present, passed) {
+    (false, _) => "unassessed",
+    (true, false) => "below threshold",
+    (true, true) => "meets threshold",
+  };
+  out.human=format!("Draft coverage, scenario gaps and requirement patterns passed.\nText heuristics (review pending)\nRisks: {}\nValue and feasibility: {}",
+   label(scores.risks.is_some(),scores.risks_pass()),label(scores.vorp.is_some(),scores.vorp_pass()));
   out
     .warnings
     .push("Further scoring and independent review pending.".into());

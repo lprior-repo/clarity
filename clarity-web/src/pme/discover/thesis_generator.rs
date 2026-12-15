@@ -122,54 +122,7 @@ pub struct Antithesis {
     pub validation_approach: Option<String>,
 }
 
-/// Categories of potential failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum FailureCategory {
-    /// Users don't have the problem (problem risk)
-    ProblemDoesntExist,
-    /// Users won't adopt the solution (solution risk)
-    NoAdoption,
-    /// Business model doesn't work (business risk)
-    BusinessModelFailure,
-    /// Technical feasibility issues (technical risk)
-    TechnicalInfeasibility,
-    /// Market timing is wrong (timing risk)
-    WrongTiming,
-    /// Competition is too strong (competitive risk)
-    CompetitiveThreat,
-    /// Resource constraints (resource risk)
-    ResourceConstraints,
-}
-
-impl FailureCategory {
-    /// Get a description of this failure category.
-    #[must_use]
-    pub const fn description(&self) -> &'static str {
-        match self {
-            Self::ProblemDoesntExist => "The problem you're solving may not actually exist or be important enough",
-            Self::NoAdoption => "Users may not adopt your solution despite having the problem",
-            Self::BusinessModelFailure => "The business model may not be sustainable or profitable",
-            Self::TechnicalInfeasibility => "The solution may be technically impossible or too complex",
-            Self::WrongTiming => "The market timing may be wrong - too early or too late",
-            Self::CompetitiveThreat => "Competition may prevent success",
-            Self::ResourceConstraints => "Insufficient resources to execute successfully",
-        }
-    }
-
-    /// Get all failure categories.
-    #[must_use]
-    pub const fn all() -> [Self; 7] {
-        [
-            Self::ProblemDoesntExist,
-            Self::NoAdoption,
-            Self::BusinessModelFailure,
-            Self::TechnicalInfeasibility,
-            Self::WrongTiming,
-            Self::CompetitiveThreat,
-            Self::ResourceConstraints,
-        ]
-    }
-}
+pub use crate::domain::assessment::FailureCategory;
 
 impl Antithesis {
     /// Create a new antithesis.

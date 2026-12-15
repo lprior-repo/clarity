@@ -26,6 +26,15 @@ The final three prompts ask for testable requirements. For example, a CLI that s
 - When an interview resumes, the CLI shall display the first unanswered question.
 - If an answer is stale, the CLI shall not save it.
 
+## Score the proposal
+
+A freeform answer works for each prompt. To get text scores, enter the following answers on one line each. The vertical bar separates parts.
+
+- For question 3, enter three risks in the form `technical: reason | adoption: reason | resources: reason`. Other categories are `problem`, `business`, `timing` and `competition`. Give a concrete reason for each risk. Each specificity score must reach 0.30 and the mean must reach 0.60.
+- For question 7, enter four explanations in order using `benefit | how users notice | evidence of need | how to deliver`. Each dimension must reach 0.70 and the mean must reach 0.75.
+
+These scores use word counts, numbers and keywords. They cannot verify claims or replace review. Freeform answers appear as unassessed. A low or missing score still allows a draft. Inspect `assessment.json` for the individual scores, source event IDs and pending release status.
+
 ## Review the result
 
 The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner validates both against the repository CUE schemas. If validation fails, fix the environment and resume the session to retry compilation. A completed interview has no in-place editing command.
