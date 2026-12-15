@@ -537,7 +537,7 @@ import "strings"
 	]
 
 	ci: [...string] & [
-			"[ ] moon run :ci passes",
+			"[ ] moon run clarity-web:ci passes",
 			...,
 	]
 

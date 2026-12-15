@@ -4,6 +4,24 @@
 $schema: https://moonrepo.dev/schemas/workspace.json
 versionConstraint: ">=1.0.0"
 
+# VCS settings — moon 2 defaults the affected base to "master"; this repo's
+# default branch is main. Without this, every moon run/ci git-diffs against a
+# nonexistent master and dies with "ambiguous argument 'master'".
+vcs:
+  client: git
+  provider: github
+  defaultBranch: main
+
+# Layer 2 cache: local bazel-remote (moon-v2 skill). Layer 1 = sccache via
+# ~/.cargo/config.toml rustc-wrapper; Layer 3 = cargo incremental in target/.
+remote:
+  host: 'grpc://127.0.0.1:9092'
+  cache:
+    compression: 'zstd'
+    instanceName: 'clarity'
+    verifyIntegrity: false
+    localReadOnly: false
+
 # Define the projects in the workspace
 projects:
   clarity-web: "clarity-web"

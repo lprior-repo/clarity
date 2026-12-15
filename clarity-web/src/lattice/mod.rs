@@ -11,6 +11,7 @@
 //! for requirements engineering patterns.
 
 mod compact;
+pub mod conflict_detection;
 mod coverage;
 pub mod ears;
 pub mod effects;

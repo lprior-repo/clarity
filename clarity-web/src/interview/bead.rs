@@ -7,7 +7,7 @@ use super::{
 const CMD: &str = "beads generate";
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
 const TASK: &str = "scenario";
-const TEST: &str = "moon run :test";
+const TEST: &str = "moon run clarity-web:test";
 
 struct Scenario<'a> {
   scope: &'a str,
@@ -163,7 +163,7 @@ fn checklist() -> Value {
     "tests":["[ ] All acceptance tests written and passing","[ ] All error path tests written and passing",
       "[ ] E2E pipeline test passing with real data","[ ] No mocks or fake data in any test"],
     "code":["[ ] Implementation uses Result<T, Error> throughout","[ ] Zero unwrap() or expect() calls"],
-    "ci":["[ ] moon run :ci passes"]
+    "ci":["[ ] moon run clarity-web:ci passes"]
   })
 }
 
@@ -187,7 +187,7 @@ fn payload(s: &Scenario<'_>, ids: &[&str]) -> Option<Value> {
     "labels":["private-draft","needs-review"],"master_doc_refs":["MASTER_DOC.md §15","MASTER_DOC.md §17A.3"],
     "bead_evidence":[{"kind":"source","description":"Scenario and requirements from committed interview answers.",
       "path":"kirk.json","evidence_event_ids":ids}],
-    "verification_lanes":["unit","integration","manual-qa"],"moon_commands":[TEST,"moon run :ci"],
+    "verification_lanes":["unit","integration","manual-qa"],"moon_commands":[TEST,"moon run clarity-web:ci"],
     "security_privacy_notes":["Contains private interview text. Review before sharing."],
     "clarifications":review(s),"ears_requirements":req.ears(),
     "contracts":{"preconditions":{"auth_required":null,"required_inputs":[],"system_state":[s.trigger]},

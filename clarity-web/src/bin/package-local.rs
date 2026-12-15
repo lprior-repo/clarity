@@ -80,7 +80,7 @@ fn build_snapshot(dir: &Path, source: &Path) -> Result<String> {
     Command::new("moon")
       .current_dir(source)
       .env("CARGO_TARGET_DIR", source.join("target"))
-      .args(["run", "clarity-web:build", "--updateCache"]),
+      .args(["run", "clarity-web:build"]),
   )?;
   run(
     Command::new("git")

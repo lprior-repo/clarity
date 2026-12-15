@@ -280,7 +280,7 @@ async fn verify_bead(db: &Workspace<'_>, sid: &str, report: &Value) -> Result<St
   );
   assert_eq!(
     bead["e2e_tests"]["pipeline_test"]["execute"]["command"],
-    "moon run :test"
+    "moon run clarity-web:test"
   );
   db.run(&["beads", "emit", sid], "", 9).await?;
   Ok(field(bead, "/id")?.to_owned())

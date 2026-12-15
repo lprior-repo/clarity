@@ -130,3 +130,11 @@ REMAINING_*.md
 lib*_verus.rlib
 test_str
 verus_out*
+
+# Node modules and QA sweep artifacts
+node_modules/
+*cdx.json
+*.bak
+rustc-ice-*.txt
+.beads.gate.lock
+.bead-progress/

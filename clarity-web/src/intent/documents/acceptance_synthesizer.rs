@@ -217,7 +217,10 @@ fn format_test_body(element: &str, strategy: TestStrategy, _context: &SynthesisC
   match strategy {
     TestStrategy::BehaviorVerification => {
       if element.len() > 50 {
-        format!("{}... works as expected", &element[..50])
+        format!(
+          "{}... works as expected",
+          &element[..element.floor_char_boundary(50)]
+        )
       } else {
         format!("{element} works as expected")
       }
@@ -286,7 +289,21 @@ fn generate_fallback_tests(context: &SynthesisContext, count: usize) -> Vec<Stri
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp, clippy::needless_collect, clippy::unnecessary_debug_formatting, clippy::match_same_arms, clippy::option_if_let_else, clippy::suspicious_else_formatting, clippy::manual_let_else, clippy::match_wild_err_arm, clippy::match_like_matches_macro, clippy::needless_pass_by_value)]
+#[allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::float_cmp,
+  clippy::needless_collect,
+  clippy::unnecessary_debug_formatting,
+  clippy::match_same_arms,
+  clippy::option_if_let_else,
+  clippy::suspicious_else_formatting,
+  clippy::manual_let_else,
+  clippy::match_wild_err_arm,
+  clippy::match_like_matches_macro,
+  clippy::needless_pass_by_value
+)]
 mod tests {
   use super::*;
 
@@ -328,6 +345,20 @@ mod tests {
     let test = format_acceptance_test("user login", TestStrategy::BehaviorVerification, &context);
     assert!(test.starts_with("Verify"));
     assert!(test.contains("works as expected"));
+  }
+
+  #[test]
+  fn test_format_test_body_truncates_at_char_boundary() {
+    let context = make_test_context();
+    // 20 three-byte characters = 60 bytes; byte 50 falls mid-character.
+    let element = "世".repeat(20);
+    let body = format_test_body(&element, TestStrategy::BehaviorVerification, &context);
+    assert!(body.ends_with("... works as expected"));
+    let prefix = body
+      .strip_suffix("... works as expected")
+      .expect("truncated prefix");
+    assert_eq!(prefix.len(), 48);
+    assert_eq!(prefix.chars().count(), 16);
   }
 
   #[test]

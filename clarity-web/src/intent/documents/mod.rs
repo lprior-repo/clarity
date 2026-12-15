@@ -9,5 +9,5 @@
 // Modules will be added in P2 phase
 // pub mod vision;
 // pub mod ready;
-// pub mod acceptance_synthesizer;
+pub mod acceptance_synthesizer;
 // pub mod spec_builder;

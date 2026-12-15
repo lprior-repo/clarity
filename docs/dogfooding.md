@@ -1,9 +1,9 @@
 # Local Clarity interviews
 
-The verified local toolchain uses Rust 1.94.0 with Cargo, rustfmt and Clippy, Moon 1.30.0 and CUE 0.14.2. Fjall requires Rust 1.90 or newer. Run these commands from the repository root.
+The verified local toolchain uses Rust 1.97.0-nightly with Cargo, rustfmt and Clippy, Moon 2.6.9 and CUE 0.18.0. Fjall requires Rust 1.90 or newer. Run these commands from the repository root.
 
 ```sh
-moon run clarity-web:build --updateCache
+moon run clarity-web:build
 scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 ```
 
@@ -24,7 +24,7 @@ The printed resume command includes your output path. At an answer prompt, `/pau
 
 Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the returned `next_cursor` unchanged to `--after` for the next page. A malformed cursor returns `InvalidPage` and exit code 2.
 
-If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. Scripts using the binary directly must pass `--expected-seq` with the `last_seq` from `--json interview resume`.
+If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. A mismatched sequence returns `StaleQuestion` with exit code 3. Scripts using the binary directly must pass `--expected-seq` with the `last_seq` from `--json interview resume`.
 
 If another command has the same database open, the CLI returns `DatabaseAlreadyOpen` with exit code 6. Wait for the command to finish and resume the session. After an interruption, check `interview status SESSION_ID` before retrying. The answer may already have been saved even if the terminal did not display the next question. Never remove the database lock file to force a retry.
 
@@ -44,7 +44,7 @@ scripts/clarity-plan --resume SESSION_ID --revise --output "$HOME/revised-plan"
 
 The revision gets a new session ID. All other answers carry over, so check that later answers still make sense. A partial interview continues at the next unanswered question. The original database entries and saved files remain intact. Prior reviews apply only to the original session. Revisions cannot erase sensitive data from the source.
 
-For automation, read the source sequence from `interview status SESSION_ID --json`, then supply the replacement on standard input to `interview revise SESSION_ID --question N --expected-seq SEQ`. The operation checks the source sequence and writes the revised history in one synchronous batch. Aborted sessions reject revisions.
+For automation, read the source sequence from `interview status SESSION_ID --json`, then supply the replacement on standard input to `interview revise SESSION_ID --question N --expected-seq SEQ`. The operation checks the source sequence and writes the revised history in one synchronous batch. Aborted sessions reject revisions with `CommandNotAllowedInState` and exit code 3.
 
 ## Score the proposal
 
@@ -61,9 +61,9 @@ These scores use word counts, numbers and keywords. They cannot verify claims or
 
 The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner also writes one proposed implementation task in `bead.json`. It checks all three artifacts against their CUE schemas before creating the output directory. If validation fails, fix the environment and resume the session to retry compilation. The runner validates and syncs all four files in a staging folder before publishing the folder in one rename.
 
-**Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. Raw export is disabled.
+**Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. Raw export (`interview export SESSION_ID --raw`) requires an explicit privacy-consent event and returns `RawExportRequiresExplicitConsent` with exit code 9 while consent is unrecorded. No command records consent yet.
 
-`gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. The draft still requires substantive review. Full scoring, independent reviewer approval and external issue emission remain unavailable. No interview is promoted to `SpecComplete`.
+`gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns; a scored interview (questions 3 and 7 parsed) adds the antithesis and VORP gates. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. The draft still requires substantive review. Full scoring, independent reviewer approval and external issue emission remain unavailable. No interview is promoted to `SpecComplete`.
 
 ## Review the implementation task
 
@@ -71,7 +71,7 @@ Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change
 
 The task maps one scenario to success and failure tests, research questions, implementation steps and verification checkpoints. Its source event IDs connect the proposal to the interview. The ID is stable for the same session, task, schema and payload.
 
-The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires a confirmed access decision, nonblank fixtures for both paths and no open clarifications. Each of the three required EARS lists must contain at least one requirement. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. No issue is sent to an external tracker.
+The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires a confirmed access decision, nonblank fixtures for both paths and no open clarifications. Each of the three required EARS lists must contain at least one requirement. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. `clarity-web beads emit SESSION_ID` prepares the privacy-consented emission; without a recorded consent event it returns `RawExportRequiresExplicitConsent` with exit code 9. No issue is sent to an external tracker.
 
 ## Verify locally
 
@@ -85,7 +85,7 @@ The Rust integration tests run through Moon and use temporary sessions to check 
 Run the focused checks or build and verify a relocatable Linux archive with the following commands. The archive test runs the same Rust test against the extracted files with a minimal PATH.
 
 ```sh
-moon run clarity-web:test --updateCache -- --test dogfood --test requirements --test review --test workflow --test package --test local_kit
+moon run clarity-web:test -- --test dogfood --test requirements --test review --test workflow --test package --test local_kit
 CUE_ARCHIVE=/path/to/cue_linux_amd64.tar.gz tests/local-kit.sh
 ```
 
@@ -111,4 +111,4 @@ The checker returns 4 for pending release review, 5 for an invalid bundle or rep
 
 ## Check local recovery
 
-Run `moon run clarity-web:test --updateCache -- --test fjall_recovery` to exercise two writers competing for one sequence, cross-process contention, isolation between database roots and reopening after an abrupt process exit. The tests use temporary databases. Abrupt exit occurs after a successful synchronous write. This covers process loss at that boundary. Power loss, disk failure and interrupted writes before sync require separate testing.
+Run `moon run clarity-web:test -- --test fjall_recovery` to exercise two writers competing for one sequence, cross-process contention, isolation between database roots and reopening after an abrupt process exit. The tests use temporary databases. Abrupt exit occurs after a successful synchronous write. This covers process loss at that boundary. Power loss, disk failure and interrupted writes before sync require separate testing.

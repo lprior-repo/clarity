@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 /// Domain errors for conflict detection
-#[derive(Debug, Error, PartialEq, Clone)]
+#[derive(Debug, Error, PartialEq, Eq, Clone)]
 pub enum ConflictError {
   #[error("requirements list is empty")]
   EmptyRequirements,
@@ -152,7 +152,8 @@ pub struct Conflict {
 impl Conflict {
   /// Create a new conflict
   #[must_use]
-  pub fn new(
+  #[allow(clippy::too_many_arguments)]
+  pub const fn new(
     id: String,
     conflict_type: ConflictType,
     severity: ConflictSeverity,
@@ -218,9 +219,9 @@ impl ConflictResolution {
     }
   }
 
-  /// Set preserves_both flag
+  /// Set `preserves_both` flag
   #[must_use]
-  pub fn with_preserves_both(mut self, preserves: bool) -> Self {
+  pub const fn with_preserves_both(mut self, preserves: bool) -> Self {
     self.preserves_both = preserves;
     self
   }
@@ -276,7 +277,7 @@ impl ResolutionStrategy {
 }
 
 /// Complete conflict analysis result
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictAnalysis {
   /// All detected conflicts
   pub conflicts: Vec<Conflict>,
@@ -302,10 +303,10 @@ impl ConflictAnalysis {
       .unique()
       .collect();
 
+    let total_requirements = all_requirements.len();
     let clean_requirements: Vec<String> = all_requirements
-      .iter()
+      .into_iter()
       .filter(|r| !conflicting_requirements.contains(r))
-      .cloned()
       .collect();
 
     let conflicts_by_type = conflicts
@@ -315,7 +316,7 @@ impl ConflictAnalysis {
       .into_iter()
       .collect();
 
-    let consistency_score = calculate_consistency_score(&conflicts, all_requirements.len());
+    let consistency_score = calculate_consistency_score(&conflicts, total_requirements);
     let summary = generate_conflict_summary(&conflicts, consistency_score);
 
     Self {
@@ -391,7 +392,7 @@ impl ConflictAnalysis {
 
   /// Check if requirements are conflict-free
   #[must_use]
-  pub fn is_conflict_free(&self) -> bool {
+  pub const fn is_conflict_free(&self) -> bool {
     self.conflicts.is_empty()
   }
 }
@@ -408,8 +409,8 @@ fn calculate_consistency_score(conflicts: &[Conflict], total_requirements: usize
     .sum();
 
   // Score decreases based on conflict severity
-  let penalty = total_impact / total_requirements as u32;
-  100_u8.saturating_sub(penalty as u8)
+  let penalty = total_impact / u32::try_from(total_requirements).unwrap_or(u32::MAX);
+  100_u8.saturating_sub(u8::try_from(penalty).unwrap_or(u8::MAX))
 }
 
 /// Generate conflict summary
@@ -425,8 +426,7 @@ fn generate_conflict_summary(conflicts: &[Conflict], consistency_score: u8) -> S
   let total = conflicts.len();
 
   format!(
-    "Consistency: {}% | {} conflicts total ({} critical, {} high)",
-    consistency_score, total, critical, high
+    "Consistency: {consistency_score}% | {total} conflicts total ({critical} critical, {high} high)"
   )
 }
 
@@ -439,32 +439,24 @@ fn generate_conflict_summary(conflicts: &[Conflict], consistency_score: u8) -> S
 /// Complete conflict analysis with detected conflicts
 #[must_use]
 pub fn detect_conflicts(requirements: &[&str]) -> ConflictAnalysis {
-  let all_requirements: Vec<String> = requirements.iter().map(|s| s.to_string()).collect();
+  let all_requirements: Vec<String> = requirements.iter().map(ToString::to_string).collect();
 
   // Check all pairs of requirements using fold
-  let (conflicts, _) = requirements
-    .iter()
-    .enumerate()
-    .fold(
-      (Vec::<Conflict>::new(), 0usize),
-      |(mut conflicts, conflict_id), (i, req_a)| {
-        let (mut conflicts, conflict_id) = requirements
-          .iter()
-          .skip(i + 1)
-          .fold(
-            (conflicts, conflict_id),
-            |(mut conflicts, mut conflict_id), req_b| {
-              if let Some(conflict) =
-                check_requirement_pair(req_a, req_b, &mut conflict_id)
-              {
-                conflicts.push(conflict);
-              }
-              (conflicts, conflict_id)
-            },
-          );
-        (conflicts, conflict_id)
-      },
-    );
+  let (conflicts, _) = requirements.iter().enumerate().fold(
+    (Vec::<Conflict>::new(), 0usize),
+    |(conflicts, conflict_id), (i, req_a)| {
+      let (conflicts, conflict_id) = requirements.iter().skip(i + 1).fold(
+        (conflicts, conflict_id),
+        |(mut conflicts, mut conflict_id), req_b| {
+          if let Some(conflict) = check_requirement_pair(req_a, req_b, &mut conflict_id) {
+            conflicts.push(conflict);
+          }
+          (conflicts, conflict_id)
+        },
+      );
+      (conflicts, conflict_id)
+    },
+  );
 
   ConflictAnalysis::new(conflicts, all_requirements)
 }
@@ -516,42 +508,37 @@ fn check_contradiction(
     ("accept", "reject"),
   ];
 
-  contradictions
-    .iter()
-    .find_map(|(pos, neg)| {
-      if ((lower_a.contains(pos) && lower_b.contains(neg))
-        || (lower_a.contains(neg) && lower_b.contains(pos)))
-        && shares_concept(lower_a, lower_b)
-      {
-        *conflict_id += 1;
-        Some(
-          Conflict::new(
-            format!("CONFLICT-{:03}", conflict_id),
-            ConflictType::Contradiction,
-            ConflictSeverity::Critical,
-            req_a.to_string(),
-            req_b.to_string(),
-            format!("Direct contradiction: '{}' vs '{}'", pos, neg),
-          )
-          .with_evidence(format!(
-            "One requires '{}' while other requires '{}'",
-            pos, neg
-          ))
-          .with_resolution(ConflictResolution::new(
-            "Choose one requirement or add condition".to_string(),
-            ResolutionStrategy::Prioritize,
-            2,
-          ))
-          .with_resolution(ConflictResolution::new(
-            "Modify one requirement to be conditional".to_string(),
-            ResolutionStrategy::Conditional,
-            3,
-          )),
+  contradictions.iter().find_map(|(pos, neg)| {
+    if ((lower_a.contains(pos) && lower_b.contains(neg))
+      || (lower_a.contains(neg) && lower_b.contains(pos)))
+      && shares_concept(lower_a, lower_b)
+    {
+      *conflict_id += 1;
+      Some(
+        Conflict::new(
+          format!("CONFLICT-{conflict_id:03}"),
+          ConflictType::Contradiction,
+          ConflictSeverity::Critical,
+          req_a.to_string(),
+          req_b.to_string(),
+          format!("Direct contradiction: '{pos}' vs '{neg}'"),
         )
-      } else {
-        None
-      }
-    })
+        .with_evidence(format!("One requires '{pos}' while other requires '{neg}'"))
+        .with_resolution(ConflictResolution::new(
+          "Choose one requirement or add condition".to_string(),
+          ResolutionStrategy::Prioritize,
+          2,
+        ))
+        .with_resolution(ConflictResolution::new(
+          "Modify one requirement to be conditional".to_string(),
+          ResolutionStrategy::Conditional,
+          3,
+        )),
+      )
+    } else {
+      None
+    }
+  })
 }
 
 /// Check for mutual exclusion
@@ -575,36 +562,34 @@ fn check_mutual_exclusion(
     ),
   ];
 
-  exclusive_pairs
-    .iter()
-    .find_map(|(group_a, group_b)| {
-      let a_in_first = group_a.iter().any(|k| !k.is_empty() && lower_a.contains(k));
-      let b_in_first = group_a.iter().any(|k| !k.is_empty() && lower_b.contains(k));
-      let a_in_second = group_b.iter().any(|k| !k.is_empty() && lower_a.contains(k));
-      let b_in_second = group_b.iter().any(|k| !k.is_empty() && lower_b.contains(k));
+  exclusive_pairs.iter().find_map(|(group_a, group_b)| {
+    let a_in_first = group_a.iter().any(|k| !k.is_empty() && lower_a.contains(k));
+    let b_in_first = group_a.iter().any(|k| !k.is_empty() && lower_b.contains(k));
+    let a_in_second = group_b.iter().any(|k| !k.is_empty() && lower_a.contains(k));
+    let b_in_second = group_b.iter().any(|k| !k.is_empty() && lower_b.contains(k));
 
-      if (a_in_first && b_in_second) || (a_in_second && b_in_first) {
-        *conflict_id += 1;
-        Some(
-          Conflict::new(
-            format!("CONFLICT-{:03}", conflict_id),
-            ConflictType::MutualExclusion,
-            ConflictSeverity::High,
-            req_a.to_string(),
-            req_b.to_string(),
-            "Mutually exclusive requirements".to_string(),
-          )
-          .with_evidence("Requirements cannot both be satisfied".to_string())
-          .with_resolution(ConflictResolution::new(
-            "Implement as configurable options".to_string(),
-            ResolutionStrategy::Conditional,
-            4,
-          )),
+    if (a_in_first && b_in_second) || (a_in_second && b_in_first) {
+      *conflict_id += 1;
+      Some(
+        Conflict::new(
+          format!("CONFLICT-{conflict_id:03}"),
+          ConflictType::MutualExclusion,
+          ConflictSeverity::High,
+          req_a.to_string(),
+          req_b.to_string(),
+          "Mutually exclusive requirements".to_string(),
         )
-      } else {
-        None
-      }
-    })
+        .with_evidence("Requirements cannot both be satisfied".to_string())
+        .with_resolution(ConflictResolution::new(
+          "Implement as configurable options".to_string(),
+          ResolutionStrategy::Conditional,
+          4,
+        )),
+      )
+    } else {
+      None
+    }
+  })
 }
 
 /// Check for resource conflicts
@@ -623,41 +608,38 @@ fn check_resource_conflict(
     ("bandwidth", ["unlimited", "dedicated", ""]),
   ];
 
-  resource_patterns
-    .iter()
-    .find_map(|(resource, demands)| {
-      let a_wants_resource = lower_a.contains(resource);
-      let b_wants_resource = lower_b.contains(resource);
+  resource_patterns.iter().find_map(|(resource, demands)| {
+    let a_wants_resource = lower_a.contains(resource);
+    let b_wants_resource = lower_b.contains(resource);
 
-      if a_wants_resource && b_wants_resource {
-        let a_exclusive = demands.iter().any(|d| !d.is_empty() && lower_a.contains(d));
-        let b_exclusive = demands.iter().any(|d| !d.is_empty() && lower_b.contains(d));
+    if a_wants_resource && b_wants_resource {
+      let a_exclusive = demands.iter().any(|d| !d.is_empty() && lower_a.contains(d));
+      let b_exclusive = demands.iter().any(|d| !d.is_empty() && lower_b.contains(d));
 
-        if a_exclusive || b_exclusive {
-          *conflict_id += 1;
-          return Some(
-            Conflict::new(
-              format!("CONFLICT-{:03}", conflict_id),
-              ConflictType::ResourceConflict,
-              ConflictSeverity::High,
-              req_a.to_string(),
-              req_b.to_string(),
-              format!("Resource conflict over {}", resource),
-            )
-            .with_evidence(format!(
-              "Both requirements demand exclusive {} access",
-              resource
-            ))
-            .with_resolution(ConflictResolution::new(
-              "Define resource allocation policy".to_string(),
-              ResolutionStrategy::Compromise,
-              4,
-            )),
-          );
-        }
+      if a_exclusive || b_exclusive {
+        *conflict_id += 1;
+        return Some(
+          Conflict::new(
+            format!("CONFLICT-{conflict_id:03}"),
+            ConflictType::ResourceConflict,
+            ConflictSeverity::High,
+            req_a.to_string(),
+            req_b.to_string(),
+            format!("Resource conflict over {resource}"),
+          )
+          .with_evidence(format!(
+            "Both requirements demand exclusive {resource} access"
+          ))
+          .with_resolution(ConflictResolution::new(
+            "Define resource allocation policy".to_string(),
+            ResolutionStrategy::Compromise,
+            4,
+          )),
+        );
       }
-      None
-    })
+    }
+    None
+  })
 }
 
 /// Check for priority conflicts
@@ -683,7 +665,7 @@ fn check_priority_conflict(
     *conflict_id += 1;
     return Some(
       Conflict::new(
-        format!("CONFLICT-{:03}", conflict_id),
+        format!("CONFLICT-{conflict_id:03}"),
         ConflictType::PriorityConflict,
         ConflictSeverity::Medium,
         req_a.to_string(),
@@ -745,7 +727,21 @@ pub fn get_conflict_type(req_a: &str, req_b: &str) -> Option<ConflictType> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp, clippy::needless_collect, clippy::unnecessary_debug_formatting, clippy::match_same_arms, clippy::option_if_let_else, clippy::suspicious_else_formatting, clippy::manual_let_else, clippy::match_wild_err_arm, clippy::match_like_matches_macro, clippy::needless_pass_by_value)]
+#[allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::float_cmp,
+  clippy::needless_collect,
+  clippy::unnecessary_debug_formatting,
+  clippy::match_same_arms,
+  clippy::option_if_let_else,
+  clippy::suspicious_else_formatting,
+  clippy::manual_let_else,
+  clippy::match_wild_err_arm,
+  clippy::match_like_matches_macro,
+  clippy::needless_pass_by_value
+)]
 mod tests {
   use super::*;
 
@@ -775,6 +771,38 @@ mod tests {
     assert_eq!(ConflictSeverity::Medium.score(), 35);
     assert_eq!(ConflictSeverity::High.score(), 65);
     assert_eq!(ConflictSeverity::Critical.score(), 100);
+  }
+
+  #[test]
+  fn test_consistency_score_floors_at_zero_for_large_penalties() {
+    let conflict = |id: &str, severity: ConflictSeverity| {
+      Conflict::new(
+        id.to_string(),
+        ConflictType::Contradiction,
+        severity,
+        "Req A".to_string(),
+        "Req B".to_string(),
+        "Test conflict".to_string(),
+      )
+    };
+    // Three Critical conflicts over one requirement: penalty 300 > u8::MAX.
+    // A wrapping cast would yield 56; saturating arithmetic must floor at 0.
+    assert_eq!(
+      calculate_consistency_score(
+        &[
+          conflict("C1", ConflictSeverity::Critical),
+          conflict("C2", ConflictSeverity::Critical),
+          conflict("C3", ConflictSeverity::Critical),
+        ],
+        1,
+      ),
+      0,
+    );
+    // The exact band stays exact: one Low conflict (15) = 85.
+    assert_eq!(
+      calculate_consistency_score(&[conflict("C4", ConflictSeverity::Low)], 1),
+      85,
+    );
   }
 
   #[test]

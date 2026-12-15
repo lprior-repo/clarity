@@ -7,7 +7,7 @@
 Clarity guides a Rust planning interview, saves each answer in Fjall and produces a private draft. See the [dogfooding guide](docs/dogfooding.md) for setup, resuming an interview and validating the output.
 
 ```sh
-moon run clarity-web:build --updateCache
+moon run clarity-web:build
 scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 ```
 
