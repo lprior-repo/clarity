@@ -1,0 +1,355 @@
+#![forbid(unsafe_code)]
+#[path = "review/check.rs"]
+mod check;
+#[path = "review/roles.rs"]
+mod roles;
+
+use check::{Envelope, Evidence};
+use clap::Parser;
+use clarity_web::storage::canonical_sha256 as digest;
+use roles::{Role, ROLES};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+  collections::BTreeMap,
+  env, fs,
+  io::{self, Read, Write},
+  path::{Path, PathBuf},
+  process::{ExitCode, Stdio},
+  time::Duration,
+};
+use tokio::{process::Command, time::timeout};
+
+const SCHEMA: &[u8] = include_bytes!("../../../schemas/reviewer-report.cue");
+const SCHEMA_FILE: &str = "reviewer-report.cue";
+const ARTIFACTS: [&str; 4] = ["kirk.json", "spec.json", "assessment.json", "bead.json"];
+const FILE_LIMIT: u64 = 4 * 1024 * 1024;
+const REPORT_LIMIT: u64 = 256 * 1024;
+
+#[derive(Parser)]
+#[command(
+  about = "Check private Clarity artifacts and reviewer evidence against the live session."
+)]
+struct Args {
+  bundle: PathBuf,
+  #[arg(long)]
+  report: Vec<PathBuf>,
+  /// Write separate reviewer checklists without answer text.
+  #[arg(long, value_name = "NEW_DIRECTORY")]
+  prepare: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+enum Error {
+  ArtifactMismatch,
+  ReplayFailed,
+  InvalidReport,
+  DuplicateReviewer,
+  OutputExists,
+  TooManyReports,
+  ReviewUnavailable,
+}
+type Result<T> = std::result::Result<T, Error>;
+
+impl From<io::Error> for Error {
+  fn from(_: io::Error) -> Self {
+    Self::ReviewUnavailable
+  }
+}
+impl From<serde_json::Error> for Error {
+  fn from(_: serde_json::Error) -> Self {
+    Self::ReviewUnavailable
+  }
+}
+
+#[derive(Deserialize)]
+struct Spec {
+  session_id: String,
+  metadata: Metadata,
+}
+#[derive(Deserialize)]
+struct Metadata {
+  source_event_prefix_hash: String,
+}
+#[derive(Deserialize)]
+struct Kirk {
+  sections: Vec<Section>,
+}
+#[derive(Deserialize)]
+struct Section {
+  evidence_event_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Slot {
+  evidence: Evidence,
+  status: &'static str,
+  unavailable: Vec<&'static str>,
+  #[serde(flatten)]
+  submission: Option<Submission>,
+}
+#[derive(Serialize)]
+struct Submission {
+  report_hash: String,
+  confidence: f64,
+  low_confidence: bool,
+}
+
+#[derive(Serialize)]
+struct Summary {
+  session_id: String,
+  event_prefix_hash: String,
+  bundle_hash: String,
+  hashes: BTreeMap<&'static str, String>,
+  release_ready: bool,
+  reviewers: BTreeMap<&'static str, Slot>,
+  notice: &'static str,
+}
+
+fn read_file(path: &Path, limit: u64, error: Error) -> Result<Vec<u8>> {
+  let meta = path.symlink_metadata().map_err(|_| error)?;
+  if !meta.is_file() || meta.len() > limit {
+    return Err(error);
+  }
+  let mut bytes = Vec::new();
+  let bound = limit.saturating_add(1);
+  fs::File::open(path)
+    .map_err(|_| error)?
+    .take(bound)
+    .read_to_end(&mut bytes)
+    .map_err(|_| error)?;
+  if u64::try_from(bytes.len()).map_err(|_| error)? > limit {
+    return Err(error);
+  }
+  Ok(bytes)
+}
+
+async fn run(command: &mut Command, seconds: u64, failed: Error) -> Result<()> {
+  command
+    .kill_on_drop(true)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+  let status = timeout(Duration::from_secs(seconds), command.status())
+    .await
+    .map_err(|_| Error::ReviewUnavailable)??;
+  if !status.success() {
+    return Err(failed);
+  }
+  Ok(())
+}
+
+async fn replay(session_id: &str, output: &Path) -> Result<()> {
+  let exe = env::current_exe()?;
+  let bin =
+    env::var_os("CLARITY_BIN").map_or_else(|| exe.with_file_name("clarity-web"), PathBuf::from);
+  run(
+    Command::new(exe.with_file_name("clarity-plan"))
+      .env("CLARITY_BIN", bin)
+      .args(["--resume", session_id, "--output"])
+      .arg(output),
+    45,
+    Error::ReplayFailed,
+  )
+  .await
+}
+
+fn slot(role: &Role, sections: &[Section]) -> Slot {
+  let mut unavailable = Vec::new();
+  let evidence = role
+    .categories
+    .iter()
+    .map(|&(name, indices)| {
+      let ids: Vec<_> = indices
+        .iter()
+        .filter_map(|&i| sections.get(i))
+        .flat_map(|s| &s.evidence_event_ids)
+        .cloned()
+        .collect();
+      if ids.is_empty() {
+        unavailable.push(name);
+      }
+      (name, ids)
+    })
+    .collect();
+  Slot {
+    evidence,
+    status: "missing",
+    unavailable,
+    submission: None,
+  }
+}
+
+fn artifact(folder: &Path, name: &str) -> Result<Vec<u8>> {
+  let raw = read_file(&folder.join(name), FILE_LIMIT, Error::ArtifactMismatch)?;
+  serde_json::from_slice::<BTreeMap<String, Value>>(&raw).map_err(|_| Error::ArtifactMismatch)?;
+  Ok(raw)
+}
+
+async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
+  if folder.is_symlink() {
+    return Err(Error::ArtifactMismatch);
+  }
+  let files: BTreeMap<_, _> = ARTIFACTS
+    .iter()
+    .map(|&name| Ok((name, artifact(folder, name)?)))
+    .collect::<Result<_>>()?;
+  let lookup = |name: &str| files.get(name).ok_or(Error::ArtifactMismatch);
+  let spec: Spec =
+    serde_json::from_slice(lookup("spec.json")?).map_err(|_| Error::ArtifactMismatch)?;
+  if !spec
+    .session_id
+    .strip_prefix("clarity-")
+    .is_some_and(|s| s.len() == 36 && s.bytes().all(|b| matches!(b,b'a'..=b'f'|b'0'..=b'9'|b'-')))
+  {
+    return Err(Error::ArtifactMismatch);
+  }
+  let fresh = stage.join("replay");
+  replay(&spec.session_id, &fresh).await?;
+  let mut hashes = BTreeMap::new();
+  for (&name, bytes) in &files {
+    if *bytes != read_file(&fresh.join(name), FILE_LIMIT, Error::ArtifactMismatch)? {
+      return Err(Error::ArtifactMismatch);
+    }
+    hashes.insert(name, digest(bytes));
+  }
+  hashes.insert(SCHEMA_FILE, digest(SCHEMA));
+  let kirk: Kirk =
+    serde_json::from_slice(lookup("kirk.json")?).map_err(|_| Error::ArtifactMismatch)?;
+  let reviewers = ROLES
+    .iter()
+    .map(|role| (role.name, slot(role, &kirk.sections)))
+    .collect();
+  Ok(Summary {
+    session_id: spec.session_id,
+    event_prefix_hash: spec.metadata.source_event_prefix_hash,
+    bundle_hash: digest(&serde_json::to_vec(&hashes)?),
+    hashes,
+    release_ready: false,
+    reviewers,
+    notice: "Citation checks do not verify reviewer identity, independence or claim accuracy.",
+  })
+}
+
+async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Result<()> {
+  let raw = read_file(path, REPORT_LIMIT, Error::InvalidReport)?;
+  // Typed deserialization rejects duplicate keys and missing lists, including
+  // lists that CUE could otherwise infer as empty during unification.
+  let Envelope {
+    report,
+    bundle_hash,
+  } = serde_json::from_slice(&raw).map_err(|_| Error::InvalidReport)?;
+  let candidate = stage.join("report.json");
+  fs::write(&candidate, serde_json::to_vec(&report)?)?;
+  run(
+    Command::new("cue")
+      .arg("vet")
+      .arg(stage.join(SCHEMA_FILE))
+      .arg(candidate)
+      .args(["-d", "#ReviewerReport", "-c"]),
+    15,
+    Error::InvalidReport,
+  )
+  .await?;
+  let slot = summary
+    .reviewers
+    .get_mut(report.reviewer.as_str())
+    .ok_or(Error::InvalidReport)?;
+  if slot.submission.is_some() {
+    return Err(Error::DuplicateReviewer);
+  }
+  slot.submission = Some(Submission {
+    report_hash: digest(&raw),
+    confidence: report.confidence,
+    low_confidence: report.low_confidence(),
+  });
+  slot.status = if bundle_hash == summary.bundle_hash
+    && report.reviewed_event_prefix_hash == summary.event_prefix_hash
+  {
+    report.check(&slot.evidence)
+  } else {
+    "stale"
+  };
+  Ok(())
+}
+
+fn prepare(destination: &Path, summary: &Summary) -> Result<()> {
+  let mut dir = fs::DirBuilder::new();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::DirBuilderExt;
+    dir.mode(0o700);
+  }
+  dir.create(destination).map_err(|e| {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+      Error::OutputExists
+    } else {
+      Error::ReviewUnavailable
+    }
+  })?;
+  for role in ROLES {
+    let slot = summary
+      .reviewers
+      .get(role.name)
+      .ok_or(Error::ReviewUnavailable)?;
+    let details = json!({
+      "reviewer":role.name, "focus":role.focus, "bundle_hash":summary.bundle_hash,
+      "reviewed_event_prefix_hash":summary.event_prefix_hash,"eligible_event_ids":slot.evidence,
+      "unavailable":slot.unavailable, "schema_hash":digest(SCHEMA),
+      "instructions":[
+        "Inspect the relevant evidence independently. IDs alone do not prove a claim.",
+        "Use each category name as a gate_id and cite eligible events for each claim.",
+        "Leave review pending if required evidence is unavailable.",
+        "Return the bundle_hash and a report that conforms to #ReviewerReport."
+      ]
+    });
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt;
+      options.mode(0o600);
+    }
+    let mut file = options
+      .create_new(true)
+      .write(true)
+      .open(destination.join(format!("{}.json", role.name)))?;
+    writeln!(file, "{details:#}")?;
+  }
+  Ok(())
+}
+
+async fn review(args: Args) -> Result<Value> {
+  if args.report.len() > ROLES.len() {
+    return Err(Error::TooManyReports);
+  }
+  let stage = tempfile::tempdir()?;
+  let mut result = verify(&args.bundle, stage.path()).await?;
+  fs::write(stage.path().join(SCHEMA_FILE), SCHEMA)?;
+  for path in args.report {
+    apply_report(&path, &mut result, stage.path()).await?;
+  }
+  stage.close()?;
+  if let Some(destination) = args.prepare {
+    prepare(&destination, &result)?;
+  }
+  Ok(serde_json::to_value(result)?)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+  let (code, output) = match review(Args::parse()).await {
+    Ok(value) => (4, value),
+    Err(error) => {
+      let code = if matches!(error, Error::ReviewUnavailable) {
+        7
+      } else {
+        5
+      };
+      (code, json!({"error":error,"release_ready":false}))
+    }
+  };
+  if writeln!(io::stdout().lock(), "{output:#}").is_err() {
+    return ExitCode::from(7);
+  }
+  ExitCode::from(code)
+}

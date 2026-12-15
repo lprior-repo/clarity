@@ -48,7 +48,9 @@ tasks:
     script: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings"
     description: "Fast format + lint check (cached, excludes integration-tests)"
     inputs:
-      - "clarity-*/src/**/*.rs"
+      - "src/**/*.rs"
+      - "tests/**/*.rs"
+      - "/schemas/**/*.cue"
       - "Cargo.toml"
       - "/Cargo.lock"
     options:
@@ -81,8 +83,11 @@ tasks:
     command: "cargo test --workspace --all-features"
     description: "Run all tests"
     inputs:
-      - "clarity-*/src/**/*.rs"
-      - "clarity-*/tests/**/*.rs"
+      - "src/**/*.rs"
+      - "tests/**/*.rs"
+      - "/schemas/**/*.cue"
+      - "/scripts/local-launcher"
+      - "$CLARITY_TEST_ARCHIVE"
       - "Cargo.toml"
       - "/Cargo.lock"
     options:
@@ -121,7 +126,8 @@ tasks:
     command: "cargo build --workspace"
     description: "Build all crates (debug mode)"
     inputs:
-      - "clarity-*/src/**/*.rs"
+      - "src/**/*.rs"
+      - "/schemas/**/*.cue"
       - "Cargo.toml"
       - "/Cargo.lock"
     options:

@@ -1,0 +1,482 @@
+//! Exercise the shipped command boundaries on private temporary sessions.
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+  collections::BTreeSet,
+  path::Path,
+  process::{Output, Stdio},
+  time::Duration,
+};
+use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+const CLI: &str = env!("CARGO_BIN_EXE_clarity-web");
+const PLAN: &str = env!("CARGO_BIN_EXE_clarity-plan");
+const REQUIREMENTS: [&str; 3] = [
+  "The CLI shall save the plan.",
+  "When resumed, the CLI shall display the next question.",
+  "If saving fails, the CLI shall not report success.",
+];
+const RISKS:&str=concat!(
+ "technical: Two terminals could save 2 conflicting answers because the database lock expires before commit. | ",
+ "adoption: Developers might ignore warnings because the CLI only shows them after the session ends. | ",
+ "resources: Replaying 10000 answers on every write could exceed the memory budget for small machines."
+);
+const VALUE: &str = concat!(
+  "Prevent 2 simultaneous submissions from saving answers under the wrong question. | ",
+  "The developer immediately sees a clear message identifying the stale question. | ",
+  "A local interview using 2 concurrent terminals reproduced the issue reliably. | ",
+  "The team can build this using the existing database sequence checks."
+);
+const CHANGED: &str = "The CLI shall preserve the session after a restart.";
+
+struct Workspace<'a>(&'a Path);
+
+impl Workspace<'_> {
+  async fn process(&self, program: &str, args: &[&str], input: &str) -> Result<Output> {
+    let mut child = Command::new(program)
+      .args(args)
+      .env("CLARITY_FJALL_ROOT", self.0)
+      .env("CLARITY_BIN", CLI)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .kill_on_drop(true)
+      .spawn()?;
+    child
+      .stdin
+      .take()
+      .context("missing child stdin")?
+      .write_all(input.as_bytes())
+      .await?;
+    Ok(timeout(Duration::from_secs(30), child.wait_with_output()).await??)
+  }
+
+  async fn run(&self, args: &[&str], answer: &str, code: i32) -> Result<Value> {
+    let full = [&["--json"][..], args].concat();
+    let out = self.process(CLI, &full, answer).await?;
+    assert_eq!(
+      out.status.code(),
+      Some(code),
+      "{args:?}: {}",
+      String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(if code == 0 {
+      &out.stdout
+    } else {
+      &out.stderr
+    })?)
+  }
+
+  async fn ok(&self, args: &[&str]) -> Result<Value> {
+    self.run(args, "", 0).await
+  }
+
+  async fn plan(&self, args: &[&str], input: &str) -> Result<String> {
+    let out = self.process(PLAN, args, input).await?;
+    assert!(
+      out.status.success(),
+      "{args:?}: {}",
+      String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+  }
+
+  async fn answer(&self, sid: &str, seq: u8, text: &str, code: i32) -> Result<Value> {
+    self
+      .run(
+        &[
+          "interview",
+          "answer",
+          sid,
+          "--expected-seq",
+          &seq.to_string(),
+        ],
+        text,
+        code,
+      )
+      .await
+  }
+
+  async fn revise(
+    &self,
+    sid: &str,
+    (number, seq): (u8, u8),
+    text: &str,
+    code: i32,
+  ) -> Result<Value> {
+    self
+      .run(
+        &[
+          "interview",
+          "revise",
+          sid,
+          "--question",
+          &number.to_string(),
+          "--expected-seq",
+          &seq.to_string(),
+        ],
+        text,
+        code,
+      )
+      .await
+  }
+}
+
+fn field<'a>(data: &'a Value, path: &str) -> Result<&'a str> {
+  data
+    .pointer(path)
+    .and_then(Value::as_str)
+    .with_context(|| format!("missing string {path}"))
+}
+
+fn array<'a>(data: &'a Value, path: &str) -> Result<&'a [Value]> {
+  data
+    .pointer(path)
+    .and_then(Value::as_array)
+    .map(Vec::as_slice)
+    .with_context(|| format!("missing array {path}"))
+}
+
+fn gate<'a>(data: &'a Value, id: &str) -> Result<&'a Value> {
+  array(data, "/data/gates")?
+    .iter()
+    .find(|g| g["gate_id"] == id)
+    .with_context(|| format!("missing gate {id}"))
+}
+
+fn evidence(data: &Value) -> Result<BTreeSet<&str>> {
+  array(data, "/evidence_event_ids")?
+    .iter()
+    .map(|v| v.as_str().context("expected an event ID"))
+    .collect()
+}
+
+async fn saved(folder: &Path, file: &str) -> Result<Value> {
+  Ok(serde_json::from_slice(
+    &tokio::fs::read(folder.join(file)).await?,
+  )?)
+}
+
+async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
+  let ordinary = "Private example for planning";
+  let answers = [
+    ordinary, ordinary, RISKS, ordinary, ordinary, ordinary, VALUE, ordinary, ordinary, ordinary,
+    ordinary, ordinary, ordinary, ordinary,
+  ];
+  for (seq, answer) in (1_u8..=17).zip(answers.into_iter().chain(REQUIREMENTS)) {
+    let before = db.ok(&["interview", "resume", sid]).await?;
+    assert_eq!(before["last_seq"], seq);
+    assert!(!field(&before, "/data/question")?.is_empty());
+    match seq {
+      2 => {
+        let conflict = db.answer(sid, 1, "stale", 3).await?;
+        assert_eq!(conflict["error"]["error_code"], "StaleQuestion");
+        assert_eq!(db.ok(&["interview", "status", sid]).await?["last_seq"], 2);
+      }
+      3 => {
+        db.answer(
+          sid,
+          seq,
+          "technical: one | invalid: two | adoption: three",
+          2,
+        )
+        .await?;
+      }
+      7 => {
+        db.answer(sid, seq, "a | b | c", 2).await?;
+      }
+      15..=17 => {
+        if seq == 15 {
+          assert_eq!(gate(&before, "hole-punching")?["passed"], true);
+          assert_eq!(gate(&before, "ears")?["passed"], false);
+        }
+        db.answer(sid, seq, "Vague", 2).await?;
+      }
+      _ => {}
+    }
+    db.answer(sid, seq, answer, 0).await?;
+  }
+  db.answer(sid, 18, "extra", 3).await?;
+  Ok(())
+}
+
+async fn verify_gates(db: &Workspace<'_>, sid: &str) -> Result<Value> {
+  db.run(&["gates", "run", sid], "", 4).await?;
+  let report = db.ok(&["gates", "run", sid, "--draft"]).await?;
+  assert_eq!(report["data"]["release_ready"], false);
+  for name in ["antithesis", "vorp", "hole-punching", "ears"] {
+    let result = gate(&report, name)?;
+    assert_eq!(result["passed"], true);
+    if matches!(name, "hole-punching" | "ears") {
+      assert_eq!(evidence(result)?.len(), 3);
+    }
+  }
+  assert!(report["data"]["assessment"]["vorp"]["score"]
+    .as_f64()
+    .is_some_and(|s| s >= 0.75));
+  assert_eq!(array(&report, "/data/assessment/risks")?.len(), 3);
+  assert!(!report.to_string().contains("conflicting answers"));
+  assert_eq!(
+    db.ok(&["interview", "status", sid]).await?["data"]["gates"],
+    report["data"]["gates"]
+  );
+  let draft = db.ok(&["spec", "compile", sid]).await?;
+  assert_ne!(draft["state"], "SpecComplete");
+  let sections = array(&draft, "/data/kirk/sections")?;
+  assert_eq!(sections.len(), 16);
+  assert_eq!(
+    sections.last().context("metadata")?["metadata"]["gate_results"],
+    report["data"]["gates"]
+  );
+  let requirements: Vec<_> = array(&draft, "/data/spec/requirements")?
+    .iter()
+    .map(|r| field(r, "/text"))
+    .collect::<Result<_>>()?;
+  assert_eq!(requirements, REQUIREMENTS);
+  assert_eq!(
+    draft["data"]["spec"]["gate_results"],
+    report["data"]["gates"]
+  );
+  assert_eq!(draft, db.ok(&["spec", "compile", sid]).await?);
+  Ok(report)
+}
+
+async fn verify_bead(db: &Workspace<'_>, sid: &str, report: &Value) -> Result<String> {
+  let args = ["beads", "generate", sid];
+  let generated = db.ok(&args).await?;
+  assert_eq!(generated, db.ok(&args).await?);
+  assert_ne!(generated["state"], "SpecComplete");
+  let data = &generated["data"];
+  assert_eq!(data["draft"], true);
+  assert_eq!(data["count"], 1);
+  let bead = &data["beads"][0];
+  assert_eq!(data["bead_artifact_ids"], json!([bead["id"]]));
+  let schema = include_bytes!("../../schemas/enhanced-bead.cue");
+  assert_eq!(
+    data["schema_hash"],
+    format!("sha256:{:x}", Sha256::digest(schema))
+  );
+  let canonical = serde_json::to_vec(&json!({"bead":bead,"schema_hash":data["schema_hash"]}))?;
+  assert_eq!(
+    data["content_hash"],
+    format!("sha256:{:x}", Sha256::digest(canonical))
+  );
+  let human = db.process(CLI, &args, "").await?;
+  assert!(human.status.success());
+  let text = String::from_utf8(human.stdout)?;
+  assert!(REQUIREMENTS.iter().all(|r| text.contains(r)));
+  assert_eq!(
+    bead["clarifications"]["clarification_status"],
+    "HAS_OPEN_QUESTIONS"
+  );
+  assert_eq!(
+    bead["bead_evidence"][0]["evidence_event_ids"],
+    gate(report, "interview-coverage")?["evidence_event_ids"]
+  );
+  assert_eq!(
+    bead["ears_requirements"]["unwanted"][0]["shall_not"],
+    "THE SYSTEM SHALL NOT report success."
+  );
+  assert_eq!(
+    bead["e2e_tests"]["pipeline_test"]["execute"]["command"],
+    "moon run :test"
+  );
+  db.run(&["beads", "emit", sid], "", 9).await?;
+  Ok(field(bead, "/id")?.to_owned())
+}
+
+async fn scored_session(db: &Workspace<'_>) -> Result<String> {
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  assert!(!field(&start, "/data/question")?.is_empty());
+  assert_eq!(
+    field(
+      &db.ok(&["sessions", "list"]).await?,
+      "/data/sessions/0/session_id"
+    )?,
+    sid
+  );
+  db.run(&["interview", "abort", "absent"], "", 7).await?;
+  let missing = db
+    .run(&["interview", "answer", sid], "unguarded", 2)
+    .await?;
+  assert_eq!(missing["error"]["error_code"], "ExpectedSequenceRequired");
+  db.answer(sid, 1, "   ", 2).await?;
+  for (group, action) in [("gates", "run"), ("spec", "compile"), ("beads", "generate")] {
+    db.run(&[group, action, sid], "", 4).await?;
+  }
+  fill(db, sid).await?;
+  let report = verify_gates(db, sid).await?;
+  let bead = verify_bead(db, sid, &report).await?;
+  let export = db.ok(&["interview", "export", sid]).await?;
+  let path = Path::new(field(&export, "/data/export_path")?);
+  assert_eq!(path.parent(), Some(db.0));
+  let lines = tokio::fs::read_to_string(path).await?;
+  assert_eq!(lines.lines().count(), 18);
+  assert!(!lines.contains("Private example"));
+  db.run(&["interview", "export", sid, "--raw"], "", 9)
+    .await?;
+  db.ok(&["interview", "abort", sid]).await?;
+  for (group, action) in [
+    ("interview", "abort"),
+    ("interview", "resume"),
+    ("spec", "compile"),
+    ("beads", "generate"),
+  ] {
+    db.run(&[group, action, sid], "", 3).await?;
+  }
+  assert_eq!(
+    db.ok(&["interview", "status", sid]).await?["state"],
+    "Aborted"
+  );
+  Ok(bead)
+}
+
+async fn interactive_session(db: &Workspace<'_>, prior_bead: &str) -> Result<String> {
+  let pause = db.plan(&[], "A CLI project\n/pause\n").await?;
+  let list = db.ok(&["sessions", "list"]).await?;
+  let active = field(&list, "/data/sessions/0/session_id")?;
+  assert!(pause.contains(active));
+  let status = db.ok(&["interview", "status", active]).await?;
+  assert_eq!(status["last_seq"], 2);
+  let partial = db
+    .revise(active, (1, 2), "A revised CLI project", 0)
+    .await?;
+  assert_eq!(partial["data"]["question_counts"]["answered"], 1);
+  assert!(
+    field(&partial, "/data/answered_questions/0/prompt")?.contains("What exact Rust work scope")
+  );
+  assert_eq!(partial["data"]["question"], status["data"]["question"]);
+  let input = format!(
+    "{}{}\n",
+    "Example answer\n".repeat(13),
+    REQUIREMENTS.join("\n")
+  );
+  let finished = db.plan(&["--resume", active], &input).await?;
+  assert!(finished.contains("The CLI shall save the plan."));
+  let result = db.ok(&["interview", "status", active]).await?;
+  let assessment = &result["data"]["assessment"];
+  assert_eq!(assessment.get("risks"), Some(&Value::Null));
+  assert_eq!(assessment.get("vorp"), Some(&Value::Null));
+  let dir = db.0.join("private-plan");
+  let args = [
+    "--resume",
+    active,
+    "--output",
+    dir.to_str().context("destination path")?,
+  ];
+  let output = db.plan(&args, "").await?;
+  assert!(!output.contains("The CLI shall"));
+  assert_eq!(
+    array(&saved(&dir, "kirk.json").await?, "/sections")?.len(),
+    16
+  );
+  assert_eq!(
+    array(&saved(&dir, "spec.json").await?, "/requirements")?.len(),
+    3
+  );
+  let bead = saved(&dir, "bead.json").await?;
+  assert_eq!(
+    bead,
+    db.ok(&["beads", "generate", active]).await?["data"]["beads"][0]
+  );
+  assert_ne!(bead["id"], prior_bead);
+  let report = saved(&dir, "assessment.json").await?;
+  assert_eq!(report["session_id"], active);
+  assert_eq!(report["data"]["assessment"], *assessment);
+  // Failure at the rename boundary itself is covered in plan/draft.rs.
+  assert!(!db.process(PLAN, &args, "").await?.status.success());
+  assert_eq!(bead, saved(&dir, "bead.json").await?);
+  Ok(active.to_owned())
+}
+
+async fn verify_revisions(db: &Workspace<'_>, active: &str) -> Result<()> {
+  let original = db.ok(&["spec", "compile", active]).await?;
+  let before = db.ok(&["sessions", "list"]).await?;
+  db.revise(active, (15, 18), "vague", 2).await?;
+  db.revise(active, (18, 18), "No question", 2).await?;
+  db.revise(active, (1, 17), "Lost edit", 3).await?;
+  assert_eq!(db.ok(&["sessions", "list"]).await?, before);
+  let edited = db.revise(active, (15, 18), CHANGED, 0).await?;
+  let new_id = field(&edited, "/session_id")?;
+  assert_ne!(active, new_id);
+  assert_eq!(edited["last_seq"], 18);
+  assert_eq!(edited["data"]["revision_of"], active);
+  assert!(!edited.to_string().contains(CHANGED));
+  let revised = db.ok(&["spec", "compile", new_id]).await?;
+  assert_eq!(field(&revised, "/data/spec/requirements/0/text")?, CHANGED);
+  assert_eq!(
+    field(&revised, "/data/spec/requirements/1/text")?,
+    "When resumed, the CLI shall display the next question."
+  );
+  assert_eq!(db.ok(&["spec", "compile", active]).await?, original);
+  let bead = db.ok(&["beads", "generate", new_id]).await?;
+  assert_ne!(
+    bead["data"]["beads"][0]["id"],
+    saved(&db.0.join("private-plan"), "bead.json").await?["id"]
+  );
+  let old_ids = evidence(&original["data"]["spec"]["gate_results"][0])?;
+  let new_ids = evidence(&revised["data"]["spec"]["gate_results"][0])?;
+  assert_eq!(old_ids.len(), 17);
+  assert_eq!(new_ids.len(), 17);
+  assert!(old_ids.is_disjoint(&new_ids));
+  let out = db.0.join("revision");
+  db.plan(
+    &[
+      "--resume",
+      active,
+      "--revise",
+      "15",
+      "--output",
+      out.to_str().context("revision path")?,
+    ],
+    &format!("bad\n{CHANGED}\n"),
+  )
+  .await?;
+  assert_eq!(
+    field(&saved(&out, "spec.json").await?, "/requirements/0/text")?,
+    CHANGED
+  );
+  assert_eq!(db.ok(&["spec", "compile", active]).await?, original);
+  Ok(())
+}
+
+async fn verify_pages(db: &Workspace<'_>) -> Result<()> {
+  let all = db.ok(&["sessions", "list"]).await?;
+  let rows = array(&all, "/data/sessions")?;
+  let mut paged = Vec::new();
+  let mut cursor = None::<String>;
+  for _ in rows {
+    let mut args = vec!["sessions", "list", "--limit", "1"];
+    if let Some(token) = cursor.as_deref() {
+      args.extend(["--after", token]);
+    }
+    let page = db.ok(&args).await?;
+    paged.extend_from_slice(array(&page, "/data/sessions")?);
+    cursor = page
+      .pointer("/data/next_cursor")
+      .and_then(Value::as_str)
+      .map(str::to_owned);
+    if cursor.is_none() {
+      break;
+    }
+  }
+  assert_eq!(paged, rows);
+  db.run(&["sessions", "list", "--limit", "0"], "", 2).await?;
+  db.run(&["sessions", "list", "--after", "invalid"], "", 2)
+    .await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn dogfood_private_planning_across_processes() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let previous = scored_session(&db).await?;
+  let active = interactive_session(&db, &previous).await?;
+  verify_revisions(&db, &active).await?;
+  verify_pages(&db).await
+}

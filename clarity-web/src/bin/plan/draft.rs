@@ -1,0 +1,150 @@
+use super::{Failure, Runner};
+use rustix::fs::{renameat_with, RenameFlags, CWD};
+use serde_json::Value;
+use std::fmt::Write as _;
+use std::{
+  fs::{self, File},
+  io::Write,
+  path::Path,
+};
+use tokio::process::Command;
+
+const SCHEMAS: [(&str, &str, &str); 3] = [
+  (
+    "kirk",
+    include_str!("../../../../schemas/kirk.cue"),
+    "#KirkContract16",
+  ),
+  (
+    "spec",
+    include_str!("../../../../schemas/clarity-spec.cue"),
+    "#ClaritySpec",
+  ),
+  (
+    "bead",
+    include_str!("../../../../schemas/enhanced-bead.cue"),
+    "#ClarityEnhancedBead",
+  ),
+];
+
+/// Retain the ASCII escaped form of historical drafts to preserve review hashes.
+pub fn encode(value: &Value) -> Result<String, Failure> {
+  let pretty = serde_json::to_string_pretty(value)?;
+  let mut result = String::with_capacity(pretty.len());
+  for unit in pretty.encode_utf16() {
+    if unit < 127 {
+      result.push(char::from(
+        u8::try_from(unit).map_err(|_| Failure::Message("Invalid character"))?,
+      ));
+    } else {
+      write!(result, "\\u{unit:04x}").map_err(|_| Failure::Message("Could not encode draft"))?;
+    }
+  }
+  result.push('\n');
+  Ok(result)
+}
+
+fn write(path: &Path, value: &Value) -> Result<(), Failure> {
+  let mut f = File::create_new(path)?;
+  f.write_all(encode(value)?.as_bytes())?;
+  Ok(f.sync_all()?)
+}
+
+fn publish(
+  stage: &Path,
+  to: &Path,
+  rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), Failure> {
+  File::open(stage)?.sync_all()?;
+  rename(stage, to)?;
+  let parent = to
+    .parent()
+    .ok_or(Failure::Message("Choose a directory path."))?;
+  File::open(parent)?.sync_all()?;
+  Ok(())
+}
+
+fn save_files(
+  cli: &Runner,
+  dir: &Path,
+  artifacts: [&Value; 3],
+  report: &Value,
+) -> Result<(), Failure> {
+  let parent = dir
+    .parent()
+    .ok_or(Failure::Message("Choose a directory path."))?;
+  let tmp = tempfile::tempdir_in(parent)?;
+  let stage = tmp.path().join("bundle");
+  fs::create_dir(&stage)?;
+  for ((name, schema, definition), value) in SCHEMAS.into_iter().zip(artifacts) {
+    let path = stage.join(format!("{name}.json"));
+    write(&path, value)?;
+    let rules = tmp.path().join(format!("{name}.cue"));
+    fs::write(&rules, schema)?;
+    let result = cli.execute(
+      Command::new("cue")
+        .arg("vet")
+        .arg(rules)
+        .arg(path)
+        .args(["-d", definition, "-c"]),
+      None,
+    )?;
+    if !result.status.success() {
+      eprintln!("CUE validation failed for {name}.");
+      return Err(Failure::Child(1));
+    }
+  }
+  write(&stage.join("assessment.json"), report)?;
+  publish(&stage, dir, |src, dst| {
+    Ok(renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE)?)
+  })?;
+  println!(
+    "Private draft saved in {}. All three CUE schemas passed. Review pending.",
+    dir.display()
+  );
+  Ok(())
+}
+
+pub fn save(cli: &Runner, id: &str, dir: &Path) -> Result<(), Failure> {
+  let compiled: Value = cli.json(&["spec", "compile", id], None)?;
+  let report: Value = cli.json(&["gates", "run", id, "--draft"], None)?;
+  let task: Value = cli.json(&["beads", "generate", id], None)?;
+  let invalid = Failure::Message("Missing draft data. Resume to retry.");
+  let seq = compiled.get("last_seq").ok_or(invalid)?;
+  let kirk = compiled
+    .pointer("/data/kirk")
+    .ok_or(Failure::Message("Missing KIRK draft"))?;
+  let spec = compiled
+    .pointer("/data/spec")
+    .ok_or(Failure::Message("Missing spec draft"))?;
+  let bead = task
+    .pointer("/data/beads/0")
+    .ok_or(Failure::Message("Missing task draft"))?;
+  if report.get("last_seq") != Some(seq)
+    || task.get("last_seq") != Some(seq)
+    || report.pointer("/data/gates") != spec.get("gate_results")
+  {
+    return Err(Failure::Message(
+      "Session changed during compilation. Resume to retry.",
+    ));
+  }
+  save_files(cli, dir, [kirk, spec, bead], &report)
+}
+
+#[test]
+fn failed_rename_leaves_no_partial_output() -> Result<(), Failure> {
+  let tmp = tempfile::tempdir()?;
+  let stage = tmp.path().join("stage");
+  let destination = tmp.path().join("output");
+  fs::create_dir(&stage)?;
+  fs::write(stage.join("spec.json"), "{}")?;
+  assert!(
+    publish(&stage, &destination, |_, _| Err(std::io::Error::other(
+      "interrupted"
+    )))
+    .is_err()
+  );
+  assert!(!destination.try_exists()?);
+  assert!(stage.join("spec.json").try_exists()?);
+  Ok(())
+}

@@ -1,6 +1,6 @@
 # Clarity local planning kit
 
-For private use on x86-64 Linux with glibc 2.34 or newer, libgcc and Python 3.10 or newer. This development build includes the Clarity CLI and CUE. Local interviews run offline without a provider or a Rust installation.
+For private use on x86-64 Linux with glibc 2.34 or newer and libgcc. This development build includes the Clarity CLI and CUE. Local interviews run offline without a provider, Python or a Rust installation.
 
 After extracting the archive, open the `clarity-local` directory.
 
@@ -30,4 +30,4 @@ The output folder contains a draft plan, requirements, a proposed implementation
 
 The CLI keeps plaintext sessions under `$XDG_DATA_HOME/clarity/fjall` or `$HOME/.local/share/clarity/fjall`. Set `CLARITY_FJALL_ROOT` to use a specific private database directory. Keep that location consistent across commands. Omit credentials and personal data. For a backup, close Clarity first and copy the entire database directory and any saved plan folders. No database or interview answers are included in this kit.
 
-See [the guide](docs/dogfooding.md) for scoring and review details. In this kit use `./clarity`, `./clarity plan` and `./clarity review` for the binary and the two scripts. The build and developer test commands in the guide require the source checkout.
+See [the guide](docs/dogfooding.md) for scoring and review details. In this kit use `./clarity`, `./clarity plan` and `./clarity review` for the three Rust binaries. The build and developer test commands in the guide require the source checkout.

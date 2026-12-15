@@ -1,0 +1,384 @@
+//! Black-box checks for local review of a real, isolated interview.
+use std::{
+  fs,
+  io::{Seek, Write},
+  path::PathBuf,
+  time::Duration,
+};
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::{process::Command, time::timeout};
+
+const PRIVATE: &str = "Private local example";
+const REVIEWER: &str = "/reviewers/wardley";
+
+fn at<'a>(data: &'a Value, pointer: &str) -> Result<&'a Value> {
+  data
+    .pointer(pointer)
+    .with_context(|| format!("Missing {pointer}"))
+}
+
+fn replace(mut data: Value, pointer: &str, value: Value) -> Result<Value> {
+  *data
+    .pointer_mut(pointer)
+    .with_context(|| format!("Missing {pointer}"))? = value;
+  Ok(data)
+}
+
+fn without(data: &Value, field: &str) -> Result<Value> {
+  let mut reduced = data.clone();
+  reduced
+    .as_object_mut()
+    .context("expected an object")?
+    .remove(field)
+    .context("missing field")?;
+  Ok(reduced)
+}
+
+async fn run(cmd: &mut Command, code: i32) -> Result<Vec<u8>> {
+  let output = timeout(Duration::from_secs(30), cmd.kill_on_drop(true).output()).await??;
+  assert_eq!(
+    output.status.code(),
+    Some(code),
+    "command {cmd:?}: {} {}",
+    String::from_utf8_lossy(&output.stdout),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  Ok(output.stdout)
+}
+
+struct Interview {
+  root: TempDir,
+  bundle: PathBuf,
+  source: PathBuf,
+  initial: Value,
+}
+
+impl Interview {
+  async fn create() -> Result<Self> {
+    let root = tempfile::tempdir()?;
+    let bundle = root.path().join("saved plan");
+    let source = root.path().join("review.json");
+    let mut answers = tempfile::tempfile()?;
+    for _ in 0..14 {
+      writeln!(answers, "{PRIVATE}")?;
+    }
+    writeln!(answers, "The CLI shall preserve local drafts.")?;
+    writeln!(answers, "When resumed, the CLI shall show progress.")?;
+    writeln!(
+      answers,
+      "If saving fails, the CLI shall not report success."
+    )?;
+    answers.rewind()?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clarity-plan"));
+    cmd
+      .env("CLARITY_FJALL_ROOT", root.path().join("db"))
+      .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
+      .arg("--output")
+      .arg(&bundle)
+      .stdin(answers);
+    run(&mut cmd, 0).await?;
+    let mut session = Self {
+      root,
+      bundle,
+      source,
+      initial: Value::Null,
+    };
+    session.initial = session.review(&[], 4).await?;
+    Ok(session)
+  }
+
+  async fn review(&self, args: &[&str], code: i32) -> Result<Value> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clarity-review"));
+    cmd
+      .env("CLARITY_FJALL_ROOT", self.root.path().join("db"))
+      .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
+      .arg(&self.bundle);
+    for arg in args {
+      cmd.arg(arg);
+      if *arg == "--prepare" {
+        cmd.arg(self.root.path().join("reviewers"));
+      } else {
+        cmd.arg(&self.source);
+      }
+    }
+    let bytes = run(&mut cmd, code).await?;
+    assert!(!String::from_utf8_lossy(&bytes).contains(PRIVATE));
+    let data: Value = serde_json::from_slice(&bytes)?;
+    if code == 4 {
+      assert_eq!(at(&data, "/release_ready")?, false);
+    }
+    Ok(data)
+  }
+
+  fn pass(&self) -> Result<Value> {
+    let evidence = at(&self.initial, "/reviewers/wardley/evidence")?
+      .as_object()
+      .context("evidence map")?;
+    let mut claims = Vec::new();
+    for (category, ids) in evidence {
+      claims.push(
+        json!({"gate_id": category, "claim":"Reviewed the evidence for this category.",
+        "evidence_event_ids":[at(ids,"/0")?]}),
+      );
+    }
+    assert_eq!(claims.len(), 4);
+    Ok(
+      json!({"reviewer":"wardley","verdict":"Pass","confidence":0.9,
+      "warnings":[],"blocking_findings":[],"required_questions":[],"required_gate_rechecks":[],
+      "reviewed_event_prefix_hash":at(&self.initial,"/event_prefix_hash")?,"pass_claims":claims}),
+    )
+  }
+
+  fn requirement_id(&self) -> Result<Value> {
+    let spec: Value = serde_json::from_slice(&fs::read(self.bundle.join("spec.json"))?)?;
+    Ok(at(&spec, "/requirements/0/evidence_event_ids/0")?.clone())
+  }
+
+  fn write_report(&self, report: &Value, bundle_hash: &Value) -> Result<()> {
+    let envelope = json!({"bundle_hash":bundle_hash,"report":report});
+    fs::write(&self.source, serde_json::to_vec(&envelope)?)?;
+    Ok(())
+  }
+
+  async fn check(&self, report: &Value, status: &str) -> Result<Value> {
+    self.write_report(report, at(&self.initial, "/bundle_hash")?)?;
+    let result = self.review(&["--report"], 4).await?;
+    let slot = at(&result, REVIEWER)?;
+    assert_eq!(at(slot, "/status")?, status);
+    Ok(slot.clone())
+  }
+
+  async fn reject(&self, report: &Value) -> Result<()> {
+    self.write_report(report, at(&self.initial, "/bundle_hash")?)?;
+    let result = self.review(&["--report"], 5).await?;
+    assert_eq!(at(&result, "/error")?, "InvalidReport");
+    Ok(())
+  }
+
+  fn finding(&self) -> Result<Value> {
+    Ok(
+      json!({"finding_id":"missing-alternative","claim":"Alternative needs confirmation.",
+      "gate_ids":["build-buy"],"evidence_event_ids":at(&self.initial,"/reviewers/wardley/evidence/build-buy")?}),
+    )
+  }
+
+  fn failure(&self, finding: &Value) -> Result<Value> {
+    let failed = replace(self.pass()?, "/verdict", json!("Fail"))?;
+    let failed = replace(failed, "/pass_claims", json!([]))?;
+    replace(failed, "/blocking_findings", json!([finding]))
+  }
+}
+
+#[tokio::test]
+async fn reviewer_packets_are_scoped_and_repeatable() -> Result<()> {
+  let session = Interview::create().await?;
+  let initial = &session.initial;
+  assert_eq!(*initial, session.review(&[], 4).await?);
+  assert_eq!(*initial, session.review(&["--prepare"], 4).await?);
+  let folder = session.root.path().join("reviewers");
+  let reviewers = at(initial, "/reviewers")?
+    .as_object()
+    .context("reviewers")?;
+  assert_eq!(reviewers.len(), 6);
+  assert_eq!(
+    fs::read_dir(&folder)?
+      .collect::<std::io::Result<Vec<_>>>()?
+      .len(),
+    6
+  );
+  for (role, details) in reviewers {
+    let packet = fs::read_to_string(folder.join(format!("{role}.json")))?;
+    assert!(!packet.contains(PRIVATE));
+    let rubric: Value = serde_json::from_str(&packet)?;
+    assert_eq!(at(&rubric, "/reviewer")?, role);
+    assert_eq!(
+      at(&rubric, "/eligible_event_ids")?,
+      at(details, "/evidence")?
+    );
+    assert_eq!(at(&rubric, "/bundle_hash")?, at(initial, "/bundle_hash")?);
+    assert!(rubric.get("verdict").is_none() && rubric.get("report_hash").is_none());
+  }
+  for role in ["sre", "security"] {
+    let missing = at(initial, &format!("/reviewers/{role}/unavailable"))?;
+    assert!(missing.as_array().is_some_and(|items| !items.is_empty()));
+  }
+  let existing = session.review(&["--prepare"], 5).await?;
+  assert_eq!(at(&existing, "/error")?, "OutputExists");
+  Ok(())
+}
+
+#[tokio::test]
+async fn bundle_must_match_the_committed_interview() -> Result<()> {
+  let session = Interview::create().await?;
+  let spec = session.bundle.join("spec.json");
+  let original = fs::read_to_string(&spec)?;
+  fs::write(&spec, original.replace("preserve", "replace"))?;
+  let changed = session.review(&[], 5).await?;
+  assert_eq!(at(&changed, "/error")?, "ArtifactMismatch");
+  fs::write(spec, original)?;
+  assert_eq!(session.review(&[], 4).await?, session.initial);
+  Ok(())
+}
+
+#[tokio::test]
+async fn required_lists_must_be_explicit_in_submitted_json() -> Result<()> {
+  let session = Interview::create().await?;
+  let report = session.pass()?;
+  for key in [
+    "warnings",
+    "blocking_findings",
+    "pass_claims",
+    "required_questions",
+    "required_gate_rechecks",
+  ] {
+    session.reject(&without(&report, key)?).await?;
+  }
+  let warning = json!([{"warning_id":"warning","claim":"No evidence"}]);
+  session
+    .reject(&replace(report, "/warnings", warning)?)
+    .await?;
+  let finding = session.finding()?;
+  for field in ["gate_ids", "evidence_event_ids"] {
+    session
+      .reject(&session.failure(&without(&finding, field)?)?)
+      .await?;
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_reviewers_and_malformed_input_are_rejected() -> Result<()> {
+  let session = Interview::create().await?;
+  session.check(&session.pass()?, "evidence_checked").await?;
+  let duplicates = session.review(&["--report", "--report"], 5).await?;
+  assert_eq!(at(&duplicates, "/error")?, "DuplicateReviewer");
+  let valid = fs::read_to_string(&session.source)?;
+  let duplicate = valid.replacen(r#""report":"#, r#""report":{},"report":"#, 1);
+  assert_ne!(valid, duplicate);
+  for bad in [r#"{"report":"#, duplicate.as_str()] {
+    fs::write(&session.source, bad)?;
+    assert_eq!(
+      at(&session.review(&["--report"], 5).await?, "/error")?,
+      "InvalidReport"
+    );
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn passes_require_fresh_hashes_coverage_and_confidence() -> Result<()> {
+  let session = Interview::create().await?;
+  let report = session.pass()?;
+  let stale = json!(format!("sha256:{}", "0".repeat(64)));
+  session.write_report(&report, &stale)?;
+  let changed = session.review(&["--report"], 4).await?;
+  assert_eq!(at(&changed, "/reviewers/wardley/status")?, "stale");
+  session
+    .check(
+      &replace(report.clone(), "/reviewed_event_prefix_hash", stale)?,
+      "stale",
+    )
+    .await?;
+  for (confidence, status) in [(0.74, "low_confidence"), (0.75, "evidence_checked")] {
+    session
+      .check(
+        &replace(report.clone(), "/confidence", json!(confidence))?,
+        status,
+      )
+      .await?;
+  }
+  let mut partial = report.clone();
+  let claims = partial
+    .get_mut("pass_claims")
+    .and_then(Value::as_array_mut)
+    .context("claims")?;
+  claims.pop().context("last claim")?;
+  session.check(&partial, "missing_categories").await?;
+  session
+    .check(
+      &replace(
+        report.clone(),
+        "/required_questions",
+        json!(["Which alternative?"]),
+      )?,
+      "repair_requested",
+    )
+    .await?;
+  let evidence = json!([session.requirement_id()?]);
+  session
+    .check(
+      &replace(report, "/pass_claims/0/evidence_event_ids", evidence)?,
+      "invalid_evidence",
+    )
+    .await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn findings_need_repair_questions_or_a_terminal_flag() -> Result<()> {
+  let session = Interview::create().await?;
+  let mut finding = session.finding()?;
+  let failed = session.failure(&finding)?;
+  session.check(&failed, "invalid_failure").await?;
+  let repair = replace(
+    failed,
+    "/required_questions",
+    json!(["What alternative was considered?"]),
+  )?;
+  session.check(&repair, "repair_requested").await?;
+  finding
+    .as_object_mut()
+    .context("finding")?
+    .insert("unrecoverable".into(), json!(true));
+  session
+    .check(&session.failure(&finding)?, "unrecoverable")
+    .await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn multi_category_findings_require_relevant_distinct_evidence() -> Result<()> {
+  let session = Interview::create().await?;
+  let slot = at(&session.initial, "/reviewers/wardley/evidence")?;
+  let user = at(slot, "/user-value/0")?;
+  let boundary = at(slot, "/commodity-boundaries")?
+    .as_array()
+    .and_then(|v| v.last())
+    .context("boundary")?;
+  let foreign = session.requirement_id()?;
+  let multi = json!({"finding_id":"missing-alternative","claim":"Alternative needs confirmation.",
+    "gate_ids":["user-value","commodity-boundaries"],"evidence_event_ids":[user,boundary],
+    "required_questions":["Which boundaries apply?"]});
+  let failed = session.failure(&multi)?;
+  session.check(&failed, "repair_requested").await?;
+  let pointer = "/blocking_findings/0/evidence_event_ids";
+  for bad in [
+    json!([user]),
+    json!([user, boundary, foreign]),
+    json!([user, boundary, user, boundary]),
+  ] {
+    session
+      .check(&replace(failed.clone(), pointer, bad)?, "invalid_evidence")
+      .await?;
+  }
+  let mut terminal = replace(failed, "/confidence", json!(0.74))?;
+  let finding = terminal
+    .pointer_mut("/blocking_findings/0")
+    .and_then(Value::as_object_mut)
+    .context("finding")?;
+  finding.insert("unrecoverable".into(), json!(true));
+  finding.insert("required_questions".into(), json!([]));
+  let result = session.check(&terminal, "unrecoverable").await?;
+  assert_eq!(at(&result, "/confidence")?, &json!(0.74));
+  assert_eq!(at(&result, "/low_confidence")?, true);
+  session
+    .check(
+      &replace(terminal, pointer, json!([foreign]))?,
+      "invalid_evidence",
+    )
+    .await?;
+  Ok(())
+}

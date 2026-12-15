@@ -1,0 +1,247 @@
+//! Guided local planning runner. Each accepted answer is committed by the sibling CLI.
+#![forbid(unsafe_code)]
+
+#[path = "plan/command.rs"]
+mod command;
+#[path = "plan/draft.rs"]
+mod draft;
+#[cfg(test)]
+#[path = "plan/tests.rs"]
+mod tests;
+
+use clap::Parser;
+use command::Runner;
+use serde::Deserialize;
+use std::{
+  env,
+  io::{self, BufRead, Write},
+  path::{Path, PathBuf},
+  process::ExitCode,
+};
+
+#[derive(Parser)]
+#[command(about = "Guide a private local interview with a checkpoint after each answer.")]
+struct Args {
+  #[arg(long, conflicts_with = "resume")]
+  profile: Option<String>,
+  #[arg(long, value_name = "SESSION_ID")]
+  resume: Option<String>,
+  /// Validate and save the private draft instead of printing it.
+  #[arg(long, value_name = "NEW_DIRECTORY")]
+  output: Option<PathBuf>,
+  /// Replace answer N in a new session. Omit N for a menu.
+  #[arg(long, requires="resume", num_args=0..=1, default_missing_value="0",value_name="N")]
+  revise: Option<usize>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+  #[error("{0}")]
+  Message(&'static str),
+  #[error("{0}")]
+  Io(#[from] io::Error),
+  #[error("Invalid Clarity JSON response: {0}")]
+  Json(#[from] serde_json::Error),
+  #[error("Child exited with code {0}")]
+  Child(u8),
+  #[error("Answer rejected")]
+  Retry,
+  #[error("Paused")]
+  Pause,
+}
+
+#[derive(Deserialize)]
+struct State {
+  session_id: String,
+  last_seq: u64,
+  data: Interview,
+}
+
+#[derive(Deserialize)]
+struct Interview {
+  answered_questions: Vec<Question>,
+  question: Option<String>,
+  question_counts: Counts,
+}
+
+#[derive(Deserialize)]
+struct Question {
+  title: String,
+  prompt: String,
+}
+
+#[derive(Deserialize)]
+struct Counts {
+  answered: usize,
+  total: usize,
+}
+
+fn quote(text: &str) -> String {
+  if !text.is_empty()
+    && text
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
+  {
+    text.to_owned()
+  } else {
+    format!("'{}'", text.replace('\'', "'\"'\"'"))
+  }
+}
+
+fn resume_hint(id: &str, output: Option<&Path>) -> Result<String, Failure> {
+  let launcher = match env::var("CLARITY_PLAN_LAUNCHER") {
+    Ok(name) if !name.is_empty() => format!("{} plan", quote(&name)),
+    _ => quote(&env::current_exe()?.to_string_lossy()),
+  };
+  let mut hint = format!("{launcher} --resume {}", quote(id));
+  if let Some(path) = output {
+    hint.push_str(" --output ");
+    hint.push_str(&quote(&path.to_string_lossy()));
+  }
+  Ok(hint)
+}
+
+fn read_line(source: impl BufRead) -> Result<String, Failure> {
+  let mut text = String::new();
+  if source.take(8195).read_line(&mut text)? == 0 {
+    return Err(Failure::Message(
+      "Input ended before completion. Resume the saved session to continue.",
+    ));
+  }
+  let answer = text.trim_end_matches(['\r', '\n']);
+  if answer.len() > 8192 {
+    return Err(Failure::Message(
+      "Answer exceeds 8192 bytes. Resume to retry.",
+    ));
+  }
+  if answer.trim() == "/pause" {
+    return Err(Failure::Pause);
+  }
+  Ok(answer.to_owned())
+}
+
+fn prompt(label: &str) -> Result<String, Failure> {
+  print!("{label}");
+  io::stdout().flush()?;
+  read_line(io::stdin().lock())
+}
+
+fn submit(cli: &Runner, args: &[&str]) -> Result<State, Failure> {
+  for _ in 0..128 {
+    let answer = prompt("> ")?;
+    match cli.json(args, Some(&answer)) {
+      Err(Failure::Retry) => {}
+      response => return response,
+    }
+  }
+  Err(Failure::Message(
+    "Too many invalid answers. Resume to retry.",
+  ))
+}
+
+fn revise(cli: &Runner, state: &State, number: usize) -> Result<State, Failure> {
+  let questions = &state.data.answered_questions;
+  if questions.is_empty() {
+    return Err(Failure::Message("This session has no saved answers yet."));
+  }
+  let selected = if number == 0 {
+    for (i, q) in (1..).zip(questions) {
+      println!("{i:2}. {}", q.title);
+    }
+    prompt("Question number to revise > ")?
+      .trim()
+      .parse()
+      .map_err(|_| Failure::Message("Enter a question number."))?
+  } else {
+    number
+  };
+  let q = selected
+    .checked_sub(1)
+    .and_then(|n| questions.get(n))
+    .ok_or(Failure::Message("Choose a saved question."))?;
+  println!("Question {selected}: {}\n{}", q.title, q.prompt);
+  println!("Enter a replacement to create a separate session. Type /pause to cancel.");
+  let changed = submit(
+    cli,
+    &[
+      "interview",
+      "revise",
+      &state.session_id,
+      "--expected-seq",
+      &state.last_seq.to_string(),
+      "--question",
+      &selected.to_string(),
+    ],
+  )?;
+  println!("Original session preserved: {}", state.session_id);
+  Ok(changed)
+}
+
+fn run(cli: &Runner, args: &Args) -> Result<(), Failure> {
+  let output = args.output.as_ref().map(std::path::absolute).transpose()?;
+  if output
+    .as_ref()
+    .is_some_and(|p| p.symlink_metadata().is_ok())
+  {
+    eprintln!("Choose a new output directory to preserve existing files.");
+    return Err(Failure::Child(2));
+  }
+  let mut state: State = match args.resume.as_deref() {
+    Some(id) => cli.json(&["interview", "resume", id], None)?,
+    None => cli.json(
+      &[
+        "interview",
+        "start",
+        "--profile",
+        args.profile.as_deref().map_or("rust-cli", |s| s),
+      ],
+      None,
+    )?,
+  };
+  if let Some(number) = args.revise {
+    state = revise(cli, &state, number)?;
+  }
+  println!(
+    "Resume with {}",
+    resume_hint(&state.session_id, output.as_deref())?
+  );
+  println!("Answers are stored locally in plaintext. Omit secrets. Type /pause to stop.");
+  io::stdout().flush()?;
+  while let Some(question) = &state.data.question {
+    let counts = &state.data.question_counts;
+    let current = counts
+      .answered
+      .checked_add(1)
+      .ok_or(Failure::Message("Invalid question count"))?;
+    println!("\n{current}/{}  {question}", counts.total);
+    state = submit(
+      cli,
+      &[
+        "interview",
+        "answer",
+        &state.session_id,
+        "--expected-seq",
+        &state.last_seq.to_string(),
+      ],
+    )?;
+  }
+  let id = &state.session_id;
+  cli.show(&["gates", "run", id, "--draft"])?;
+  output.as_deref().map_or_else(
+    || cli.show(&["spec", "compile", id]),
+    |path| draft::save(cli, id, path),
+  )
+}
+
+fn main() -> ExitCode {
+  let args = Args::parse();
+  let _previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+  match Runner::new().and_then(|cli| run(&cli, &args)) {
+    Ok(()) | Err(Failure::Pause) => ExitCode::SUCCESS,
+    Err(Failure::Child(code)) => ExitCode::from(code),
+    Err(error) => {
+      eprintln!("{error}");
+      ExitCode::FAILURE
+    }
+  }
+}

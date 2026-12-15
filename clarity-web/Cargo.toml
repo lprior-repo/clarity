@@ -1,13 +1,18 @@
 [package]
 name = "clarity-web"
+default-run = "clarity-web"
 version.workspace = true
 edition.workspace = true
 autoexamples = false
 
 [dependencies]
+tempfile = { workspace = true }
+rustix = { version = "1", features = ["fs", "process"] }
+tar = "0.4"
+flate2 = "1"
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 # Error handling
 anyhow = { workspace = true }
@@ -38,7 +43,7 @@ sha2 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
-tempfile = "3"
+shlex = "1.3"
 tokio = { workspace = true }
 serial_test = "3"
 proptest = "1.10.0"

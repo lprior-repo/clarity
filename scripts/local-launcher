@@ -11,10 +11,10 @@ case "${1:-}" in
   plan)
     shift
     export CLARITY_PLAN_LAUNCHER="$root/clarity"
-    exec "$root/scripts/clarity-plan" "$@" ;;
+    exec "$root/bin/clarity-plan" "$@" ;;
   review)
     shift
-    exec "$root/scripts/clarity-review" "$@" ;;
+    exec "$root/bin/clarity-review" "$@" ;;
   ""|--help|-h)
     printf '%s\n' "Local workflows" "  clarity plan     Run or resume an interview" "  clarity review   Verify a saved plan against the live session" ""
     exec "$CLARITY_BIN" --help ;;

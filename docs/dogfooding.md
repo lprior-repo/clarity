@@ -1,6 +1,6 @@
 # Local Clarity interviews
 
-The verified local toolchain uses Rust 1.94.0 with Cargo, rustfmt and Clippy, Moon 1.30.0, Python 3.12 and CUE 0.14.2. Fjall requires Rust 1.90 or newer. Run these commands from the repository root.
+The verified local toolchain uses Rust 1.94.0 with Cargo, rustfmt and Clippy, Moon 1.30.0 and CUE 0.14.2. Fjall requires Rust 1.90 or newer. Run these commands from the repository root.
 
 ```sh
 moon run clarity-web:build --updateCache
@@ -74,15 +74,18 @@ The task starts with open questions. Confirm source paths, concrete fixtures, ac
 ## Verify locally
 
 ```sh
-python3 tests/dogfood.py
-python3 tests/review.py
-python3 tests/workflow.py
-python3 tests/requirements.py
 moon run clarity-web:test -- --no-fail-fast
 moon run clarity-web:quick
 ```
 
-The Python tests use temporary sessions to check interruption, revision, scoring, evidence, packaging and CUE validation. Packaging rebuilds the committed HEAD in a clean checkout. Commit intended changes before running `tests/local-kit.sh` with `CUE_ARCHIVE` set.
+The Rust integration tests run through Moon and use temporary sessions to check interruption, revision, scoring, evidence, packaging and CUE validation. Run the integration tests with CUE on PATH. Packaging rebuilds the committed HEAD in a clean checkout. Commit intended changes before running `tests/local-kit.sh` with `CUE_ARCHIVE` set.
+
+Run the focused checks or build and verify a relocatable Linux archive with the following commands. The archive test runs the same Rust test against the extracted files with a minimal PATH.
+
+```sh
+moon run clarity-web:test --updateCache -- --test dogfood --test requirements --test review --test workflow --test package --test local_kit
+CUE_ARCHIVE=/path/to/cue_linux_amd64.tar.gz tests/local-kit.sh
+```
 
 ## Check an independent review
 
