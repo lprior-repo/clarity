@@ -308,52 +308,34 @@ fn clean_text(text: &str) -> String {
 /// * `Ok(())` if no cycles detected
 /// * `Err(EffectsError::CircularDependency)` if cycle found
 pub fn detect_cycles(graph: &HashMap<String, Vec<String>>) -> Result<(), EffectsError> {
+  // Retain one neighbor iterator per active vertex. Each edge is examined once
+  // and a deep acyclic path cannot exhaust the thread stack.
+  let children = |node: &String| graph.get(node).into_iter().flatten();
   let mut visited = HashSet::new();
-  let mut rec_stack = HashSet::new();
+  let mut active = HashSet::new();
+  let mut stack = Vec::new();
 
-  for node in graph.keys() {
-    if !visited.contains(node) {
-      dfs_visit(node, graph, &mut visited, &mut rec_stack, 0)?;
+  for root in graph.keys() {
+    if !visited.insert(root) {
+      continue;
+    }
+    active.insert(root);
+    stack.push((root, children(root)));
+    while let Some((node, mut edges)) = stack.pop() {
+      let Some(next) = edges.next() else {
+        active.remove(node);
+        continue;
+      };
+      if active.contains(next) {
+        return Err(EffectsError::CircularDependency(node.clone(), next.clone()));
+      }
+      stack.push((node, edges));
+      if visited.insert(next) {
+        active.insert(next);
+        stack.push((next, children(next)));
+      }
     }
   }
-
-  Ok(())
-}
-
-/// Depth-limited DFS visit for cycle detection
-fn dfs_visit(
-  node: &str,
-  graph: &HashMap<String, Vec<String>>,
-  visited: &mut HashSet<String>,
-  rec_stack: &mut HashSet<String>,
-  depth: usize,
-) -> Result<(), EffectsError> {
-  const MAX_DEPTH: usize = 5;
-
-  if depth > MAX_DEPTH {
-    return Err(EffectsError::MaxDepthExceeded(depth));
-  }
-
-  visited.insert(node.to_string());
-  rec_stack.insert(node.to_string());
-
-  if let Some(neighbors) = graph.get(node) {
-    let node_owned = node.to_string();
-    neighbors.iter().try_for_each(|neighbor| {
-      if !visited.contains(neighbor) {
-        dfs_visit(neighbor, graph, visited, rec_stack, depth + 1)
-      } else if rec_stack.contains(neighbor) {
-        Err(EffectsError::CircularDependency(
-          node_owned.clone(),
-          neighbor.to_string(),
-        ))
-      } else {
-        Ok(())
-      }
-    })?;
-  }
-
-  rec_stack.remove(node);
   Ok(())
 }
 
@@ -480,7 +462,7 @@ mod tests {
 
   #[test]
   fn test_max_depth_limit() {
-    // Create a chain within MAX_DEPTH to verify it passes
+    // Create a short acyclic chain
     // A -> B -> C -> D -> E (5 nodes = 4 edges, depth 0-4)
     let mut graph = HashMap::new();
     let nodes = ["A", "B", "C", "D", "E"];
@@ -490,7 +472,7 @@ mod tests {
     }
     graph.insert("E".to_string(), vec![]);
 
-    // This chain is within depth limits, so it should pass
+    // This chain has no cycles
     let result = detect_cycles(&graph);
     assert!(result.is_ok());
   }
@@ -617,8 +599,22 @@ mod tests {
   }
 
   #[test]
+  fn long_cycle_reports_a_back_edge() {
+    let mut graph: HashMap<_, _> = (0..4096_u32)
+      .map(|n| (n.to_string(), vec![n.saturating_add(1).to_string()]))
+      .collect();
+    graph.insert("4096".into(), vec!["0".into()]);
+    assert!(matches!(
+      detect_cycles(&graph),
+      Err(EffectsError::CircularDependency(_, _))
+    ));
+    graph.remove("4096");
+    assert!(detect_cycles(&graph).is_ok());
+  }
+
+  #[test]
   fn test_valid_deep_chain_not_flagged_as_error() {
-    // Create a valid chain longer than MAX_DEPTH (5)
+    // Exercise the former five-edge limit
     // A -> B -> C -> D -> E -> F -> G (7 nodes = 6 edges)
     // This is a valid dependency chain with no cycles
     let mut graph = HashMap::new();
@@ -630,7 +626,6 @@ mod tests {
     graph.insert("G".to_string(), vec![]);
 
     // This chain has no cycles and should pass
-    // BUG: Currently fails with MaxDepthExceeded even though there are no cycles
     let result = detect_cycles(&graph);
     assert!(
       result.is_ok(),
