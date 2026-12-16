@@ -340,7 +340,7 @@ This plan decomposes the Progressive Discover Phase into 14 atomic beads followi
 **Description**: Comprehensive Playwright E2E tests.
 
 **Files**:
-- `playwright-tests/progressive-discover/` [CREATE]
+- `e2e-tests/progressive-discover/` [CREATE]
 
 **Scenarios**:
 - Successful plan creation
