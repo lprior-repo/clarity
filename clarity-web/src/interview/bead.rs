@@ -1,7 +1,7 @@
 //! Compile one private, reviewable task from the interview's single EARS scenario.
 use super::{
-  canonical_sha256, complete_answers, failure, json, summary, without_compile_artifacts,
-  CliFailure, EventEnvelope, Output, Value,
+  canonical_sha256, complete_answers, failure, json, persisted_projection_status, summary,
+  without_compile_artifacts, CliFailure, EventEnvelope, Output, Value,
 };
 
 const CMD: &str = "beads generate";
@@ -384,7 +384,7 @@ pub fn generate(id: &str) -> Output {
   // interview answers (matching the interview-coverage gate) even when
   // `spec compile` ran first.
   let events = without_compile_artifacts(&all);
-  let mut out = summary(CMD, id, &events)?;
+  let mut out = summary(CMD, id, &events, persisted_projection_status(CMD, id))?;
   // §8A.0: gate `beads generate` through the pure reducer. Bead generation is
   // itself the artifact-producing step, so artifacts are treated as validated;
   // the reducer rejects only terminal/degraded states.
@@ -523,6 +523,35 @@ impl EmitCtx<'_> {
   }
 }
 
+/// §18A.1: fail-closed `bd_mappings` conflict gate. A durable mapping whose
+/// content hash disagrees with the bundle being emitted blocks emission with
+/// `LocalBeadMappingConflict`; a missing mapping passes (the create branch
+/// writes one), and a matching hash passes.
+fn check_bd_mapping_conflict(
+  id: &str,
+  bundle: &BeadBundle,
+  mapping: Option<&clarity_web::storage::fjall_event_store::BdMapping>,
+) -> Result<(), CliFailure> {
+  if let Some(mapping) = mapping {
+    if mapping.content_hash != bundle.content_hash.as_str() {
+      return Err(failure(
+        "beads emit",
+        id,
+        10,
+        "LocalBeadMappingConflict",
+        &format!(
+          "durable bd_mapping for {} disagrees with the emitted bundle: mapping bd_id={} content_hash={}, attempted content_hash={}",
+          mapping.local_bead_id,
+          mapping.bd_id,
+          mapping.content_hash,
+          bundle.content_hash.as_str()
+        ),
+      ));
+    }
+  }
+  Ok(())
+}
+
 /// §23 steps 5-7: no existing bd issue for the key, so request then create.
 fn bd_create_branch(
   ctx: &mut EmitCtx<'_>,
@@ -592,6 +621,19 @@ fn bd_create_branch(
           "content_hash": bundle.content_hash,
         }),
       )?;
+      // §18A.1: persist the durable bd_mappings record keyed by local bead id;
+      // the content hash comes from the BdCreateRequested payload that
+      // authorized the creation. Best-effort: a keyspace failure must not
+      // block the event log.
+      let mapping_content_hash = requested
+        .payload
+        .get("content_hash")
+        .and_then(Value::as_str)
+        .unwrap_or(bundle.content_hash.as_str());
+      let _ =
+        ctx
+          .store
+          .write_bd_mapping(ctx.id, &bundle.local_bead_id, &bd_id, mapping_content_hash);
       counts
         .created
         .push(json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id}));
@@ -651,6 +693,12 @@ fn bd_existing_branch(
       "scan_evidence": "bd list --desc-contains key; metadata content_hash match",
     }),
   )?;
+  // §18A.1: persist the durable bd_mappings record for the already-existing
+  // content-matching bead. Best-effort: a keyspace failure must not block the
+  // event log.
+  let _ = ctx
+    .store
+    .write_bd_mapping(ctx.id, &bundle.local_bead_id, bd_id, content_hash);
   Ok(EmitCounts {
     created: Vec::new(),
     skipped: vec![json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id})],
@@ -705,10 +753,18 @@ pub fn emit(id: &str, consent: bool) -> Output {
   const EMIT: &str = "beads emit";
   let all = complete_answers(EMIT, id)?;
   let events = without_compile_artifacts(&all);
-  let mut out = summary(EMIT, id, &events)?;
+  let mut out = summary(EMIT, id, &events, persisted_projection_status(EMIT, id))?;
   let state_str = emit_consent_gate(id, &all, consent)?;
   let bundle = build_bead_bundle(id, &events)?;
   let store = super::open_store(EMIT, Some(id.to_string()))?;
+  // §18A.1: bd_mappings conflict blocking. A corrupt durable mapping record
+  // blocks the emit fail-closed; a mapping whose content hash disagrees with
+  // the bundle being emitted also blocks, so the keyspace cache and the event
+  // log never diverge silently.
+  let existing_mapping = store
+    .read_bd_mapping(id, &bundle.local_bead_id)
+    .map_err(|e| super::super::write_failure(EMIT, id, &e))?;
+  check_bd_mapping_conflict(id, &bundle, existing_mapping.as_ref())?;
   store
     .acquire_session_lock(id, std::process::id())
     .map_err(|e| super::super::write_failure(EMIT, id, &e))?;
@@ -765,8 +821,44 @@ pub fn emit(id: &str, consent: bool) -> Output {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn bd_mapping_conflict_blocks_emission_on_hash_mismatch() {
+    // §18A.1: a durable bd_mapping whose content hash disagrees with the
+    // emitted bundle blocks with LocalBeadMappingConflict (exit 10); a
+    // matching hash and a missing mapping pass so emission proceeds.
+    use clarity_web::storage::fjall_event_store::BdMapping;
+    let bundle = BeadBundle {
+      bead: json!({"title": "scenario task"}),
+      name: "scenario".to_string(),
+      schema_hash: canonical_sha256(b"schema-bytes"),
+      content_hash: canonical_sha256(b"bundle-bytes"),
+      local_bead_id: "local-1".to_string(),
+      findings: Vec::new(),
+    };
+    let conflicting = BdMapping {
+      local_bead_id: "local-1".to_string(),
+      bd_id: "bd-1".to_string(),
+      content_hash: canonical_sha256(b"different-bytes"),
+      schema_version: "1.0.0".to_string(),
+      updated_at: "2026-12-16T00:00:00Z".to_string(),
+    };
+    let err = check_bd_mapping_conflict("sid", &bundle, Some(&conflicting))
+      .err()
+      .unwrap();
+    assert_eq!(err.error_code, "LocalBeadMappingConflict");
+    assert_eq!(err.exit_code, 10);
+
+    let matching = BdMapping {
+      content_hash: bundle.content_hash.clone(),
+      ..conflicting
+    };
+    assert!(check_bd_mapping_conflict("sid", &bundle, Some(&matching)).is_ok());
+    assert!(check_bd_mapping_conflict("sid", &bundle, None).is_ok());
+  }
 
   fn envelope(seq: u64, payload: Value) -> EventEnvelope {
     EventEnvelope {
