@@ -753,8 +753,13 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
 
 pub fn export(id: &str, raw: bool) -> Output {
   const CMD: &str = "interview export";
-  let store = open_store(CMD, Some(id.into()))?;
-  let all = load(&store, CMD, id)?;
+  // Scope the store so the Fjall handle is dropped before reducer_gate opens a
+  // fresh one: two live handles in a single process trip Fjall's exclusive flock
+  // and surface as DatabaseAlreadyOpen (exit 6).
+  let all = {
+    let store = open_store(CMD, Some(id.into()))?;
+    load(&store, CMD, id)?
+  };
   // The sanitized export carries the interview itself: drop compile/export
   // artifacts so the line count equals the recorded interview events.
   let events = without_compile_artifacts(&all);
