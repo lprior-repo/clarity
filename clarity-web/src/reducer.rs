@@ -212,6 +212,10 @@ pub enum ReducerError {
   /// invalid (a passing gate cites no proving event). Surfaces the named variant
   /// instead of the bare `"invalid_evidence"` string the review checker returns.
   ReviewerEvidenceInvalid,
+  /// §14A.7: a hard-gate pass cites evidence that cannot prove it (empty
+  /// citation, or evidence outside the gate's allowed family). A hard failure
+  /// that confidence, prose quality, or reviewer authority cannot override.
+  GateEvidenceInvalid,
 }
 
 impl ReducerError {
@@ -234,6 +238,7 @@ impl ReducerError {
       Self::UnsafePathRejected => "UnsafePathRejected",
       Self::ProjectionOutOfSync => "ProjectionOutOfSync",
       Self::ReviewerEvidenceInvalid => "ReviewerEvidenceInvalid",
+      Self::GateEvidenceInvalid => "GateEvidenceInvalid",
     }
   }
 
@@ -251,7 +256,8 @@ impl ReducerError {
       // validation failure, not a gate threshold failure.
       Self::SchemaValidationFailed
       | Self::ArtifactGenerationIncomplete
-      | Self::ReviewerEvidenceInvalid => 5,
+      | Self::ReviewerEvidenceInvalid
+      | Self::GateEvidenceInvalid => 5,
       // §6A.2 row 4 — hard gate failure (gate threshold, reviewer panel, missing evidence).
       Self::GateScoreBelowThreshold | Self::ReviewerFailed => 4,
       // §6A.2 row 6 — lock / concurrency failure.
@@ -1365,6 +1371,63 @@ fn cmd_skip(
   d
 }
 
+/// §14A.7: the event families capable of proving each hard gate. A `GatePassed`
+/// citing evidence outside its gate's family, or no evidence at all, is a
+/// `GateEvidenceInvalid` hard failure.
+fn gate_evidence_families(gid: &str) -> &'static [&'static str] {
+  // `UserAnswerRecorded` is the universal interview evidence: §26.8 proves
+  // required-fields/kirk16 against the full answer set, and §12 proves pme
+  // against the answers backing VORP/antithesis/straw-man. Gate-specific event
+  // types are accepted alongside so a citation from a dedicated proving event
+  // (e.g. `KirkCompiled`, `PmeVorpScored`) is also valid.
+  match gid {
+    "required-fields" => &["UserAnswerRecorded"],
+    "vorp" => &["UserAnswerRecorded", "PmeVorpScored"],
+    "straw-man" => &["UserAnswerRecorded", "ArtifactCompileRequested"],
+    "antithesis" => &["UserAnswerRecorded"],
+    "hole-punching" => &["UserAnswerRecorded", "PmeFailureCategoriesMapped"],
+    "ears" => &["UserAnswerRecorded"],
+    "kirk16" => &["UserAnswerRecorded", "KirkCompiled"],
+    "pme" => &[
+      "UserAnswerRecorded",
+      "PmeVorpScored",
+      "PmeFailureCategoriesMapped",
+      "PmeHumanLimitationsModeled",
+      "PmeCdiEvidenceRecorded",
+      "PmeNfrTradeoffsRecorded",
+    ],
+    "cue-spec" => &["CueSpecValidated"],
+    "enhanced-bead" => &["EnhancedBeadsValidated"],
+    _ => &[],
+  }
+}
+
+/// §14A.7: validate one gate's evidence citation. A passing gate must cite
+/// non-empty evidence, and every cited id that resolves to a committed event
+/// must belong to the gate's evidence family. Returns `Some(GateEvidenceInvalid)`
+/// on violation, `None` when the citation is acceptable.
+fn gate_evidence_invalid(
+  gid: &str,
+  evidence_event_ids: &[String],
+  prefix: &[EventEnvelope],
+) -> Option<ReducerError> {
+  if evidence_event_ids.is_empty() {
+    return Some(ReducerError::GateEvidenceInvalid);
+  }
+  let families = gate_evidence_families(gid);
+  if families.is_empty() {
+    return None;
+  }
+  for id in evidence_event_ids {
+    if let Some(ev) = prefix.iter().find(|e| &e.event_id == id) {
+      if !families.contains(&ev.event_type.as_str()) {
+        return Some(ReducerError::GateEvidenceInvalid);
+      }
+    }
+  }
+  None
+}
+
 fn cmd_gates(
   current: SessionState,
   input: &ValidatedInput,
@@ -1373,6 +1436,12 @@ fn cmd_gates(
 ) -> ReducerDecision {
   if current == SessionState::Aborted {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  // §14A.7: a passing gate must cite proving evidence from its own family.
+  for gate in input.gates.iter().filter(|g| g.passed) {
+    if let Some(err) = gate_evidence_invalid(&gate.gate_id, &gate.evidence_event_ids, prefix) {
+      return ReducerDecision::reject(current, err);
+    }
   }
   // §8A.2 idempotency: a repeated `gates run` over an unchanged answer log must
   // not re-append the gate block. Locate the most recent answer, then check
@@ -2065,8 +2134,12 @@ mod tests {
       command: Command::Done,
       current_time: "t",
     };
+    let mut ready = input();
+    // §26.12/§26.13: snapshot verified against the prefix and projection marked.
+    ready.snapshot_prefix_matches = true;
+    ready.projection_out_of_sync = true;
     // The stamped readiness prefix passes.
-    assert!(prefix_has_spec_complete_readiness(&full_readiness_prefix(&ctx)));
+    assert!(prefix_has_spec_complete_readiness(&full_readiness_prefix(&ctx), &ready));
 
     // Existence alone is not validation: bare, false, and non-bool payloads
     // must all fail readiness, exactly like the `CueSpecValidated` branch.
@@ -2082,7 +2155,7 @@ mod tests {
         }
       }
       assert!(
-        !prefix_has_spec_complete_readiness(&prefix),
+        !prefix_has_spec_complete_readiness(&prefix, &ready),
         "EnhancedBeadsValidated with payload {payload} must not satisfy readiness"
       );
     }
