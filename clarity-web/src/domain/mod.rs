@@ -14,6 +14,7 @@
 pub mod assessment;
 pub mod error;
 pub mod newtypes;
+pub mod pme_adapter;
 pub mod quality;
 pub mod scenario;
 pub mod straw_man;
@@ -21,6 +22,7 @@ pub mod types;
 
 pub use error::ClarityError;
 pub use newtypes::{AnswerId, AnswerValue, BeadId, StepId, Timestamp};
+pub use pme_adapter::{AntithesisPoint, CdiEvidence, NfrTradeoffs, PmeEvidence};
 pub use scenario::{Hole, HolePunchingResults, HoleType, ScenarioField};
-pub use straw_man::{StrawManTrap, StrawManValidation};
+pub use straw_man::{StrawManTrap, StrawManValidation, validate_limitations};
 pub use types::{Answer, Behavior, Feature, Spec};
