@@ -3,6 +3,7 @@ use super::{
   canonical_sha256, complete_answers, failure, json, summary, without_compile_artifacts,
   CliFailure, EventEnvelope, Output, Value,
 };
+use std::path::Path;
 
 const CMD: &str = "beads generate";
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
@@ -379,6 +380,13 @@ fn scan_bd_by_key(id: &str, local_bead_id: &str) -> Result<Vec<(String, String)>
 }
 
 pub fn generate(id: &str) -> Output {
+  generate_at(&super::trusted_repo_root(), id)
+}
+
+/// Body of [`generate`] with the trust root injected so tests can stage a
+/// regressed schema. The manifest check runs before any session lookup.
+fn generate_at(repo_root: &Path, id: &str) -> Output {
+  super::verify_schema_manifest_at(repo_root, CMD, id)?;
   let all = complete_answers(CMD, id)?;
   // Exclude compile/export artifacts so `bead_evidence` cites exactly the
   // interview answers (matching the interview-coverage gate) even when
@@ -702,7 +710,14 @@ fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) ->
 /// match, and record `BdEmitPartial` when emission is incomplete so a retry
 /// emits only the missing beads.
 pub fn emit(id: &str, consent: bool) -> Output {
+  emit_at(&super::trusted_repo_root(), id, consent)
+}
+
+/// Body of [`emit`] with the trust root injected so tests can stage a regressed
+/// schema. The manifest check runs before consent, session lookup, or any bd call.
+fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
   const EMIT: &str = "beads emit";
+  super::verify_schema_manifest_at(repo_root, EMIT, id)?;
   let all = complete_answers(EMIT, id)?;
   let events = without_compile_artifacts(&all);
   let mut out = summary(EMIT, id, &events)?;
@@ -774,6 +789,42 @@ pub fn emit(id: &str, consent: bool) -> Output {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Stages a repo whose on-disk `enhanced-bead.cue` lacks `#BeadEvidence`, which
+  /// the manifest requires: the schema-regressed state §17A.8 must fail closed on.
+  fn regressed_enhanced_bead_repo() -> tempfile::TempDir {
+    let cue = "#ClarityEnhancedBead: {}\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("schemas")).expect("schemas dir");
+    std::fs::write(dir.path().join("schemas/enhanced-bead.cue"), cue).expect("write cue");
+    let digest = canonical_sha256(cue.as_bytes());
+    let manifest = json!({"schemas": [{
+      "path": "schemas/enhanced-bead.cue",
+      "sha256": digest.strip_prefix("sha256:").unwrap_or(&digest),
+      "required_definitions": ["#ClarityEnhancedBead", "#BeadEvidence"],
+    }]});
+    std::fs::write(dir.path().join("schemas/manifest.json"), manifest.to_string())
+      .expect("write manifest");
+    dir
+  }
+
+  #[test]
+  fn beads_generate_fails_closed_on_regressed_schema_before_session_lookup() {
+    let dir = regressed_enhanced_bead_repo();
+    let err = generate_at(dir.path(), "no-such-session")
+      .err()
+      .expect("regressed enhanced-bead schema must fail closed");
+    assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
+  }
+
+  #[test]
+  fn beads_emit_fails_closed_on_regressed_schema_before_consent_or_bd() {
+    let dir = regressed_enhanced_bead_repo();
+    let err = emit_at(dir.path(), "no-such-session", true)
+      .err()
+      .expect("regressed enhanced-bead schema must fail closed");
+    assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
+  }
 
   fn envelope(seq: u64, payload: Value) -> EventEnvelope {
     EventEnvelope {
