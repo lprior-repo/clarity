@@ -314,6 +314,9 @@ fn is_loadable_artifact(event_type: &str) -> bool {
       | "PmeHumanLimitationsModeled"
       | "PmeCdiEvidenceRecorded"
       | "PmeNfrTradeoffsRecorded"
+      // §22A.4: the reducer-committed reviewer report is a loadable artifact so
+      // load() does not reject a session whose review verdict was committed.
+      | "ReviewerReportCommitted"
   )
 }
 
@@ -730,10 +733,18 @@ pub fn abort(id: &str) -> Output {
   let mut out = summary(CMD, id, &events, persisted_projection_status(CMD, id))?;
   out.state = Some(result_state.as_str());
   out.last_seq = events.last().map_or(0, |e| e.seq);
+  // §6A.4 row 11: surface the abort timestamp from the committed log so the
+  // abort envelope is self-describing without a second read.
+  let aborted_at = events
+    .iter()
+    .rev()
+    .find(|e| e.event_type == "InterviewAborted")
+    .map(|e| e.created_at.clone());
   out.data = json!({
     "session_id": id,
     "state": result_state.as_str(),
     "last_seq": out.last_seq,
+    "aborted_at": aborted_at,
   });
   out.human = "Session aborted.".to_string();
   Ok(out)
@@ -2274,9 +2285,23 @@ fn reducer_gate(
         call.cmd,
         current.as_str(),
       );
+      // §19A.5: the panel-open event carries the reviewer set, the hash of the
+      // exact committed prefix under review, the reviewer rubric schema hashes,
+      // and the artifact ids reviewed, binding every verdict to auditable input.
       review.payload = json!({
         "kind": "review",
         "panel_size": 6,
+        "reviewer_set": clarity_web::reducer::REVIEWER_GATE
+          .iter()
+          .map(|(name, gate)| json!({"reviewer": name, "owning_gate": gate}))
+          .collect::<Vec<_>>(),
+        "reviewed_event_prefix_hash": canonical_sha256(
+          &serde_json::to_vec(full).unwrap_or_default(),
+        ),
+        "rubric_schema_hashes": [canonical_sha256(include_bytes!(
+          "../../schemas/reviewer-report.cue"
+        ))],
+        "artifact_ids_reviewed": [art.hash],
         "gate_results": art.gates.iter().map(|g| json!({"gate": g.gate_id, "passed": g.passed})).collect::<Vec<_>>()
       });
       store
