@@ -111,8 +111,8 @@ impl QuestionBank {
         String::from_utf8_lossy(&out.stderr).trim().to_string(),
       ));
     }
-    let json = String::from_utf8(out.stdout)
-      .map_err(|e| QuestionLoadError::Malformed(e.to_string()))?;
+    let json =
+      String::from_utf8(out.stdout).map_err(|e| QuestionLoadError::Malformed(e.to_string()))?;
     Self::from_json(&json)
   }
 
@@ -130,10 +130,7 @@ impl QuestionBank {
     for (profile, rounds) in raw.profiles {
       for (round, batch) in rounds.into_rounds() {
         if batch.is_empty() {
-          return Err(QuestionLoadError::EmptyRound {
-            profile,
-            round,
-          });
+          return Err(QuestionLoadError::EmptyRound { profile, round });
         }
         for question in batch {
           if question.profile != profile {
@@ -203,7 +200,10 @@ mod tests {
       let mut rounds = serde_json::Map::new();
       for round in 1..=5u8 {
         let id = format!("q-{profile}-r{round}");
-        rounds.insert(format!("round_{round}"), json!([question(&id, profile, round)]));
+        rounds.insert(
+          format!("round_{round}"),
+          json!([question(&id, profile, round)]),
+        );
       }
       profiles.insert(profile.to_string(), Value::Object(rounds));
     }
@@ -258,7 +258,10 @@ mod tests {
     let json = bank(|doc| doc["profiles"]["rust-cli"]["round_1"][0]["profile"] = json!("rust-ui"));
     assert!(matches!(
       QuestionBank::from_json(&json),
-      Err(QuestionLoadError::Misplaced { reason: "profile does not match its bank key", .. })
+      Err(QuestionLoadError::Misplaced {
+        reason: "profile does not match its bank key",
+        ..
+      })
     ));
   }
 
@@ -288,7 +291,10 @@ mod tests {
   #[test]
   fn rejects_missing_profile() {
     let json = bank(|doc| {
-      doc["profiles"].as_object_mut().expect("profiles").remove("rust-cli");
+      doc["profiles"]
+        .as_object_mut()
+        .expect("profiles")
+        .remove("rust-cli");
     });
     assert_eq!(
       QuestionBank::from_json(&json),

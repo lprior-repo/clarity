@@ -215,8 +215,7 @@ pub fn load(
               "SessionLockReleased" | "JsonlProjectionWritten" | "JsonlProjectionFailed"
             )
           })
-        })
-        {
+        }) {
           return Err(failure(
             cmd,
             id,
@@ -1121,7 +1120,13 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
   // plan resume with unstructured friction answers must still complete.
   if draft_gates(&stripped, &scores, &evidence)
     .iter()
-    .any(|gate| !gate.passed && matches!(gate.gate_id, "interview-coverage" | "hole-punching" | "ears"))
+    .any(|gate| {
+      !gate.passed
+        && matches!(
+          gate.gate_id,
+          "interview-coverage" | "hole-punching" | "ears"
+        )
+    })
   {
     return Err(failure(
       cmd,
@@ -1445,7 +1450,10 @@ fn canonical_gate_results(
     })
     .collect();
   results.push(artifact_gate_result("cue-spec", &artifacts.cue_spec));
-  results.push(artifact_gate_result("enhanced-bead", &artifacts.enhanced_bead));
+  results.push(artifact_gate_result(
+    "enhanced-bead",
+    &artifacts.enhanced_bead,
+  ));
   results
 }
 
@@ -2005,7 +2013,9 @@ pub fn gates(id: &str, draft: bool) -> Output {
 
 /// Derive the current session state from the committed prefix via the reducer's
 /// canonical event-type derivation (§8A.0 reducer-first).
-pub(super) fn reducer_current_state(events: &[EventEnvelope]) -> clarity_web::reducer::SessionState {
+pub(super) fn reducer_current_state(
+  events: &[EventEnvelope],
+) -> clarity_web::reducer::SessionState {
   state_bearing_head(events)
     .and_then(|e| clarity_web::reducer::SessionState::after_event(&e.event_type))
     .unwrap_or(clarity_web::reducer::SessionState::New)
@@ -2019,17 +2029,16 @@ fn snapshot_prefix_matches_for(cmd: &'static str, id: &str, all: &[EventEnvelope
   let Ok(store) = open_store(cmd, Some(id.to_string())) else {
     return false;
   };
-  all.last()
+  all
+    .last()
     .and_then(|e| e.event_hash.as_deref())
     .is_some_and(|hash| {
       let head_seq = all.last().map_or(0, |e| e.seq);
       match store.read_snapshot(id, head_seq, hash) {
         Ok(Some(_)) => true,
-        Ok(None) | Err(_) => {
-          store
-            .write_snapshot(id, head_seq, hash, json!({ "event_count": all.len() }))
-            .is_ok()
-        }
+        Ok(None) | Err(_) => store
+          .write_snapshot(id, head_seq, hash, json!({ "event_count": all.len() }))
+          .is_ok(),
       }
     })
 }
@@ -2697,10 +2706,24 @@ fn verify_schema_manifest_at(
   let entries = manifest
     .get("schemas")
     .and_then(Value::as_array)
-    .ok_or_else(|| failure(cmd, id, 7, "SchemaTrustManifestInvalid", "schemas array absent"))?;
+    .ok_or_else(|| {
+      failure(
+        cmd,
+        id,
+        7,
+        "SchemaTrustManifestInvalid",
+        "schemas array absent",
+      )
+    })?;
   for entry in entries {
-    let rel = entry.get("path").and_then(Value::as_str).filter(|p| !p.is_empty());
-    let expected = entry.get("sha256").and_then(Value::as_str).filter(|h| !h.is_empty());
+    let rel = entry
+      .get("path")
+      .and_then(Value::as_str)
+      .filter(|p| !p.is_empty());
+    let expected = entry
+      .get("sha256")
+      .and_then(Value::as_str)
+      .filter(|h| !h.is_empty());
     let (Some(rel), Some(expected)) = (rel, expected) else {
       return Err(failure(
         cmd,
@@ -2772,8 +2795,11 @@ mod tests {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir(dir.path().join("schemas")).expect("schemas dir");
     std::fs::write(dir.path().join("schemas/staged.cue"), cue).expect("write cue");
-    std::fs::write(dir.path().join("schemas/manifest.json"), manifest.to_string())
-      .expect("write manifest");
+    std::fs::write(
+      dir.path().join("schemas/manifest.json"),
+      manifest.to_string(),
+    )
+    .expect("write manifest");
     dir
   }
 

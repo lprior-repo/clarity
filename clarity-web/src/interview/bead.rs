@@ -942,8 +942,11 @@ mod tests {
       "sha256": digest.strip_prefix("sha256:").unwrap_or(&digest),
       "required_definitions": ["#ClarityEnhancedBead", "#BeadEvidence"],
     }]});
-    std::fs::write(dir.path().join("schemas/manifest.json"), manifest.to_string())
-      .expect("write manifest");
+    std::fs::write(
+      dir.path().join("schemas/manifest.json"),
+      manifest.to_string(),
+    )
+    .expect("write manifest");
     dir
   }
 
@@ -1102,9 +1105,8 @@ mod tests {
     // Production session ids are `clarity-{uuid}` (interview start), which is
     // the shape `#DraftBead`'s id pattern requires.
     let events = envelopes(&VALID_ANSWERS);
-    let bundle =
-      build_bead_bundle("clarity-550e8400-e29b-41d4-a716-446655440000", &events)
-        .expect("bundle must build");
+    let bundle = build_bead_bundle("clarity-550e8400-e29b-41d4-a716-446655440000", &events)
+      .expect("bundle must build");
     super::super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead")
       .expect("generated bead must validate against schemas/enhanced-bead.cue");
   }

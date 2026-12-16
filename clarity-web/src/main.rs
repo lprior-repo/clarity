@@ -464,7 +464,11 @@ fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[
     .iter()
     .rev()
     .find(|event| event.event_type == "JsonlProjectionWritten");
-  let projection_status = if projection.is_some() { "written" } else { "pending" };
+  let projection_status = if projection.is_some() {
+    "written"
+  } else {
+    "pending"
+  };
   let _ = store.write_projection_status(
     session_id,
     projection_status,

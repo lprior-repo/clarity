@@ -56,7 +56,8 @@ impl Workspace<'_> {
     extra: &[(&str, &str)],
   ) -> Result<Output> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
+    cmd
+      .args(args)
       .env("CLARITY_FJALL_ROOT", self.0)
       .env("CLARITY_BIN", CLI)
       .stdin(Stdio::piped())
@@ -421,7 +422,13 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
   // A well-formed but nonexistent session id passes §22A.6 format validation and
   // reaches the missing-start check, yielding exit 7 `InvalidHistory`. A bare
   // token like "absent" is rejected earlier with exit 2 `InvalidSessionId`.
-  fail_code(db, &["interview", "abort", "clarity-absent"], 7, "InvalidHistory").await?;
+  fail_code(
+    db,
+    &["interview", "abort", "clarity-absent"],
+    7,
+    "InvalidHistory",
+  )
+  .await?;
   let missing = db
     .run(&["interview", "answer", sid], "unguarded", 2)
     .await?;
@@ -663,7 +670,12 @@ async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
   // Strip `cue` from PATH so the §8A.3 CUE validation cannot run. Generation
   // must fail closed rather than fabricate validated bead evidence.
   let rejected = db
-    .run_with(&["beads", "generate", &sid], "", 5, &[("PATH", "/nonexistent")])
+    .run_with(
+      &["beads", "generate", &sid],
+      "",
+      5,
+      &[("PATH", "/nonexistent")],
+    )
     .await?;
   assert_eq!(
     field(&rejected, "/error/error_code")?,

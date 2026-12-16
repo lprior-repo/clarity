@@ -314,7 +314,8 @@ mod tests {
         .iter()
         .find(|role| role.name == role_name)
         .and_then(|role| {
-          role.categories
+          role
+            .categories
             .iter()
             .find(|category| category.name == category_name)
         })

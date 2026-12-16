@@ -783,9 +783,7 @@ pub fn repair_question_answer_count(prefix: &[EventEnvelope]) -> u32 {
   let count = prefix
     .iter()
     .filter(|e| e.event_type == "UserAnswerRecorded")
-    .filter(|e| {
-      e.payload.get("question_kind").and_then(Value::as_str) == Some("reviewer-repair")
-    })
+    .filter(|e| e.payload.get("question_kind").and_then(Value::as_str) == Some("reviewer-repair"))
     .count();
   u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -865,7 +863,10 @@ fn cmd_resume(
   // degraded state stays reachable through the canonical path (§26.1 then
   // blocks SpecComplete until raw evidence is restored).
   if input.projection_out_of_sync {
-    if prefix.iter().any(|e| e.event_type == "JsonlProjectionFailed") {
+    if prefix
+      .iter()
+      .any(|e| e.event_type == "JsonlProjectionFailed")
+    {
       let mut d = ReducerDecision::accept(SessionState::RecoveredDegraded, LockAction::Acquire);
       let seq = next_base_seq(prefix);
       d.pre_effect_events.push(build_event(
@@ -889,10 +890,7 @@ fn cmd_resume(
   // same logical effect id, retrying within the attempt budget.
   let mut d = ReducerDecision::accept(current, LockAction::Acquire);
   let mut seq = next_base_seq(prefix);
-  for request in prefix
-    .iter()
-    .filter(|e| e.event_type == "AiCallRequested")
-  {
+  for request in prefix.iter().filter(|e| e.event_type == "AiCallRequested") {
     let effect_id = request
       .payload
       .get("effect_id")
@@ -1154,15 +1152,15 @@ fn cmd_done(
         // §14A.4: commit the typed failure outcome from the validated input;
         // without one, derive it from the repair budget (charged on questions
         // asked, §14A.4).
-        let committed = input
-          .reviewer_outcomes
-          .iter()
-          .find(|o| o.gate_id == *gid);
-        let failure_outcome = committed.map(|o| o.outcome).unwrap_or(if input.repair_budget_remaining == 0 {
-          ReviewerFailureOutcome::Unrecoverable
-        } else {
-          ReviewerFailureOutcome::RecoverableQuestions
-        });
+        let committed = input.reviewer_outcomes.iter().find(|o| o.gate_id == *gid);
+        let failure_outcome =
+          committed
+            .map(|o| o.outcome)
+            .unwrap_or(if input.repair_budget_remaining == 0 {
+              ReviewerFailureOutcome::Unrecoverable
+            } else {
+              ReviewerFailureOutcome::RecoverableQuestions
+            });
         let evidence_event_ids = committed
           .map(|o| o.evidence_event_ids.clone())
           .unwrap_or_default();
@@ -1451,7 +1449,10 @@ fn cmd_gates(
   // though compile artifacts sit behind the gate block.
   let gate_count = input.gates.len();
   if gate_count > 0 {
-    let suffix = match prefix.iter().rposition(|e| e.event_type == "UserAnswerRecorded") {
+    let suffix = match prefix
+      .iter()
+      .rposition(|e| e.event_type == "UserAnswerRecorded")
+    {
       Some(last) => &prefix[last + 1..],
       None => prefix,
     };
@@ -1460,18 +1461,19 @@ fn cmd_gates(
     // NormalQuestioningFrozen marker or compile artifacts, so the matching run
     // need not start at the suffix head.
     let block_matches = suffix.windows(gate_count).any(|window| {
-      window
-        .iter()
-        .zip(input.gates.iter())
-        .all(|(event, gate)| {
-          let expected = if gate.passed { "GatePassed" } else { "GateFailed" };
-          event.event_type == expected
-            && event
-              .payload
-              .get("gate_id")
-              .and_then(Value::as_str)
-              .is_some_and(|id| id == gate.gate_id)
-        })
+      window.iter().zip(input.gates.iter()).all(|(event, gate)| {
+        let expected = if gate.passed {
+          "GatePassed"
+        } else {
+          "GateFailed"
+        };
+        event.event_type == expected
+          && event
+            .payload
+            .get("gate_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == gate.gate_id)
+      })
     });
     if block_matches {
       return ReducerDecision::accept(current, LockAction::None);
@@ -1532,7 +1534,10 @@ fn cmd_spec_compile(
   // `ArtifactCompileRequested`; a prior compile may sit behind gate events, so
   // the marker need not be at the suffix head. When present with no answer
   // after it, the compile is a no-op so review replays stay byte-stable.
-  let compile_suffix = match prefix.iter().rposition(|e| e.event_type == "UserAnswerRecorded") {
+  let compile_suffix = match prefix
+    .iter()
+    .rposition(|e| e.event_type == "UserAnswerRecorded")
+  {
     Some(last) => &prefix[last + 1..],
     None => prefix,
   };
@@ -1618,7 +1623,10 @@ fn cmd_beads_generate(
   // must not re-append the bead block. When the suffix after the most recent
   // answer already carries a bead generation marker, the command is a no-op so
   // review replays stay byte-stable.
-  let bead_suffix = match prefix.iter().rposition(|e| e.event_type == "UserAnswerRecorded") {
+  let bead_suffix = match prefix
+    .iter()
+    .rposition(|e| e.event_type == "UserAnswerRecorded")
+  {
     Some(last) => &prefix[last + 1..],
     None => prefix,
   };
@@ -2139,7 +2147,10 @@ mod tests {
     ready.snapshot_prefix_matches = true;
     ready.projection_out_of_sync = true;
     // The stamped readiness prefix passes.
-    assert!(prefix_has_spec_complete_readiness(&full_readiness_prefix(&ctx), &ready));
+    assert!(prefix_has_spec_complete_readiness(
+      &full_readiness_prefix(&ctx),
+      &ready
+    ));
 
     // Existence alone is not validation: bare, false, and non-bool payloads
     // must all fail readiness, exactly like the `CueSpecValidated` branch.
@@ -2188,7 +2199,13 @@ mod tests {
     let mut i = input();
     i.gates = all_pass_gates();
     i.artifacts_validated = true;
-    let d = reduce(SessionState::Interviewing, Command::BeadsGenerate, &i, "t", &[]);
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::BeadsGenerate,
+      &i,
+      "t",
+      &[],
+    );
     assert!(d.accepted);
     let validated = d
       .post_effect_events
@@ -2493,7 +2510,13 @@ mod tests {
         json!("start-new-revision")
       ]
     );
-    assert_eq!(exhausted.payload["reviewer_findings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+      exhausted.payload["reviewer_findings"]
+        .as_array()
+        .unwrap()
+        .len(),
+      1
+    );
   }
 
   #[test]
@@ -2516,7 +2539,13 @@ mod tests {
     i.artifacts_validated = true;
     i.gates = gates_with_failure("ears");
     i.repair_budget_remaining = 0;
-    let d = reduce(SessionState::Reviewing, Command::SpecCompile, &i, "t", &prefix);
+    let d = reduce(
+      SessionState::Reviewing,
+      Command::SpecCompile,
+      &i,
+      "t",
+      &prefix,
+    );
     assert_eq!(d.result_state, SessionState::InterviewExhausted);
     let exhausted = d
       .post_effect_events
@@ -2524,9 +2553,14 @@ mod tests {
       .find(|e| e.event_type == "InterviewExhausted")
       .unwrap_or_else(|| panic!("InterviewExhausted missing"));
     assert_eq!(exhausted.payload["failed_gates"], json!(["ears"]));
-    assert_eq!(exhausted.payload["reviewer_findings"].as_array().unwrap().len(), 1);
-    assert!(exhausted
-      .payload["next_actions"]
+    assert_eq!(
+      exhausted.payload["reviewer_findings"]
+        .as_array()
+        .unwrap()
+        .len(),
+      1
+    );
+    assert!(exhausted.payload["next_actions"]
       .as_array()
       .unwrap()
       .contains(&json!("revise-session:ears")));
@@ -2545,7 +2579,13 @@ mod tests {
       SessionState::Interviewing,
       json!({ "kind": "ai-call-requested", "effect_id": "eff-1", "operation": "extract_fields", "provider": "local" }),
     ));
-    let d = reduce(SessionState::Interviewing, Command::InterviewResume, &input(), "t", &prefix);
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::InterviewResume,
+      &input(),
+      "t",
+      &prefix,
+    );
     assert!(d.accepted);
     let types: Vec<&str> = d
       .pre_effect_events
@@ -2553,10 +2593,22 @@ mod tests {
       .map(|e| e.event_type.as_str())
       .collect();
     assert_eq!(types, vec!["AiEffectAmbiguous", "AiCallRequested"]);
-    assert_eq!(d.pre_effect_events[0].payload["effect_id"].as_str(), Some("eff-1"));
-    assert_eq!(d.pre_effect_events[0].payload["request_event_id"].as_str(), Some(prefix[1].event_id.as_str()));
-    assert_eq!(d.pre_effect_events[1].payload["effect_id"].as_str(), Some("eff-1"));
-    assert_eq!(d.pre_effect_events[1].payload["attempt_no"].as_u64(), Some(2));
+    assert_eq!(
+      d.pre_effect_events[0].payload["effect_id"].as_str(),
+      Some("eff-1")
+    );
+    assert_eq!(
+      d.pre_effect_events[0].payload["request_event_id"].as_str(),
+      Some(prefix[1].event_id.as_str())
+    );
+    assert_eq!(
+      d.pre_effect_events[1].payload["effect_id"].as_str(),
+      Some("eff-1")
+    );
+    assert_eq!(
+      d.pre_effect_events[1].payload["attempt_no"].as_u64(),
+      Some(2)
+    );
   }
 
   #[test]
@@ -2579,7 +2631,13 @@ mod tests {
       SessionState::Interviewing,
       json!({ "effect_id": "eff-1" }),
     ));
-    let d = reduce(SessionState::Interviewing, Command::InterviewResume, &input(), "t", &prefix);
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::InterviewResume,
+      &input(),
+      "t",
+      &prefix,
+    );
     assert!(d.accepted);
     assert!(d.pre_effect_events.is_empty());
   }
@@ -2599,14 +2657,17 @@ mod tests {
     ));
     let mut i = input();
     i.projection_out_of_sync = true;
-    let d = reduce(SessionState::Interviewing, Command::InterviewResume, &i, "t", &prefix);
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::InterviewResume,
+      &i,
+      "t",
+      &prefix,
+    );
     assert!(d.accepted);
     assert_eq!(d.result_state, SessionState::RecoveredDegraded);
     assert_eq!(d.pre_effect_events[0].event_type, "RecoveredDegraded");
-    assert_eq!(
-      d.derived_index_updates[0].value,
-      "RecoveredDegraded"
-    );
+    assert_eq!(d.derived_index_updates[0].value, "RecoveredDegraded");
   }
 
   #[test]
@@ -2632,9 +2693,18 @@ mod tests {
     let mut i = input();
     i.answer = Some("ok".into());
     i.questions_exhausted = true;
-    let d = reduce(SessionState::Interviewing, Command::UserAnswer, &i, "t", &prefix);
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &prefix,
+    );
     assert_eq!(d.result_state, SessionState::NormalQuestioningFrozen);
-    assert_eq!(d.post_effect_events[0].event_type, "NormalQuestioningFrozen");
+    assert_eq!(
+      d.post_effect_events[0].event_type,
+      "NormalQuestioningFrozen"
+    );
   }
 
   #[test]
@@ -2659,7 +2729,13 @@ mod tests {
     }
     let mut i = input();
     i.answer = Some("ok".into());
-    let d = reduce(SessionState::Interviewing, Command::UserAnswer, &i, "t", &prefix);
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &prefix,
+    );
     assert_eq!(d.result_state, SessionState::NormalQuestioningFrozen);
   }
 
@@ -2686,8 +2762,20 @@ mod tests {
     assert_eq!(derive_session_state(&prefix), SessionState::SpecComplete);
 
     let aborted = vec![
-      build_event(&ctx, 1, "InterviewAborted", SessionState::Aborted, json!({})),
-      build_event(&ctx, 2, "SessionLockReleased", SessionState::Interviewing, json!({})),
+      build_event(
+        &ctx,
+        1,
+        "InterviewAborted",
+        SessionState::Aborted,
+        json!({}),
+      ),
+      build_event(
+        &ctx,
+        2,
+        "SessionLockReleased",
+        SessionState::Interviewing,
+        json!({}),
+      ),
     ];
     assert_eq!(derive_session_state(&aborted), SessionState::Aborted);
     assert_eq!(derive_session_state(&[]), SessionState::New);
@@ -2762,7 +2850,10 @@ mod tests {
       SessionState::Reviewing,
       json!({ "gate_id": "ears" }),
     ));
-    assert!(!prefix_has_spec_complete_readiness(&skip_unresolved, &ready));
+    assert!(!prefix_has_spec_complete_readiness(
+      &skip_unresolved,
+      &ready
+    ));
     let mut skip_resolved = skip_unresolved.clone();
     skip_resolved.push(build_event(
       &ctx,
