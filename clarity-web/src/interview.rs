@@ -293,7 +293,8 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   // §6A.4 start/resume/status data contract: derive the lock expiry, current lock
   // state, projection status, artifact inventory, and gate summary from the
   // committed log so the shared summary satisfies every command's matrix row.
-  let gates = draft_gates(&events);
+  let assessment = Assessment::from_events(&events);
+  let gates = draft_gates(&events, &assessment);
   let lock_expires_at = events
     .iter()
     .rev()
@@ -335,7 +336,7 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
     last_seq: head.seq,
     data: json!({
       "revision_of":revision_of,"answered_questions":answered,
-      "assessment":Assessment::from_events(&events),"gates":&gates,
+      "assessment":&assessment,"gates":&gates,
       "gate_summary":gate_summary,"lock_expires_at":lock_expires_at,"lock":lock,
       "artifacts":artifacts,"projection_status":projection_status,
       "release_ready":false,"session_id":id,"profile":profile,"state":state,
@@ -830,7 +831,8 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
       "Missing answers. Use interview resume to see the next question.",
     ));
   }
-  if draft_gates(&events).iter().any(|gate| {
+  let scores = Assessment::from_events(&events);
+  if draft_gates(&events, &scores).iter().any(|gate| {
     !gate.passed
       && matches!(
         gate.gate_id,
@@ -943,7 +945,7 @@ fn supported_gates(index: usize) -> Vec<String> {
   gates
 }
 
-fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
+fn draft_gates<'a>(events: &'a [EventEnvelope], scores: &'a Assessment) -> Vec<DraftGate<'a>> {
   let answers: Vec<_> = events
     .iter()
     .filter(|e| e.event_type == "UserAnswerRecorded")
@@ -994,7 +996,6 @@ fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
       evidence_event_ids: evidence(14, 3),
     },
   ];
-  let scores = Assessment::from_events(events);
   if scores.risks.is_some() {
     gates.push(DraftGate {
       gate_id: "antithesis",
@@ -1027,7 +1028,8 @@ fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
 /// parsed — so the reducer's readiness consumes complete per-gate evidence rather
 /// than a single aggregate boolean.
 fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer::GateResult> {
-  let draft = draft_gates(events);
+  let scores = Assessment::from_events(events);
+  let draft = draft_gates(events, &scores);
   clarity_web::reducer::REQUIRED_GATES
     .iter()
     .map(|gid| {
@@ -1087,12 +1089,12 @@ pub fn gates(id: &str, draft: bool) -> Output {
     pending.remediation = Some("Use gates run SESSION_ID --draft to inspect the draft checks.");
     return Err(pending);
   }
+  let scores = Assessment::from_events(&events);
   out.data = json!({
-    "assessment": Assessment::from_events(&events),
-    "gates": draft_gates(&events),
+    "assessment": &scores,
+    "gates": draft_gates(&events, &scores),
     "release_ready": false,
   });
-  let scores = Assessment::from_events(&events);
   let label = |present, passed| match (present, passed) {
     (false, _) => "unassessed",
     (true, false) => "below threshold",
@@ -1367,7 +1369,8 @@ pub fn compile(id: &str) -> Output {
     serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?;
   let hash = canonical_sha256(&bytes);
   let profile = events.first().and_then(|e| e.payload.get("profile"));
-  let gates = draft_gates(&events);
+  let scores = Assessment::from_events(&events);
+  let gates = draft_gates(&events, &scores);
   let mut sections: Vec<_> = QUESTIONS
     .iter()
     .take(14)
