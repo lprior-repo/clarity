@@ -15,7 +15,7 @@ use clarity_web::server::Phase;
 use clarity_web::storage::canonical_sha256;
 use clarity_web::storage::safe_paths::{export_path, project_root};
 use std::io::{BufRead, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Output = Result<CliOutput, CliFailure>;
 // §11 Double Diamond phase tagging. MASTER_DOC §11 groups VORP, scenario and
@@ -2436,28 +2436,44 @@ fn cue_vet(artifact: &Value, schema_bytes: &[u8], definition: &str) -> Result<()
   })
 }
 
-fn schemas_dir() -> PathBuf {
-  PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../schemas")
+/// Repository root whose `schemas/` directory holds the trusted manifest.
+fn trusted_repo_root() -> PathBuf {
+  PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
 fn verify_schema_manifest(cmd: &'static str, id: &str) -> Result<(), CliFailure> {
-  let manifest_path = schemas_dir().join("manifest.json");
+  verify_schema_manifest_at(&trusted_repo_root(), cmd, id)
+}
+
+/// §17A.6/§17A.8: verify every manifest entry under `repo_root`. Each schema
+/// must hash to its recorded SHA-256 and declare every `required_definitions`
+/// name; a missing or undeclared definition fails closed.
+fn verify_schema_manifest_at(
+  repo_root: &Path,
+  cmd: &'static str,
+  id: &str,
+) -> Result<(), CliFailure> {
+  let manifest_path = repo_root.join("schemas/manifest.json");
   let text = std::fs::read_to_string(&manifest_path)
     .map_err(|e| failure(cmd, id, 7, "SchemaTrustManifestUnreadable", &e.to_string()))?;
   let manifest: Value = serde_json::from_str(&text)
     .map_err(|e| failure(cmd, id, 7, "SchemaTrustManifestInvalid", &e.to_string()))?;
-  let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
   let entries = manifest
     .get("schemas")
     .and_then(Value::as_array)
-    .cloned()
-    .unwrap_or_default();
+    .ok_or_else(|| failure(cmd, id, 7, "SchemaTrustManifestInvalid", "schemas array absent"))?;
   for entry in entries {
-    let rel = entry.get("path").and_then(Value::as_str).unwrap_or("");
-    let expected = entry.get("sha256").and_then(Value::as_str).unwrap_or("");
-    if rel.is_empty() || expected.is_empty() {
-      continue;
-    }
+    let rel = entry.get("path").and_then(Value::as_str).filter(|p| !p.is_empty());
+    let expected = entry.get("sha256").and_then(Value::as_str).filter(|h| !h.is_empty());
+    let (Some(rel), Some(expected)) = (rel, expected) else {
+      return Err(failure(
+        cmd,
+        id,
+        7,
+        "SchemaTrustManifestInvalid",
+        "schema entry lacks path or sha256",
+      ));
+    };
     let bytes = std::fs::read(repo_root.join(rel))
       .map_err(|_| failure(cmd, id, 5, "SchemaTrustFileMissing", rel))?;
     let actual = canonical_sha256(&bytes);
@@ -2465,14 +2481,151 @@ fn verify_schema_manifest(cmd: &'static str, id: &str) -> Result<(), CliFailure>
     if actual_hex != expected {
       return Err(failure(cmd, id, 5, "SchemaTrustManifestMismatch", rel));
     }
+    let definitions = entry
+      .get("required_definitions")
+      .and_then(Value::as_array)
+      .ok_or_else(|| {
+        failure(
+          cmd,
+          id,
+          5,
+          "SchemaTrustManifestMismatch",
+          &format!("{rel}: required_definitions absent from manifest"),
+        )
+      })?;
+    for definition in definitions {
+      let name = definition.as_str().unwrap_or("");
+      if !schema_declares(&bytes, name) {
+        return Err(failure(
+          cmd,
+          id,
+          5,
+          "SchemaTrustManifestMismatch",
+          &format!("{rel}: missing required definition {name}"),
+        ));
+      }
+    }
   }
   Ok(())
+}
+
+/// §17A.6: a definition counts as declared only by a column-0 line `#Name:` in
+/// the CUE schema. Non-UTF-8 bytes and empty names declare nothing, and a
+/// longer definition sharing the prefix (`#Question` vs `#QuestionBank:`) does
+/// not satisfy the requirement.
+fn schema_declares(bytes: &[u8], name: &str) -> bool {
+  let Ok(text) = std::str::from_utf8(bytes) else {
+    return false;
+  };
+  !name.is_empty()
+    && text.lines().any(|line| {
+      line
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.trim_start().starts_with(':'))
+    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
   use super::*;
+
+  // §17A.6/§17A.8 manifest tests run against a staged repo root so a regressed
+  // schema can be exercised without touching the real `schemas/` directory.
+  fn staged_repo(cue: &str, manifest: &Value) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("schemas")).expect("schemas dir");
+    std::fs::write(dir.path().join("schemas/staged.cue"), cue).expect("write cue");
+    std::fs::write(dir.path().join("schemas/manifest.json"), manifest.to_string())
+      .expect("write manifest");
+    dir
+  }
+
+  fn staged_manifest(cue: &str, required: Option<Value>) -> Value {
+    let digest = canonical_sha256(cue.as_bytes());
+    let mut entry = serde_json::json!({
+      "path": "schemas/staged.cue",
+      "sha256": digest.strip_prefix("sha256:").unwrap_or(&digest),
+    });
+    if let Some(required) = required {
+      entry["required_definitions"] = required;
+    }
+    serde_json::json!({"schemas": [entry]})
+  }
+
+  #[test]
+  fn schema_manifest_accepts_required_definitions_the_file_declares() {
+    let cue = "#Alpha: {}\n#Beta: {}\n";
+    let manifest = staged_manifest(cue, Some(serde_json::json!(["#Alpha", "#Beta"])));
+    let dir = staged_repo(cue, &manifest);
+    assert!(verify_schema_manifest_at(dir.path(), "beads generate", "sid").is_ok());
+  }
+
+  #[test]
+  fn schema_manifest_rejects_absent_required_definition() {
+    let cue = "#Alpha: {}\n";
+    let manifest = staged_manifest(cue, Some(serde_json::json!(["#Alpha", "#Gone"])));
+    let dir = staged_repo(cue, &manifest);
+    let err = verify_schema_manifest_at(dir.path(), "beads generate", "sid")
+      .err()
+      .expect("absent required definition must fail closed");
+    assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
+    assert_eq!(err.exit_code, 5);
+    assert!(err.message.contains("#Gone"));
+  }
+
+  #[test]
+  fn schema_manifest_rejects_definition_only_declared_as_a_longer_name() {
+    let cue = "#QuestionBank: {}\n";
+    let manifest = staged_manifest(cue, Some(serde_json::json!(["#Question"])));
+    let dir = staged_repo(cue, &manifest);
+    let err = verify_schema_manifest_at(dir.path(), "beads generate", "sid")
+      .err()
+      .expect("prefix-only definition must not satisfy the requirement");
+    assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
+  }
+
+  #[test]
+  fn schema_manifest_without_required_definitions_fails_closed() {
+    let cue = "#Alpha: {}\n";
+    let manifest = staged_manifest(cue, None);
+    let dir = staged_repo(cue, &manifest);
+    let err = verify_schema_manifest_at(dir.path(), "beads generate", "sid")
+      .err()
+      .expect("missing required_definitions must fail closed");
+    assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
+  }
+
+  #[test]
+  fn schema_manifest_without_schemas_array_fails_closed() {
+    let dir = staged_repo("", &serde_json::json!({}));
+    let err = verify_schema_manifest_at(dir.path(), "beads generate", "sid")
+      .err()
+      .expect("manifest without schemas must fail closed");
+    assert_eq!(err.error_code, "SchemaTrustManifestInvalid");
+  }
+
+  #[test]
+  fn schema_manifest_entry_without_hash_fails_closed() {
+    let manifest = serde_json::json!({"schemas": [{
+      "path": "schemas/staged.cue",
+      "sha256": "",
+      "required_definitions": ["#Alpha"],
+    }]});
+    let dir = staged_repo("#Alpha: {}\n", &manifest);
+    let err = verify_schema_manifest_at(dir.path(), "beads generate", "sid")
+      .err()
+      .expect("entry without a hash must fail closed");
+    assert_eq!(err.error_code, "SchemaTrustManifestInvalid");
+  }
+
+  #[test]
+  fn repository_manifest_declares_every_required_definition() {
+    assert!(
+      verify_schema_manifest_at(&trusted_repo_root(), "beads generate", "sid").is_ok(),
+      "repository schemas must declare every definition schemas/manifest.json requires"
+    );
+  }
 
   #[test]
   fn recovered_degraded_block_exits_11_not_3() {
