@@ -7,6 +7,7 @@ mod roles;
 use check::{Envelope, Evidence};
 use clap::Parser;
 use clarity_web::storage::canonical_sha256 as digest;
+use clarity_web::storage::{EventEnvelope, FjallEventStore};
 use roles::{Role, ROLES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -71,15 +72,6 @@ struct Spec {
 struct Metadata {
   source_event_prefix_hash: String,
 }
-#[derive(Deserialize)]
-struct Kirk {
-  sections: Vec<Section>,
-}
-#[derive(Deserialize)]
-struct Section {
-  evidence_event_ids: Vec<String>,
-}
-
 #[derive(Serialize)]
 struct Slot {
   evidence: Evidence,
@@ -139,13 +131,14 @@ async fn run(command: &mut Command, seconds: u64, failed: Error) -> Result<()> {
   Ok(())
 }
 
-async fn replay(session_id: &str, output: &Path) -> Result<()> {
+async fn replay(session_id: &str, output: &Path, store_root: &Path) -> Result<()> {
   let exe = env::current_exe()?;
   let bin =
     env::var_os("CLARITY_BIN").map_or_else(|| exe.with_file_name("clarity-web"), PathBuf::from);
   run(
     Command::new(exe.with_file_name("clarity-plan"))
       .env("CLARITY_BIN", bin)
+      .env("CLARITY_FJALL_ROOT", store_root)
       .args(["--resume", session_id, "--output"])
       .arg(output),
     45,
@@ -154,22 +147,59 @@ async fn replay(session_id: &str, output: &Path) -> Result<()> {
   .await
 }
 
-fn slot(role: &Role, sections: &[Section]) -> Slot {
+/// Resolve the source Fjall root exactly as the evidence loader does.
+fn fjall_root() -> Result<PathBuf> {
+  match env::var_os("CLARITY_FJALL_ROOT") {
+    Some(path) => Ok(PathBuf::from(path)),
+    None => dirs::data_local_dir()
+      .map(|path| path.join("clarity").join("fjall"))
+      .ok_or(Error::ReviewUnavailable),
+  }
+}
+
+/// Recursively copy `src` into `dst` so a replay can resume against an isolated
+/// snapshot of the session log without appending continuation events back to the
+/// source store the evidence loader reads.
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+  fs::create_dir_all(dst).map_err(|_| Error::ReplayFailed)?;
+  for entry in fs::read_dir(src).map_err(|_| Error::ReplayFailed)? {
+    let entry = entry.map_err(|_| Error::ReplayFailed)?;
+    let path = entry.path();
+    let target = dst.join(entry.file_name());
+    if path.is_dir() {
+      copy_tree(&path, &target)?;
+    } else {
+      fs::copy(&path, &target).map_err(|_| Error::ReplayFailed)?;
+    }
+  }
+  Ok(())
+}
+
+/// §14A.6 evidence selection: each role category cites canonical event types
+/// from the committed session log; categories with no committed evidence stay
+/// unavailable instead of borrowing KIRK section positions.
+fn session_events(session_id: &str) -> Result<Vec<EventEnvelope>> {
+  let store = FjallEventStore::open(fjall_root()?).map_err(|_| Error::ReviewUnavailable)?;
+  store
+    .load_events(session_id)
+    .map_err(|_| Error::ReviewUnavailable)
+}
+
+fn slot(role: &Role, events: &[EventEnvelope]) -> Slot {
   let mut unavailable = Vec::new();
   let evidence = role
     .categories
     .iter()
-    .map(|&(name, indices)| {
-      let ids: Vec<_> = indices
+    .map(|category| {
+      let ids: Vec<String> = events
         .iter()
-        .filter_map(|&i| sections.get(i))
-        .flat_map(|s| &s.evidence_event_ids)
-        .cloned()
+        .filter(|event| category.event_types.contains(&event.event_type.as_str()))
+        .map(|event| event.event_id.clone())
         .collect();
       if ids.is_empty() {
-        unavailable.push(name);
+        unavailable.push(category.name);
       }
-      (name, ids)
+      (category.name, ids)
     })
     .collect();
   Slot {
@@ -204,8 +234,14 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
   {
     return Err(Error::ArtifactMismatch);
   }
+  // §14A.6 determinism: resume appends continuation events to whatever store it
+  // is pointed at. Replay against an isolated snapshot of the source log so the
+  // evidence loader below always reads the same compile-time state, making
+  // successive reviews of one bundle byte-identical.
+  let replay_store = stage.join("replay-store");
+  copy_tree(&fjall_root()?, &replay_store)?;
   let fresh = stage.join("replay");
-  replay(&spec.session_id, &fresh).await?;
+  replay(&spec.session_id, &fresh, &replay_store).await?;
   let mut hashes = BTreeMap::new();
   for (&name, bytes) in &files {
     if *bytes != read_file(&fresh.join(name), FILE_LIMIT, Error::ArtifactMismatch)? {
@@ -214,11 +250,10 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
     hashes.insert(name, digest(bytes));
   }
   hashes.insert(SCHEMA_FILE, digest(SCHEMA));
-  let kirk: Kirk =
-    serde_json::from_slice(lookup("kirk.json")?).map_err(|_| Error::ArtifactMismatch)?;
+  let events = session_events(&spec.session_id)?;
   let reviewers = ROLES
     .iter()
-    .map(|role| (role.name, slot(role, &kirk.sections)))
+    .map(|role| (role.name, slot(role, &events)))
     .collect();
   Ok(Summary {
     session_id: spec.session_id,

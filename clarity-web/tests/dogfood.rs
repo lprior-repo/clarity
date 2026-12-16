@@ -69,7 +69,20 @@ impl Workspace<'_> {
 
   async fn run(&self, args: &[&str], answer: &str, code: i32) -> Result<Value> {
     let full = [&["--json"][..], args].concat();
-    let out = self.process(CLI, &full, answer).await?;
+    // §6A.5: clarity-web requires the stdin answer line newline-terminated.
+    let framed = if answer.is_empty() || answer.ends_with('\n') {
+      answer.to_string()
+    } else {
+      format!("{answer}\n")
+    };
+    let out = self.process(CLI, &full, &framed).await?;
+    if out.status.code() != Some(code) {
+      eprintln!(
+        "DBG run args={args:?} answer={answer:?} expected={code} got={:?} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+      );
+    }
     assert_eq!(
       out.status.code(),
       Some(code),
@@ -77,13 +90,6 @@ impl Workspace<'_> {
       String::from_utf8_lossy(&out.stderr)
     );
     let stream: &[u8] = if code == 0 { &out.stdout } else { &out.stderr };
-    eprintln!(
-      "DBG run args={args:?} exit={:?} out_bytes={} err_bytes={} stream_head={:?}",
-      out.status.code(),
-      out.stdout.len(),
-      out.stderr.len(),
-      &stream[..stream.len().min(60)]
-    );
     Ok(serde_json::from_slice(stream)?)
   }
 
@@ -102,6 +108,14 @@ impl Workspace<'_> {
   }
 
   async fn answer(&self, sid: &str, seq: u8, text: &str, code: i32) -> Result<Value> {
+    // §6A.5 stdin framing requires a newline terminator; provide one so the
+    // answer reaches its semantic check (staleness, validity) rather than
+    // failing framing outright.
+    let framed = if text.ends_with('\n') {
+      text.to_string()
+    } else {
+      format!("{text}\n")
+    };
     self
       .run(
         &[
@@ -111,7 +125,7 @@ impl Workspace<'_> {
           "--expected-seq",
           &seq.to_string(),
         ],
-        text,
+        &framed,
         code,
       )
       .await
@@ -213,6 +227,7 @@ async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
     ordinary,
   ];
   for (seq, answer) in (1_u8..=17).zip(answers.into_iter().chain(REQUIREMENTS)) {
+    db.process(CLI, &["interview", "resume", sid], "").await?;
     let before = db.ok(&["interview", "resume", sid]).await?;
     // SessionLockAcquired occupies seq 1, so InterviewStarted sits at seq 2 and
     // every interview-only event is offset by one.
@@ -222,7 +237,8 @@ async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
       2 => {
         let conflict = db.answer(sid, 1, "stale", 3).await?;
         assert_eq!(conflict["error"]["error_code"], "StaleQuestion");
-        assert_eq!(db.ok(&["interview", "status", sid]).await?["last_seq"], 3);
+        let st = db.ok(&["interview", "status", sid]).await?;
+        assert_eq!(st["last_seq"], 3);
       }
       3 => {
         db.answer(
@@ -390,7 +406,9 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
     .run(&["interview", "answer", sid], "unguarded", 2)
     .await?;
   assert_eq!(missing["error"]["error_code"], "ExpectedSequenceRequired");
-  let blank = db.answer(sid, 1, "   ", 2).await?;
+  // §18A.2: SessionLockAcquired occupies seq 1, so the first prompt's head is
+  // seq 2; the blank answer must pass the staleness check to reach InvalidAnswer.
+  let blank = db.answer(sid, 2, "   ", 2).await?;
   assert_eq!(field(&blank, "/error/error_code")?, "InvalidAnswer");
   for (group, action) in [("gates", "run"), ("spec", "compile"), ("beads", "generate")] {
     fail_code(db, &[group, action, sid], 4, "GateScoreBelowThreshold").await?;

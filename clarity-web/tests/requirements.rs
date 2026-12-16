@@ -84,7 +84,8 @@ async fn draft(root: &Path) -> Result<Value> {
         "--expected-seq",
         &(seq + 1).to_string(),
       ],
-      answer,
+      // §6A.5 input framing: the answer line must be newline-terminated.
+      &format!("{answer}\n"),
     )
     .await?;
   }

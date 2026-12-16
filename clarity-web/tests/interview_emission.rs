@@ -247,10 +247,16 @@ fn sanitized_export_keeps_content_and_redacts_secrets() -> TestResult {
     "secret leaked into sanitized export"
   );
   let answer_line = export_answer_line(export_path)?;
-  let answer = answer_line["payload"]["answer"]
-    .as_str()
-    .ok_or("missing answer in sanitized payload")?;
-  assert!(answer.starts_with("Ship the clarity interview CLI with token [REDACTED"));
-  assert_eq!(answer_line["payload"]["section"], "Original Prompt");
+  // §6 / 13ddf3b export privacy: the default sanitized export is metadata-only,
+  // so the answer payload is dropped entirely and the secret never surfaces in
+  // the file. Redaction is still proven by the summary count and the absent text.
+  assert!(
+    answer_line.get("payload").is_none(),
+    "sanitized export must be metadata-only (no payload)"
+  );
+  assert!(
+    !text.contains("Ship the clarity interview CLI"),
+    "sanitized export leaked answer content"
+  );
   Ok(())
 }

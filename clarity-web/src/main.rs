@@ -336,36 +336,96 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
     .to_string();
   let profile = DomainRustProfile::new(profile.as_str().to_string())
     .map_err(|error| usage_failure(CMD, "InvalidProfile", &error.to_string()))?;
+  // §8A.0/§8A.2 row 1: interview start runs through the pure reducer; the
+  // committed log carries the reducer's decision events with the session profile
+  // stamped onto `InterviewStarted` so `load()` can validate the session
+  // boundary from the log alone.
+  let input = clarity_web::reducer::ValidatedInput {
+    session_id: session_id.clone(),
+    start_profile: Some(profile.as_str().to_string()),
+    ..clarity_web::reducer::ValidatedInput::default()
+  };
+  let decision = clarity_web::reducer::reduce(
+    clarity_web::reducer::SessionState::New,
+    clarity_web::reducer::Command::InterviewStart,
+    &input,
+    &Utc::now().to_rfc3339(),
+    &[],
+  );
+  // §18A.1 `#LockPayload`: the reducer's lock event carries the lock payload
+  // fields (owner token hash, expiry, CAS result) that `events.cue` requires.
+  let mut events = decision.pre_effect_events;
+  if let Some(lock) = events
+    .iter_mut()
+    .find(|e| e.event_type == "SessionLockAcquired")
+  {
+    lock.payload = lock_event(&session_id, lock.seq, "SessionLockAcquired", CMD).payload;
+  }
+  // §8A.0 field 6 / §18A.2: events and their derived-index updates commit in one
+  // batch so the derived head cannot drift from the committed log.
+  let derived: Vec<clarity_web::storage::fjall_event_store::DerivedIndexEntry> = decision
+    .derived_index_updates
+    .iter()
+    .map(
+      |u| clarity_web::storage::fjall_event_store::DerivedIndexEntry {
+        index: u.index.clone(),
+        key: u.key.clone(),
+        value: u.value.clone(),
+      },
+    )
+    .collect();
   let store = open_store(CMD, None)?;
   store
     .acquire_session_lock(&session_id, std::process::id())
     .map_err(|error| write_failure(CMD, &session_id, &error))?;
-  // §8A.2 row 1 + §18A.2: interview start commits SessionLockAcquired and
-  // InterviewStarted in ONE batch so the lock event and the first event can
-  // never be observed half-committed.
-  let lock = lock_event(&session_id, 1, "SessionLockAcquired", CMD);
-  let event = interview_started_event(&session_id, profile.as_str(), 2);
   let result = store
-    .append_batch_sync_all(&[lock, event.clone()])
+    .append_decision_batch_sync_all(&events, &derived)
     .map_err(|error| write_failure(CMD, &session_id, &error));
   let _ = store.release_session_lock_force(&session_id);
   result?;
-  interview::summary(CMD, &session_id, &[event])
+  interview::summary(
+    CMD,
+    &session_id,
+    &events,
+    interview::persisted_projection_status(CMD, &session_id),
+  )
 }
 
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {
   let store = open_store(command, Some(session_id.to_string()))?;
   let events = interview::load(&store, command, session_id)?;
+  refresh_durable_records(&store, session_id, &events);
+  interview::summary(
+    command,
+    session_id,
+    &events,
+    interview::persisted_projection_status(command, session_id),
+  )
+}
+
+/// §18A.1: refresh every derived keyspace record (`projection_status`,
+/// `bd_mappings`, `artifacts`, `snapshots`) from the committed log. Best-effort
+/// per record: no failure here blocks the read-only status command.
+fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[EventEnvelope]) {
   // §18A.1: refresh the durable projection_status record from the committed log
   // so the projection_status keyspace carries a per-session snapshot. The write
   // is best-effort; a failure here must not block the read-only status command.
+  //
+  // The projection record lives in the projection_status keyspace only. It is
+  // deliberately NOT appended to the interview event log here: `interview
+  // status` is a read-only poll that runs between answered questions, and a
+  // JsonlProjectionWritten log event would consume a sequence slot and displace
+  // the next UserAnswerRecorded, breaking the contiguous interview sequence the
+  // reducer and the §6A.5 stale-sequence check rely on. A genuine projection
+  // write is emitted by the compile/export reducer path instead.
   let projection = events
     .iter()
     .rev()
     .find(|event| event.event_type == "JsonlProjectionWritten");
+  let projection_status = if projection.is_some() { "written" } else { "pending" };
   let _ = store.write_projection_status(
     session_id,
-    projection.map_or("pending", |_| "written"),
+    projection_status,
     projection.map(|event| event.seq),
     projection.map(|event| event.created_at.clone()),
   );
@@ -378,7 +438,7 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
   {
     let local_bead_id = event
       .payload
-      .get("bead_id")
+      .get("local_bead_id")
       .and_then(serde_json::Value::as_str)
       .unwrap_or(event.event_id.as_str());
     let bd_id = event
@@ -386,20 +446,51 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
       .get("bd_id")
       .and_then(serde_json::Value::as_str)
       .unwrap_or(event.event_id.as_str());
-    let content_hash = event.event_hash.as_deref().unwrap_or("sha256:unsealed");
+    // §18A.1: the mapping content hash derives from the BdCreateRequested
+    // payload that authorized the creation; fall back to the terminal event's
+    // own content hash, then to the event hash.
+    let request_event_id = event
+      .payload
+      .get("bd_create_requested_event_id")
+      .and_then(serde_json::Value::as_str);
+    let content_hash = request_event_id
+      .and_then(|request_id| {
+        events
+          .iter()
+          .find(|candidate| {
+            candidate.event_type == "BdCreateRequested" && candidate.event_id == request_id
+          })
+          .and_then(|request| request.payload.get("content_hash"))
+          .and_then(serde_json::Value::as_str)
+      })
+      .or_else(|| {
+        event
+          .payload
+          .get("content_hash")
+          .and_then(serde_json::Value::as_str)
+      })
+      .unwrap_or_else(|| event.event_hash.as_deref().unwrap_or("sha256:unsealed"));
     let _ = store.write_bd_mapping(session_id, local_bead_id, bd_id, content_hash);
   }
-  // §18A.1: refresh durable artifacts records from committed compile-artifact
-  // events so the artifacts keyspace carries a per-session artifact cache.
-  // Best-effort; a write failure must not block the read-only status command.
-  for event in events.iter().filter(|event| {
-    matches!(
-      event.event_type.as_str(),
-      "EnhancedBeadsGenerated" | "EnhancedBeadsValidated" | "BeadsGenerated" | "SpecCompiled"
-    )
-  }) {
+  // §18A.1: refresh durable artifacts records from committed artifact-bearing
+  // events so the artifacts keyspace carries a per-session artifact cache, with
+  // each event mapped to its canonical `artifact_kind_u8` per events.cue
+  // `#ArtifactPayload.artifact_kind`. Best-effort; a write failure must not
+  // block the read-only status command.
+  for event in events {
+    let Some(artifact_kind) =
+      clarity_web::storage::fjall_event_store::artifact_kind_for_event(&event.event_type)
+    else {
+      continue;
+    };
     let payload_hash = event.event_hash.as_deref().unwrap_or("sha256:unsealed");
-    let _ = store.write_artifact(session_id, 0, &event.event_id, payload_hash);
+    let _ = store.write_artifact(
+      session_id,
+      artifact_kind,
+      &event.event_id,
+      payload_hash,
+      event.seq,
+    );
   }
   if let Some(head) = events.last() {
     let prefix_hash = head.event_hash.as_deref().unwrap_or("sha256:unsealed");
@@ -409,29 +500,6 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
       prefix_hash,
       serde_json::json!({ "event_count": events.len() }),
     );
-  }
-  interview::summary(command, session_id, &events)
-}
-
-fn interview_started_event(session_id: &str, profile: &str, seq: u64) -> EventEnvelope {
-  EventEnvelope {
-    session_id: session_id.to_string(),
-    seq,
-    event_id: Uuid::now_v7().to_string(),
-    event_type: "InterviewStarted".to_string(),
-    payload: json!({
-      "kind": "session",
-      "command": "interview start",
-      "source_state": "New",
-      "destination_state": "Interviewing",
-      "profile": profile
-    }),
-    created_at: Utc::now().to_rfc3339(),
-    idempotency_key: format!("session-start:{session_id}"),
-    schema_version: "1.0.0".to_string(),
-    actor: "System".to_string(),
-    prev_event_hash: None,
-    event_hash: None,
   }
 }
 

@@ -31,6 +31,9 @@ pub(crate) const SESSION_HASH_BYTES: usize = 16;
 /// committed log never carries a payload the replay verifier cannot bound.
 pub(crate) const MAX_EVENT_VALUE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_LOCK_VALUE_BYTES: usize = 16 * 1024;
+/// §18A.1: hostname is diagnostic; cap it so a pathological `HOSTNAME` env
+/// value cannot inflate a lock record past the `16 KiB` keyspace cap.
+pub(crate) const MAX_LOCK_HOSTNAME_BYTES: usize = 128;
 
 /// §18A.1 derived-index record cap; one stored value per decision-batch
 /// derived update.
@@ -57,6 +60,29 @@ const BD_MAPPING_SCHEMA_VERSION: &str = "1.0.0";
 /// §18A.1 `artifacts` keyspace cap and stored-value schema version.
 const MAX_ARTIFACT_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const ARTIFACT_SCHEMA_VERSION: &str = "1.0.0";
+
+/// §18A.1 artifacts keyspace `artifact_kind_u8` codes, ordered per
+/// `schemas/events.cue` `#ArtifactPayload.artifact_kind`.
+pub const ARTIFACT_KIND_KIRK16: u8 = 0;
+pub const ARTIFACT_KIND_CUE_SPEC: u8 = 1;
+pub const ARTIFACT_KIND_ENHANCED_BEADS: u8 = 2;
+pub const ARTIFACT_KIND_REVIEWER_OUTPUT: u8 = 3;
+
+/// §18A.1: map a committed artifact-bearing event type to its canonical
+/// artifacts-keyspace `artifact_kind_u8`. Unmapped event types carry no
+/// artifact record.
+#[must_use]
+pub fn artifact_kind_for_event(event_type: &str) -> Option<u8> {
+  match event_type {
+    "KirkCompiled" => Some(ARTIFACT_KIND_KIRK16),
+    "CueSpecCompiled" | "CueSpecValidated" | "SpecCompiled" => Some(ARTIFACT_KIND_CUE_SPEC),
+    "EnhancedBeadsGenerated" | "EnhancedBeadsValidated" | "BeadsGenerated" => {
+      Some(ARTIFACT_KIND_ENHANCED_BEADS)
+    }
+    "ReviewerPassed" | "ReviewerFailed" => Some(ARTIFACT_KIND_REVIEWER_OUTPUT),
+    _ => None,
+  }
+}
 
 const MAX_SNAPSHOT_VALUE_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_SCHEMA_VERSION: &str = "1.0.0";
@@ -417,7 +443,14 @@ fn compute_acquire(
   lock.epoch = lock.epoch.saturating_add(1);
   lock.owner_token_hash = canonical_sha256(token.as_bytes());
   lock.owner_pid = owner_pid;
-  lock.hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+  // §18A.1: hostname is diagnostic only and must never inflate the lock record
+  // past the 16 KiB keyspace cap; truncate a pathologically long HOSTNAME.
+  let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+  lock.hostname = if hostname.len() > MAX_LOCK_HOSTNAME_BYTES {
+    hostname.chars().take(MAX_LOCK_HOSTNAME_BYTES).collect()
+  } else {
+    hostname
+  };
   lock.acquired_at = now.to_rfc3339();
   lock.refreshed_at = None;
   lock.expires_at = (now + ttl).to_rfc3339();
@@ -1401,17 +1434,20 @@ impl FjallEventStore {
   ///
   /// Returns [`FjallStoreError::ArtifactValueTooLarge`] when the record exceeds
   /// the `4 MiB` cap, or a storage error on serialization/write failure.
+  #[allow(clippy::too_many_arguments)]
   pub fn write_artifact(
     &self,
     session_id: &str,
     artifact_kind: u8,
     artifact_id: &str,
     payload_hash: &str,
+    source_seq: u64,
   ) -> Result<(), FjallStoreError> {
     let stored = StoredArtifact {
       artifact_kind,
       artifact_id: artifact_id.to_string(),
       payload_hash: payload_hash.to_string(),
+      source_seq,
       schema_version: ARTIFACT_SCHEMA_VERSION.to_string(),
       created_at: Utc::now().to_rfc3339(),
     };
@@ -1769,13 +1805,16 @@ fn bd_mapping_key(session_id: &str, local_bead_id: &str) -> Vec<u8> {
   key
 }
 
-/// §18A.1 `artifacts` value: the artifact envelope plus payload hash. Keyed by
+/// §18A.1 `artifacts` value: artifact envelope plus payload hash, keyed by
 /// `[session_id_hash_16 | artifact_kind_u8 | sha256(artifact_id)[..16]]`.
+///
+/// Field `source_seq` records the sequence of the event the artifact derived from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredArtifact {
   pub artifact_kind: u8,
   pub artifact_id: String,
   pub payload_hash: String,
+  pub source_seq: u64,
   pub schema_version: String,
   pub created_at: String,
 }
@@ -2112,9 +2151,12 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
       optional_positive_int(object, "attempt_no")?;
       optional_positive_int(object, "max_attempts")?;
       optional_str(object, "schema_hash")?;
-      optional_sha256(object, "prompt_hash")?;
+      // schemas/events.cue #AiCallRequestedPayload requires both: the exact
+      // prompt digest and the §22A.2 secret-gate result travel with every
+      // pre-request audit event.
+      required_sha256(object, "prompt_hash")?;
       optional_str(object, "redaction_policy_version")?;
-      optional_enum(object, "secret_scan_result", &["pass"])?;
+      required_enum(object, "secret_scan_result", &["pass"])?;
       optional_str_array(object, "input_event_ids")?;
       optional_positive_int(object, "timeout_ms")?;
     }
@@ -2275,24 +2317,58 @@ fn optional_positive_int(
   }
 }
 
+#[must_use]
+fn is_sha256_shape(text: &str) -> bool {
+  text.strip_prefix("sha256:").is_some_and(|hex| {
+    hex.len() == 64
+      && hex
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+  })
+}
+
 fn optional_sha256(
   object: &serde_json::Map<String, serde_json::Value>,
   field: &str,
 ) -> Result<(), String> {
   match object.get(field) {
     None | Some(serde_json::Value::Null) => Ok(()),
-    Some(serde_json::Value::String(text))
-      if text.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-          && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-      }) =>
-    {
-      Ok(())
-    }
+    Some(serde_json::Value::String(text)) if is_sha256_shape(text) => Ok(()),
     Some(_) => Err(format!(
       "payload.{field} must match ^sha256:[a-f0-9]{{64}}$"
+    )),
+  }
+}
+
+fn required_sha256(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    Some(serde_json::Value::String(text)) if is_sha256_shape(text) => Ok(()),
+    None | Some(serde_json::Value::Null) => Err(format!(
+      "payload.{field} is required and must match ^sha256:[a-f0-9]{{64}}$"
+    )),
+    Some(_) => Err(format!(
+      "payload.{field} must match ^sha256:[a-f0-9]{{64}}$"
+    )),
+  }
+}
+
+fn required_enum(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+  allowed: &[&str],
+) -> Result<(), String> {
+  match object.get(field) {
+    Some(serde_json::Value::String(text)) if allowed.contains(&text.as_str()) => Ok(()),
+    None | Some(serde_json::Value::Null) => Err(format!(
+      "payload.{field} is required and must be one of: {}",
+      allowed.join(", ")
+    )),
+    Some(_) => Err(format!(
+      "payload.{field} must be one of: {}",
+      allowed.join(", ")
     )),
   }
 }
@@ -2312,40 +2388,6 @@ fn optional_enum(
   }
 }
 
-fn required_sha256(
-  object: &serde_json::Map<String, serde_json::Value>,
-  field: &str,
-) -> Result<(), String> {
-  match object.get(field) {
-    Some(serde_json::Value::String(text))
-      if text.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-          && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-      }) =>
-    {
-      Ok(())
-    }
-    Some(_) => Err(format!("payload.{field} must match ^sha256:[a-f0-9]{{64}}$")),
-    None => Err(format!("payload.{field} is required")),
-  }
-}
-
-fn required_enum(
-  object: &serde_json::Map<String, serde_json::Value>,
-  field: &str,
-  allowed: &[&str],
-) -> Result<(), String> {
-  match object.get(field) {
-    Some(serde_json::Value::String(text)) if allowed.contains(&text.as_str()) => Ok(()),
-    Some(_) => Err(format!(
-      "payload.{field} must be one of: {}",
-      allowed.join(", ")
-    )),
-    None => Err(format!("payload.{field} is required")),
-  }
-}
 
 fn optional_str_array(
   object: &serde_json::Map<String, serde_json::Value>,
@@ -2409,12 +2451,13 @@ mod tests {
   fn oversized_lock_value_is_rejected_at_write_time() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FjallEventStore::open(dir.path()).expect("open");
-    // A hostname at the 16 KiB cap pushes the serialized lock past the limit.
-    std::env::set_var("HOSTNAME", "h".repeat(MAX_LOCK_VALUE_BYTES));
+    // A session_id past the 16 KiB cap pushes the serialized lock over the limit;
+    // `session_id` is stored verbatim (only the diagnostic hostname is capped),
+    // so the oversized record trips the locks-keyspace cap at write time.
+    let big_sid = "s".repeat(MAX_LOCK_VALUE_BYTES + 256);
     let err = store
-      .acquire_session_lock("lock-cap", 4242)
+      .acquire_session_lock(&big_sid, 4242)
       .expect_err("oversized lock must be rejected");
-    std::env::remove_var("HOSTNAME");
     assert!(matches!(err, FjallStoreError::LockValueTooLarge { .. }));
   }
 
@@ -2536,7 +2579,7 @@ mod tests {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FjallEventStore::open(dir.path()).expect("open");
     store
-      .write_artifact("art-sess", 3, "artifact-1", "sha256:def")
+      .write_artifact("art-sess", 3, "artifact-1", "sha256:def", 42)
       .expect("write artifact");
     let stored = store
       .read_artifact("art-sess", 3, "artifact-1")
@@ -2545,12 +2588,110 @@ mod tests {
     assert_eq!(stored.artifact_kind, 3);
     assert_eq!(stored.artifact_id, "artifact-1");
     assert_eq!(stored.payload_hash, "sha256:def");
+    assert_eq!(stored.source_seq, 42);
     assert_eq!(stored.schema_version, ARTIFACT_SCHEMA_VERSION);
     // A different kind has no artifact under its own kind byte.
     assert!(store
       .read_artifact("art-sess", 4, "artifact-1")
       .expect("read")
       .is_none());
+  }
+
+  #[test]
+  fn artifact_kind_for_event_maps_canonical_event_types() {
+    assert_eq!(
+      artifact_kind_for_event("KirkCompiled"),
+      Some(ARTIFACT_KIND_KIRK16)
+    );
+    assert_eq!(
+      artifact_kind_for_event("CueSpecCompiled"),
+      Some(ARTIFACT_KIND_CUE_SPEC)
+    );
+    assert_eq!(
+      artifact_kind_for_event("EnhancedBeadsGenerated"),
+      Some(ARTIFACT_KIND_ENHANCED_BEADS)
+    );
+    assert_eq!(
+      artifact_kind_for_event("ReviewerPassed"),
+      Some(ARTIFACT_KIND_REVIEWER_OUTPUT)
+    );
+    assert_eq!(artifact_kind_for_event("InterviewStarted"), None);
+  }
+
+  #[test]
+  fn ai_call_requested_requires_prompt_hash_and_secret_scan_result() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    // §18A.1: schemas/events.cue #AiCallRequestedPayload requires both the
+    // prompt digest and the secret-gate result; append must reject payloads
+    // missing either.
+    let missing_prompt = EventEnvelope {
+      session_id: "ai-sess".into(),
+      seq: 1,
+      event_id: "ev-missing-prompt".into(),
+      event_type: "ai-call-requested".into(),
+      payload: serde_json::json!({"kind": "ai-call-requested", "secret_scan_result": "pass"}),
+      created_at: "2026-12-16T00:00:00Z".into(),
+      idempotency_key: "ai-missing-prompt".into(),
+      schema_version: "1.0.0".into(),
+      actor: "System".into(),
+      prev_event_hash: None,
+      event_hash: None,
+    };
+    let err = store
+      .append_event_sync_all(&missing_prompt)
+      .expect_err("missing prompt_hash must be rejected");
+    assert!(matches!(
+      err,
+      FjallStoreError::EventPayloadSchemaInvalid { seq: 1, .. }
+    ));
+    let missing_scan = EventEnvelope {
+      session_id: "ai-sess".into(),
+      seq: 1,
+      event_id: "ev-missing-scan".into(),
+      event_type: "ai-call-requested".into(),
+      payload: serde_json::json!({
+        "kind": "ai-call-requested",
+        "prompt_hash": format!("sha256:{}", "a".repeat(64)),
+      }),
+      created_at: "2026-12-16T00:00:00Z".into(),
+      idempotency_key: "ai-missing-scan".into(),
+      schema_version: "1.0.0".into(),
+      actor: "System".into(),
+      prev_event_hash: None,
+      event_hash: None,
+    };
+    let err = store
+      .append_event_sync_all(&missing_scan)
+      .expect_err("missing secret_scan_result must be rejected");
+    assert!(matches!(
+      err,
+      FjallStoreError::EventPayloadSchemaInvalid { seq: 1, .. }
+    ));
+    // The complete payload commits and round-trips through load_events.
+    let complete = EventEnvelope {
+      session_id: "ai-sess".into(),
+      seq: 1,
+      event_id: "ev-complete".into(),
+      event_type: "AiCallRequested".into(),
+      payload: serde_json::json!({
+        "kind": "ai-call-requested",
+        "prompt_hash": format!("sha256:{}", "b".repeat(64)),
+        "secret_scan_result": "pass",
+      }),
+      created_at: "2026-12-16T00:00:00Z".into(),
+      idempotency_key: "ai-complete".into(),
+      schema_version: "1.0.0".into(),
+      actor: "System".into(),
+      prev_event_hash: None,
+      event_hash: None,
+    };
+    store
+      .append_event_sync_all(&complete)
+      .expect("complete payload must commit");
+    let loaded = store.load_events("ai-sess").expect("load events");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].event_type, "AiCallRequested");
   }
 
   #[test]
@@ -3236,6 +3377,12 @@ mod tests {
           "question_kind": "normal",
           "normalized_answer_hash": format!("sha256:{}", "a".repeat(64)),
           "supported_gate_ids": [],
+        })
+      } else if *kind == "ai-call-requested" {
+        serde_json::json!({
+          "kind": "ai-call-requested",
+          "prompt_hash": format!("sha256:{}", "b".repeat(64)),
+          "secret_scan_result": "pass",
         })
       } else {
         serde_json::json!({"kind": kind})
