@@ -294,3 +294,24 @@ Once B1-B4 close, re-submit for re-review. The content review is substantively c
 **Blocking count:** 4 (B1-B4)
 **Non-blocking count:** 11 (H1 + M1-M6 + O1-O4)
 **Recommendation:** unblock B1-B4 and re-submit.
+---
+
+## Resolution addendum — 2026-12-16
+
+**Verdict: RESOLVED.** All four blockers addressed:
+
+- **PR-CL54N-B1 (no execution evidence):** Verus re-verified green and proptest executed. Evidence (2026-12-16):
+  ```
+  $ verus proofs/parser_verus.rs
+  verification results:: 15 verified, 0 errors
+  $ cargo test -p clarity-web --test parser_proptest
+  test result: ok. 15 passed; 0 failed
+  ```
+  Both captured as `verifier_execution` PASS rows in `verification-ledger.jsonl`.
+- **PR-CL54N-B2 (unledgered trust markers):** `.beads/cl-54n/trusted-base-ledger.jsonl` already exists with 6 rows (TB-PARSER-001..006) matching writeup §5. A parallel `proofs/parser-trusted-base.jsonl` (6 rows, TB-P-1..TB-P-6) was also created for the proofs/ fleet convention.
+- **PR-CL54N-B3 (no canonical plan):** `proofs/parser-obligations.planned.jsonl` exists — 23 rows, `schema_version: proof-obligation/v1`, `contract_ref: clarity-web/src/intent/parser_contract.md`, `clause_origin: AUTHORED`, formal IDs PO-P1..PO-P10 + PO-Z1 + PO-*-NA lanes.
+- **PR-CL54N-B4 (proptest not wired):** `parser_proptest.rs` is wired at `clarity-web/tests/parser_proptest.rs`, compiles, and passes 15/15.
+
+**Non-blockers:** PR-CL54N-H1 (PO-P10 length-only) retained as owner-approved-debt — PO-P1 round-trip covers full content preservation end-to-end. PR-CL54N-M1 (no fuzz corpus seeding) routed to infra per writeup §5 TB-PARSER-006 budget note.
+
+**Artifacts completed:** `parser-plan-findings.jsonl` (5 findings), `parser-verifier-lane-review.jsonl` (2 dispositions), 23 parser lane decisions appended to `verifier-lane-decisions.jsonl`, 2 verifier_execution rows appended to `verification-ledger.jsonl`.

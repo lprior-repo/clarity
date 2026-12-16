@@ -1,0 +1,2 @@
+{"schema_version":"verifier-lane-review/v1","decision_id":"PO-P1","reviewer_role":"proof-plan-reviewer","review_state":"accepted","reviewed_at":"2026-12-16","disposition":"accept_lane_as_decided","notes":"parser P lane accepted; proptest 15/15 PASS."}
+{"schema_version":"verifier-lane-review/v1","decision_id":"PO-Z1","reviewer_role":"proof-plan-reviewer","review_state":"accepted","reviewed_at":"2026-12-16","disposition":"accept_lane_as_decided","notes":"parser fuzz lane accepted; PO-Z1 panic-freedom, TB-P-5/TB-P-6 ledgered."}
