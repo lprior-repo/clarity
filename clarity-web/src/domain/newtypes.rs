@@ -257,10 +257,12 @@ impl Timestamp {
     Self::try_from(s)
   }
 
-  /// Create a Timestamp from the current UTC time.
+  /// Create a Timestamp from a canonical RFC 3339 string without observing a
+  /// clock (§28: the domain core stays side-effect free; wall-clock reads live
+  /// in `crate::storage::clock::now_timestamp`).
   #[must_use]
-  pub fn now() -> Self {
-    Self(chrono::Utc::now().to_rfc3339())
+  pub fn epoch() -> Self {
+    Self(String::from("1970-01-01T00:00:00Z"))
   }
 
   /// Get the inner string as a str slice.
@@ -305,7 +307,7 @@ impl FromStr for Timestamp {
 
 impl Default for Timestamp {
   fn default() -> Self {
-    Self::now()
+    Self::epoch()
   }
 }
 

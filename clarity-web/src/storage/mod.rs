@@ -13,6 +13,7 @@
 //! the Clarity CLI target described in `MASTER_DOC.md`. The redb modules remain
 //! legacy UI/transcript persistence until migrated or retired.
 
+pub mod clock;
 pub mod path_util;
 pub mod safe_paths;
 pub mod transcript_store;
