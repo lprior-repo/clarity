@@ -5,7 +5,7 @@ use super::{
 };
 use std::path::Path;
 
-const CMD: &'static str = "beads generate";
+const CMD: &str = "beads generate";
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
 const TASK: &str = "scenario";
 const TEST: &str = "moon run clarity-web:test";

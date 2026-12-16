@@ -149,12 +149,14 @@ async fn replay(session_id: &str, output: &Path, store_root: &Path) -> Result<()
 
 /// Resolve the source Fjall root exactly as the evidence loader does.
 fn fjall_root() -> Result<PathBuf> {
-  match env::var_os("CLARITY_FJALL_ROOT") {
-    Some(path) => Ok(PathBuf::from(path)),
-    None => dirs::data_local_dir()
-      .map(|path| path.join("clarity").join("fjall"))
-      .ok_or(Error::ReviewUnavailable),
-  }
+  env::var_os("CLARITY_FJALL_ROOT").map_or_else(
+    || {
+      dirs::data_local_dir()
+        .map(|path| path.join("clarity").join("fjall"))
+        .ok_or(Error::ReviewUnavailable)
+    },
+    |path| Ok(PathBuf::from(path)),
+  )
 }
 
 /// Recursively copy `src` into `dst` so a replay can resume against an isolated

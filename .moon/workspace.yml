@@ -15,3 +15,19 @@ vcs:
 # Define the projects in the workspace
 projects:
   clarity-web: "."
+
+telemetry: false
+experiments:
+  casOutputsCache: true
+cache:
+  unstable_sharedWorktreeCache: true
+  cas:
+    maxSize: '1gib'
+    verifyIntegrity: true
+remote:
+  host: 'grpc://127.0.0.1:9092'
+  cache:
+    instanceName: clarity
+    compression: zstd
+    verifyIntegrity: true
+    localReadOnly: false
