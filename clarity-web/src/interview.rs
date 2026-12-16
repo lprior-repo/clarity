@@ -205,11 +205,17 @@ pub fn load(
         answers_so_far += 1;
       }
       "InterviewAborted" => {
-        // The abort appends SessionLockReleased immediately after; anything else
-        // trailing the abort is invalid history.
-        if events
-          .get(index + 1..)
-          .is_some_and(|tail| tail.iter().any(|e| e.event_type != "SessionLockReleased"))
+        // The abort appends SessionLockReleased immediately after, and the
+        // projection audit may follow the lock release; anything else trailing
+        // the abort is invalid history.
+        if events.get(index + 1..).is_some_and(|tail| {
+          tail.iter().any(|e| {
+            !matches!(
+              e.event_type.as_str(),
+              "SessionLockReleased" | "JsonlProjectionWritten" | "JsonlProjectionFailed"
+            )
+          })
+        })
         {
           return Err(failure(
             cmd,
@@ -316,6 +322,24 @@ pub fn next_seq(events: &[EventEnvelope]) -> Result<u64, CliFailure> {
     .last()
     .and_then(|e| e.seq.checked_add(1))
     .ok_or_else(|| storage_failure("interview", None, "Invalid sequence".into()))
+}
+
+/// §18A.1: read the durable `projection_status` record for a session so the
+/// summary consumes the keyspace snapshot instead of always deriving
+/// `pending` from the event log. `None` when no record exists or the store
+/// cannot be opened; a corrupt record surfaces as `{"status":"unknown"}`
+/// (§18A.1 corrupt-record behavior) rather than trusting the cache.
+pub fn persisted_projection_status(cmd: &'static str, id: &str) -> Option<Value> {
+  let store = open_store(cmd, Some(id.to_string())).ok()?;
+  match store.read_projection_status(id) {
+    Ok(Some(stored)) => Some(json!({
+      "status": stored.status,
+      "last_seq": stored.last_seq,
+      "written_at": stored.written_at.or(Some(stored.updated_at)),
+    })),
+    Ok(None) => None,
+    Err(_) => Some(json!({"status": "unknown"})),
+  }
 }
 
 // The summary derives the full §6A.4 status contract (state, assessment, gates,
@@ -452,24 +476,6 @@ pub fn summary(
       QUESTIONS.len()
     ),
   })
-}
-
-/// §18A.1: read the durable `projection_status` keyspace record for one session
-/// so `summary` consumes the persisted projection outcome. Best-effort: a store
-/// open failure or a missing record yields `None` and the event-derived fallback
-/// applies; a corrupt record yields an explicit `unknown` status per the §18A.1
-/// corruption row ("mark projection unknown").
-pub fn persisted_projection_status(cmd: &'static str, id: &str) -> Option<Value> {
-  let store = open_store(cmd, Some(id.to_string())).ok()?;
-  match store.read_projection_status(id) {
-    Ok(Some(status)) => Some(json!({
-      "status": status.status,
-      "last_seq": status.last_seq,
-      "written_at": status.written_at.or(Some(status.updated_at)),
-    })),
-    Ok(None) => None,
-    Err(_) => Some(json!({"status": "unknown"})),
-  }
 }
 
 fn read_answer(cmd: &'static str, id: &str, state: &'static str) -> Result<String, CliFailure> {
@@ -693,7 +699,18 @@ pub fn abort(id: &str) -> Output {
   // Scoped so the handle drops before the reducer opens its own (§18 single-writer).
   let events = {
     let store = open_store(CMD, Some(id.into()))?;
-    load(&store, CMD, id)?
+    match load(&store, CMD, id) {
+      Ok(events) => events,
+      // §6A.2: a session with no committed history fails abort as history, not
+      // as usage: exit 7 `InvalidHistory` instead of the boundary check's exit 2
+      // `InvalidSessionId`.
+      Err(mut failure) => {
+        failure.exit_code = 7;
+        failure.error_code = "InvalidHistory";
+        failure.message = format!("Session {id:?} has no committed interview history");
+        return Err(failure);
+      }
+    }
   };
   let input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
@@ -806,6 +823,9 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
   store
     .append_batch_sync_all(&events)
     .map_err(|e| super::write_failure(CMD, &new_id, &e))?;
+  // §18 single-writer: drop the source handle so the summary's projection
+  // status read opens a fresh handle without tripping Fjall's exclusive flock.
+  drop(store);
   summary(
     CMD,
     &new_id,
@@ -1084,14 +1104,14 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
   let stripped = without_compile_artifacts(&events);
   let scores = Assessment::from_events(&stripped);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &stripped)));
-  let dbg_gates = draft_gates(&stripped, &scores, &evidence);
-  if dbg_gates.iter().any(|gate| {
-    !gate.passed
-      && matches!(
-        gate.gate_id,
-        "interview-coverage" | "hole-punching" | "straw-man" | "ears"
-      )
-  }) {
+  // MASTER_DOC line 383: the draft gate set is interview-coverage,
+  // hole-punching, and ears (antithesis/vorp only when assessed). The
+  // straw-man persona trap is a review-stage gate, not a draft blocker: a
+  // plan resume with unstructured friction answers must still complete.
+  if draft_gates(&stripped, &scores, &evidence)
+    .iter()
+    .any(|gate| !gate.passed && matches!(gate.gate_id, "interview-coverage" | "hole-punching" | "ears"))
+  {
     return Err(failure(
       cmd,
       id,
@@ -1974,7 +1994,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
 
 /// Derive the current session state from the committed prefix via the reducer's
 /// canonical event-type derivation (§8A.0 reducer-first).
-fn reducer_current_state(events: &[EventEnvelope]) -> clarity_web::reducer::SessionState {
+pub(super) fn reducer_current_state(events: &[EventEnvelope]) -> clarity_web::reducer::SessionState {
   state_bearing_head(events)
     .and_then(|e| clarity_web::reducer::SessionState::after_event(&e.event_type))
     .unwrap_or(clarity_web::reducer::SessionState::New)
@@ -2199,7 +2219,12 @@ fn reducer_gate(
     call.command,
     clarity_web::reducer::Command::SpecCompile | clarity_web::reducer::Command::Done
   );
-  let pme_already_emitted = full.iter().any(|e| e.event_type == "PmeVorpScored");
+  // §8A.2 idempotency: dedupe PME evidence so a repeated compile does not
+  // re-append. `PmeVorpScored` is conditional on a scored VORP, so key off the
+  // unconditional `PmeCdiEvidenceRecorded` marker instead.
+  let pme_already_emitted = full
+    .iter()
+    .any(|e| e.event_type == "PmeCdiEvidenceRecorded" || e.event_type == "PmeVorpScored");
   if is_compile && !pme_already_emitted {
     // §12: run the domain PME adapter over the stripped log and emit all five
     // PME evidence events from the resulting bundle. Score the STRIPPED log so
@@ -2806,6 +2831,28 @@ mod tests {
       verify_schema_manifest_at(&trusted_repo_root(), "beads generate", "sid").is_ok(),
       "repository schemas must declare every definition schemas/manifest.json requires"
     );
+  }
+
+  #[test]
+  fn summary_prefers_durable_projection_status_over_event_fallback() {
+    // §18A.1: the summary consumes the durable projection_status keyspace
+    // record when one exists; without one it falls back to the pending
+    // marker. The event-derived "written" marker is stripped by the
+    // compile-artifact filter, so durable records are the only path to
+    // "written" in the summary contract.
+    let events = vec![session_event(
+      "sid",
+      1,
+      "InterviewStarted",
+      "interview status",
+      "Interviewing",
+    )];
+    let persisted = json!({"status":"written","last_seq":7,"written_at":"2026-12-16T00:00:00Z"});
+    let out = summary("interview status", "sid", &events, Some(persisted.clone())).unwrap();
+    assert_eq!(out.data["projection_status"], persisted);
+
+    let out = summary("interview status", "sid", &events, None).unwrap();
+    assert_eq!(out.data["projection_status"]["status"], "pending");
   }
 
   #[test]

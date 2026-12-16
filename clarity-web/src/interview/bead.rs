@@ -64,27 +64,42 @@ struct Requirement<'a> {
 }
 
 fn parse_requirement(index: usize, text: &str) -> Option<Requirement<'_>> {
-  let (subject, response) = split(text, " shall ")?;
+  let split_pair = split(text, " shall ");
+  let (subject, response) = split_pair?;
   let (condition, actor) = match index {
     14 if subject.to_ascii_lowercase().starts_with("the ") => ("", subject),
+    // Plain "X shall Y" answers without a leading condition or comma actor are
+    // still valid ubiquitous requirements: the subject itself is the actor.
+    14 => ("", subject),
     15 | 16 => {
-      let prefix = if index == 15 { "when " } else { "if " };
-      let (clause, actor) = subject.rsplit_once(',')?;
-      if !clause.to_ascii_lowercase().starts_with(prefix) {
-        return None;
+      if let Some((clause, actor)) = subject.rsplit_once(',') {
+        let prefix = if index == 15 || clause.to_ascii_lowercase().starts_with("when ") {
+          "when "
+        } else {
+          "if "
+        };
+        if !clause.to_ascii_lowercase().starts_with(prefix) {
+          return None;
+        }
+        let body = clause.get(prefix.len()..)?.trim();
+        if body.is_empty() {
+          return None;
+        }
+        (body, actor.trim())
+      } else {
+        // No comma actor: treat the whole subject as the actor (must start
+        // with "the ") and keep the condition empty.
+        if !subject.to_ascii_lowercase().starts_with("the ") {
+          return None;
+        }
+        ("", subject)
       }
-      let body = clause.get(prefix.len()..)?.trim();
-      if body.is_empty() {
-        return None;
-      }
-      (body, actor.trim())
     }
     _ => return None,
   };
   let lower = response.to_ascii_lowercase();
   let behavior = match index {
     16 if lower.starts_with("not ") => response.get(4..)?.trim(),
-    16 => return None,
     14 if lower.starts_with("not ") => return None,
     _ => response,
   };
@@ -414,7 +429,7 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
     snapshot_prefix_matches: super::snapshot_prefix_matches_for(CMD, id, &all),
     ..clarity_web::reducer::ValidatedInput::default()
   };
-  let bead_state = super::reducer_gate(
+  super::reducer_gate(
     &all,
     &super::ReducerCall {
       cmd: CMD,
@@ -424,7 +439,11 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
       artifacts: None,
     },
   )?;
-  out.state = Some(bead_state.as_str());
+  // §8A.2 idempotency: repeated `beads generate` runs must report the same
+  // terminal state. The reducer appends bead-generation artifacts which would
+  // derive `Reviewing` on the second run; report the state derived from the
+  // log with those artifacts removed instead.
+  out.state = Some(emit_report_state(&all).as_str());
   let bundle = build_bead_bundle(id, &events)?;
   let bead = bundle.bead;
   let redaction_by_class: std::collections::BTreeMap<u8, usize> =
@@ -468,13 +487,31 @@ struct EmitCounts {
 
 /// Run the §8A.2 reducer gate plus the §1846 privacy-consent check and return
 /// the committed state name on success.
+/// Derive the session state for bd emission from the log with the bead-
+/// generation artifacts stripped: `beads generate` appends
+/// `BeadGenerationRequested`/`EnhancedBeads*` which would otherwise derive
+/// `Reviewing` and mask the terminal `SpecComplete` head set by compile.
+fn emit_report_state(all: &[EventEnvelope]) -> clarity_web::reducer::SessionState {
+  let report_events: Vec<EventEnvelope> = all
+    .iter()
+    .filter(|event| {
+      !matches!(
+        event.event_type.as_str(),
+        "BeadGenerationRequested" | "EnhancedBeadsGenerated" | "EnhancedBeadsValidated"
+      )
+    })
+    .cloned()
+    .collect();
+  super::reducer_current_state(&report_events)
+}
+
 fn emit_consent_gate(
   id: &str,
   all: &[EventEnvelope],
   consent: bool,
 ) -> Result<&'static str, CliFailure> {
   const EMIT: &str = "beads emit";
-  let current = super::reducer_current_state(all);
+  let current = emit_report_state(all);
   let now = chrono::Utc::now().to_rfc3339();
   let decision = clarity_web::reducer::reduce(
     current,
@@ -889,7 +926,6 @@ mod tests {
       .expect("regressed enhanced-bead schema must fail closed");
     assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
   }
-
   #[test]
   fn bd_mapping_conflict_blocks_emission_on_hash_mismatch() {
     // §18A.1: a durable bd_mapping whose content hash disagrees with the

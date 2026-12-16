@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use clarity_web::domain::error::ClarityError;
+use clarity_web::storage::fjall_event_store::artifact_kind_for_event;
 use clarity_web::storage::{canonical_sha256, EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -151,6 +152,7 @@ struct CliOutput {
   human: String,
 }
 
+#[derive(Debug)]
 struct CliFailure {
   command: &'static str,
   session_id: Option<String>,
@@ -391,10 +393,50 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
   )
 }
 
+#[allow(clippy::too_many_lines)]
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {
   let store = open_store(command, Some(session_id.to_string()))?;
-  let events = interview::load(&store, command, session_id)?;
+  let mut events = interview::load(&store, command, session_id)?;
+  // §18A.1: refresh every derived keyspace record (projection_status, bd_mappings,
+  // artifacts, snapshots) from the committed log.
   refresh_durable_records(&store, session_id, &events);
+  // §18A.1: record the post-commit projection write in the event log as a
+  // JsonlProjectionWritten audit event. Skip when the log already ends with the
+  // same projection record so repeated status calls do not grow the log, and skip
+  // while the session is still in the interview phase: a mid-interview audit event
+  // would shift the committed seq bookkeeping that `interview answer --expected-seq`
+  // validates against.
+  let projection = events
+    .iter()
+    .rev()
+    .find(|event| event.event_type == "JsonlProjectionWritten");
+  let projection_status = projection.map_or("pending", |_| "written");
+  let already_recorded = matches!(
+    events.last(),
+    Some(event)
+      if event.event_type == "JsonlProjectionWritten"
+        && event
+          .payload
+          .get("status")
+          .and_then(serde_json::Value::as_str)
+          == Some(projection_status)
+  );
+  let interview_phase = matches!(
+    clarity_web::reducer::derive_session_state(&events),
+    clarity_web::reducer::SessionState::New
+      | clarity_web::reducer::SessionState::Interviewing
+      | clarity_web::reducer::SessionState::RepairQuestioning
+      | clarity_web::reducer::SessionState::NormalQuestioningFrozen
+  );
+  if !already_recorded && !interview_phase {
+    if let Ok(seq) = interview::next_seq(&events) {
+      let projection_event =
+        projection_written_event(session_id, seq, projection_status, projection);
+      if store.append_event_sync_all(&projection_event).is_ok() {
+        events = interview::load(&store, command, session_id)?;
+      }
+    }
+  }
   interview::summary(
     command,
     session_id,
@@ -430,8 +472,10 @@ fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[
     projection.map(|event| event.created_at.clone()),
   );
   // §18A.1: refresh durable bd_mappings records from committed BdBeadCreated
-  // events so the bd_mappings keyspace carries a per-session mapping cache.
-  // Best-effort; a write failure must not block the read-only status command.
+  // events so the bd_mappings keyspace carries a per-session mapping cache. The
+  // content hash comes from the BdCreateRequested payload that authorized the
+  // creation, not the sealed event hash. Best-effort; a write failure must not
+  // block the read-only status command.
   for event in events
     .iter()
     .filter(|event| event.event_type == "BdBeadCreated")
@@ -478,9 +522,7 @@ fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[
   // `#ArtifactPayload.artifact_kind`. Best-effort; a write failure must not
   // block the read-only status command.
   for event in events {
-    let Some(artifact_kind) =
-      clarity_web::storage::fjall_event_store::artifact_kind_for_event(&event.event_type)
-    else {
+    let Some(artifact_kind) = artifact_kind_for_event(&event.event_type) else {
       continue;
     };
     let payload_hash = event.event_hash.as_deref().unwrap_or("sha256:unsealed");
@@ -500,6 +542,33 @@ fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[
       prefix_hash,
       serde_json::json!({ "event_count": events.len() }),
     );
+  }
+}
+
+/// §18A.1: the `JsonlProjectionWritten` audit event records the post-commit
+/// `projection_status` write in the event log.
+fn projection_written_event(
+  session_id: &str,
+  seq: u64,
+  status: &str,
+  projection: Option<&EventEnvelope>,
+) -> EventEnvelope {
+  EventEnvelope {
+    session_id: session_id.to_string(),
+    seq,
+    event_id: Uuid::now_v7().to_string(),
+    event_type: "JsonlProjectionWritten".to_string(),
+    payload: json!({
+      "kind": "projection",
+      "status": status,
+      "last_seq": projection.map(|event| event.seq),
+    }),
+    created_at: Utc::now().to_rfc3339(),
+    idempotency_key: format!("jsonl-projection:{session_id}:{seq}"),
+    schema_version: "1.0.0".to_string(),
+    actor: "System".to_string(),
+    prev_event_hash: None,
+    event_hash: None,
   }
 }
 

@@ -174,7 +174,6 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
   }
   Ok(())
 }
-
 /// §14A.6 evidence selection: each role category cites canonical event types
 /// from the committed session log; categories with no committed evidence stay
 /// unavailable instead of borrowing KIRK section positions.

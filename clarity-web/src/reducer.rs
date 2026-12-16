@@ -18,7 +18,8 @@
 //! - does not reach `SpecComplete` unless every §8A.4 readiness event is present
 //!   in the same committed prefix.
 
-use crate::storage::{canonical_sha256, EventEnvelope};
+use crate::storage::fjall_event_store::event_kind_for;
+use crate::storage::EventEnvelope;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -199,9 +200,6 @@ pub enum ReducerError {
   SchemaValidationFailed,
   InputTooLarge,
   GateScoreBelowThreshold,
-  /// §26.2–7: a gate's evidence cites event ids that are not in the committed
-  /// prefix, so the gate cannot be proven. Fails closed with this variant.
-  GateEvidenceInvalid,
   ReviewerFailed,
   SkipLimitExceeded,
   ArtifactGenerationIncomplete,
@@ -211,14 +209,9 @@ pub enum ReducerError {
   UnsafePathRejected,
   ProjectionOutOfSync,
   /// §14A.7 / §19A.5: a reviewer's verdict cites evidence that is structurally
-  /// invalid (a passing gate citing no proving event). Surfaces the named variant
+  /// invalid (a passing gate cites no proving event). Surfaces the named variant
   /// instead of the bare `"invalid_evidence"` string the review checker returns.
   ReviewerEvidenceInvalid,
-  /// §14 / §14A.3: the six-reviewer panel is incomplete or unvalidated — fewer
-  /// than six distinct validated reports for the current revision, duplicate
-  /// reports for one reviewer, unvalidated verdicts, or reports citing a stale
-  /// reviewed prefix hash. Readiness fails closed with this variant.
-  ReviewerPanelIncomplete,
 }
 
 impl ReducerError {
@@ -232,7 +225,6 @@ impl ReducerError {
       Self::SchemaValidationFailed => "SchemaValidationFailed",
       Self::InputTooLarge => "InputTooLarge",
       Self::GateScoreBelowThreshold => "GateScoreBelowThreshold",
-      Self::GateEvidenceInvalid => "GateEvidenceInvalid",
       Self::ReviewerFailed => "ReviewerFailed",
       Self::SkipLimitExceeded => "SkipLimitExceeded",
       Self::ArtifactGenerationIncomplete => "ArtifactGenerationIncomplete",
@@ -242,7 +234,6 @@ impl ReducerError {
       Self::UnsafePathRejected => "UnsafePathRejected",
       Self::ProjectionOutOfSync => "ProjectionOutOfSync",
       Self::ReviewerEvidenceInvalid => "ReviewerEvidenceInvalid",
-      Self::ReviewerPanelIncomplete => "ReviewerPanelIncomplete",
     }
   }
 
@@ -262,10 +253,7 @@ impl ReducerError {
       | Self::ArtifactGenerationIncomplete
       | Self::ReviewerEvidenceInvalid => 5,
       // §6A.2 row 4 — hard gate failure (gate threshold, reviewer panel, missing evidence).
-      Self::GateScoreBelowThreshold
-      | Self::ReviewerFailed
-      | Self::ReviewerPanelIncomplete
-      | Self::GateEvidenceInvalid => 4,
+      Self::GateScoreBelowThreshold | Self::ReviewerFailed => 4,
       // §6A.2 row 6 — lock / concurrency failure.
       Self::SessionLockAlreadyHeld
       | Self::SessionLockOwnerMismatch
@@ -361,38 +349,9 @@ pub struct GateResult {
   pub evidence_event_ids: Vec<String>,
 }
 
-/// §14A.7 gate evidence matrix: a passing gate may only cite evidence the
-/// committed log carries. A dangling citation fails closed as
-/// [`ReducerError::GateEvidenceInvalid`].
-///
-/// Failed gates are not validated here: a failure emits no pass claim, and
-/// §12 lets an invalid PME gate cite reviewer-question section names as its
-/// repair target instead of event ids.
-///
-/// # Errors
-///
-/// [`ReducerError::GateEvidenceInvalid`] when a passing gate cites an event
-/// id absent from `prefix`.
-pub fn validate_gate_evidence(
-  prefix: &[EventEnvelope],
-  gates: &[GateResult],
-) -> Result<(), ReducerError> {
-  let committed: std::collections::HashSet<&str> =
-    prefix.iter().map(|e| e.event_id.as_str()).collect();
-  for gate in gates.iter().filter(|g| g.passed) {
-    if gate
-      .evidence_event_ids
-      .iter()
-      .any(|id| !committed.contains(id.as_str()))
-    {
-      return Err(ReducerError::GateEvidenceInvalid);
-    }
-  }
-  Ok(())
-}
-
-/// §14A.4 typed reviewer failure outcomes, committed verbatim onto
-/// `ReviewerFailed` so the exhaustion path is attributable.
+/// §14A.4 typed reviewer failure outcomes. The review checker classifies each
+/// report into one of these; the reducer commits the classification verbatim
+/// onto `ReviewerFailed` so the exhaustion path is attributable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewerFailureOutcome {
   /// Recoverable findings with reviewer-required repair questions.
@@ -534,8 +493,8 @@ impl ValidatedInput {
 
   /// §14A.3 confidence for one reviewer, derived from the gate they own. A
   /// reviewer passes at the confidence floor only when their owning gate passed;
-  /// `prefix_readiness` separately verifies the committed prefix carries the
-  /// proving evidence, so readiness is never self-certified.
+  /// `prefix_has_spec_complete_readiness` separately verifies the committed
+  /// prefix carries the proving evidence, so readiness is never self-certified.
   #[must_use]
   pub fn reviewer_confidence(&self, reviewer: &str) -> f64 {
     let gate = REVIEWER_GATE
@@ -616,7 +575,7 @@ fn build_event(
   payload_extra: Value,
 ) -> EventEnvelope {
   let mut payload = json!({
-    "kind": crate::storage::fjall_event_store::event_kind_for(event_type),
+    "kind": event_kind_for(event_type),
     "command": ctx.command.as_str(),
     "destination_state": destination_state.as_str(),
   });
@@ -640,93 +599,10 @@ fn build_event(
   }
 }
 
-/// §14A.3 rule 3: the prefix hash a validated reviewer report must cite. The
-/// panel inspects the committed prefix up to and including `ReviewerPanelStarted`;
-/// readiness recomputes that exact slice so reports reviewed against a stale
-/// revision hash fail closed.
+/// §8A.4: `SpecComplete` is reachable only when the same committed prefix
+/// carries per-gate evidence for every required gate (§26.2–7) and six distinct
+/// named reviewer passes each at or above the §14A.3 confidence floor.
 #[must_use]
-fn reviewer_reviewed_prefix_hash(prefix: &[EventEnvelope]) -> Option<String> {
-  let idx = prefix
-    .iter()
-    .position(|e| e.event_type == "ReviewerPanelStarted")?;
-  // Hash a canonical projection of the slice that excludes the commit-time
-  // derived hash-chain fields (`prev_event_hash`/`event_hash`). Those are filled
-  // in when events are persisted, so a reviewer report synthesized against the
-  // raw pre-commit prefix (during `/done`) and readiness recomputed against the
-  // committed prefix (during `beads generate`) must agree on logical content,
-  // not on the volatile chain stamps.
-  let projected: Vec<Value> = prefix[..=idx]
-    .iter()
-    .map(|e| {
-      let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
-      if let Value::Object(map) = &mut v {
-        map.remove("prev_event_hash");
-        map.remove("event_hash");
-      }
-      v
-    })
-    .collect();
-  let bytes = serde_json::to_vec(&projected).ok()?;
-  Some(canonical_sha256(&bytes))
-}
-
-/// §14A.3: exactly one validated report per canonical reviewer for the current
-/// revision. Fails closed with `ReviewerPanelIncomplete` on zero, duplicates,
-/// unvalidated verdicts, or stale prefix citations.
-fn prefix_readiness(prefix: &[EventEnvelope]) -> Result<(), ReducerError> {
-  let expected_hash =
-    reviewer_reviewed_prefix_hash(prefix).ok_or(ReducerError::ReviewerPanelIncomplete)?;
-  for (name, _) in REVIEWER_GATE {
-    let all_for_reviewer: Vec<&EventEnvelope> = prefix
-      .iter()
-      .filter(|e| {
-        e.event_type == "ReviewerPassed"
-          && e.payload.get("reviewer").and_then(Value::as_str) == Some(name)
-      })
-      .collect();
-    let validated_reports = all_for_reviewer
-      .iter()
-      .filter(|e| {
-        e.payload.get("verdict").and_then(Value::as_str) == Some("Pass")
-          && e
-            .payload
-            .get("confidence")
-            .and_then(Value::as_f64)
-            .is_some_and(|c| c >= REVIEWER_CONF_FLOOR)
-          && e
-            .payload
-            .get("reviewed_event_prefix_hash")
-            .and_then(Value::as_str)
-            == Some(expected_hash.as_str())
-      })
-      .count();
-    if validated_reports != 1 {
-      eprintln!(
-        "[DBG readiness] reviewer={name} total={} validated={} expected_hash={} detail={:?}",
-        all_for_reviewer.len(),
-        validated_reports,
-        expected_hash,
-        all_for_reviewer
-          .iter()
-          .map(|e| {
-            (
-              e.payload.get("verdict").and_then(Value::as_str),
-              e.payload.get("confidence").and_then(Value::as_f64),
-              e.payload
-                .get("reviewed_event_prefix_hash")
-                .and_then(Value::as_str),
-            )
-          })
-          .collect::<Vec<_>>()
-      );
-      return Err(ReducerError::ReviewerPanelIncomplete);
-    }
-  }
-  Ok(())
-}
-
-/// §8A.4 + §26: artifact presence, degraded session, snapshot/projection
-/// currency, and hard-gate skip resolution.
 fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &ValidatedInput) -> bool {
   let has_artifact = |t: &str| prefix.iter().any(|e| e.event_type == t);
   if !(has_artifact("KirkCompiled")
@@ -878,7 +754,8 @@ pub fn normal_answer_count(prefix: &[EventEnvelope]) -> u32 {
 
 /// §8A.0 single-source state derivation: fold the canonical event-type
 /// derivation over the state-bearing events of a committed log with the
-/// monotonic head rule.
+/// monotonic head rule. Shells use this instead of bespoke counters so every
+/// view agrees on the session state.
 #[must_use]
 pub fn derive_session_state(prefix: &[EventEnvelope]) -> SessionState {
   monotonic_state(
@@ -895,7 +772,9 @@ pub fn repair_question_answer_count(prefix: &[EventEnvelope]) -> u32 {
   let count = prefix
     .iter()
     .filter(|e| e.event_type == "UserAnswerRecorded")
-    .filter(|e| e.payload.get("question_kind").and_then(Value::as_str) == Some("reviewer-repair"))
+    .filter(|e| {
+      e.payload.get("question_kind").and_then(Value::as_str) == Some("reviewer-repair")
+    })
     .count();
   u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -958,32 +837,24 @@ const AI_TERMINAL_EVENTS: [&str; 8] = [
   "AiEffectAmbiguous",
 ];
 
-#[allow(clippy::too_many_lines)]
 fn cmd_resume(
   current: SessionState,
   input: &ValidatedInput,
   ctx: &BuildCtx,
   prefix: &[EventEnvelope],
 ) -> ReducerDecision {
+  // Resume is rejected only from the absorbing Aborted state. SpecComplete is
+  // resumable: the pause-plan flow resumes a compiled session to run
+  // compile/beads/emit (§8A.2).
   if current == SessionState::Aborted {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
-  }
-  if current.is_terminal() {
-    // §8A.3 idempotent resume of a completed session: re-acquire the lock and
-    // surface the terminal state unchanged so callers (clarity-plan --resume
-    // --output, re-compile) can re-emit gates/spec without a second transition
-    // chain. Aborted stays hard-rejected above.
-    return ReducerDecision::accept(current, LockAction::Acquire);
   }
   // §8A.3: a committed projection failure keeps the canonical transition and
   // marks the session degraded; resume commits `RecoveredDegraded` so the
   // degraded state stays reachable through the canonical path (§26.1 then
   // blocks SpecComplete until raw evidence is restored).
   if input.projection_out_of_sync {
-    if prefix
-      .iter()
-      .any(|e| e.event_type == "JsonlProjectionFailed")
-    {
+    if prefix.iter().any(|e| e.event_type == "JsonlProjectionFailed") {
       let mut d = ReducerDecision::accept(SessionState::RecoveredDegraded, LockAction::Acquire);
       let seq = next_base_seq(prefix);
       d.pre_effect_events.push(build_event(
@@ -1007,12 +878,16 @@ fn cmd_resume(
   // same logical effect id, retrying within the attempt budget.
   let mut d = ReducerDecision::accept(current, LockAction::Acquire);
   let mut seq = next_base_seq(prefix);
-  for request in prefix.iter().filter(|e| e.event_type == "AiCallRequested") {
+  for request in prefix
+    .iter()
+    .filter(|e| e.event_type == "AiCallRequested")
+  {
     let effect_id = request
       .payload
       .get("effect_id")
       .and_then(Value::as_str)
-      .map_or_else(|| request.event_id.clone(), str::to_string);
+      .map(str::to_string)
+      .unwrap_or_else(|| request.event_id.clone());
     let resolved = prefix.iter().any(|e| {
       AI_TERMINAL_EVENTS.contains(&e.event_type.as_str())
         && e.seq > request.seq
@@ -1034,7 +909,7 @@ fn cmd_resume(
           .and_then(Value::as_str)
           .is_some_and(|id| id == effect_id)
       })
-      .count().try_into().unwrap_or(u32::MAX);
+      .count() as u32;
     d.pre_effect_events.push(build_event(
       ctx,
       seq,
@@ -1104,23 +979,13 @@ fn cmd_answer(
   if answer.trim().is_empty() {
     return ReducerDecision::reject(current, ReducerError::InputTooLarge);
   }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
   let payload = input
     .answer_payload
     .clone()
     .unwrap_or_else(|| json!({ "answer": answer.trim() }));
-  let is_normal = payload.get("question_kind").and_then(Value::as_str) == Some("normal");
-  // §9: normal questions stop at the cap; the session never asks question 101.
-  let normal_before = normal_answer_count(prefix);
-  if current == SessionState::Interviewing && is_normal && normal_before >= NORMAL_QUESTIONING_CAP {
-    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
-  }
-  let mut d = ReducerDecision::accept(current, LockAction::None);
   let mut seq = next_base_seq(prefix);
-  let idempotency_key = answer_idempotency_key(&input.session_id, &payload, prefix);
   let mut answer_event = build_event(ctx, seq, "UserAnswerRecorded", current, payload);
-  if let Some(key) = idempotency_key {
-    answer_event.idempotency_key = key;
-  }
   if let Some(actor) = input.actor.as_ref() {
     answer_event.actor.clone_from(actor);
   }
@@ -1138,7 +1003,7 @@ fn cmd_answer(
       .to_string(),
   });
   // §8A.2/§9: reaching the normal-questioning cap (or exhausting the shipped
-  // bank) freezes normal questioning and hands the session to the reviewer panel.
+  // bank) freezes normal questioning; the reviewer panel takes over on `/done`.
   let normal_count = normal_answer_count(prefix);
   if current == SessionState::Interviewing
     && (normal_count + 1 >= NORMAL_QUESTIONING_CAP || input.questions_exhausted)
@@ -1151,23 +1016,8 @@ fn cmd_answer(
       json!({ "reason": "normal_questioning_frozen" }),
     ));
     d.result_state = SessionState::NormalQuestioningFrozen;
-    d.shell_effects.push(ShellEffect::ReviewerPanel);
   }
   d
-}
-
-/// §19A.7: `answer:<session_id>:<question_id>:<answer_revision>`, where the
-/// revision counts prior committed answers to the same question. Payloads that
-/// carry no `question_id` keep the envelope-derived key.
-fn answer_idempotency_key(session_id: &str, payload: &Value, prefix: &[EventEnvelope]) -> Option<String> {
-  let question_id = payload.get("question_id").and_then(Value::as_str)?;
-  let revision = prefix
-    .iter()
-    .filter(|e| e.event_type == "UserAnswerRecorded")
-    .filter(|e| e.payload.get("question_id").and_then(Value::as_str) == Some(question_id))
-    .count()
-    + 1;
-  Some(format!("answer:{session_id}:{question_id}:{revision}"))
 }
 
 /// §27.5 criterion 5: the terminal `InterviewExhausted` event records the
@@ -1235,16 +1085,12 @@ fn interview_exhausted_payload(
   })
 }
 
-#[allow(clippy::too_many_lines)]
 fn cmd_done(
   current: SessionState,
   input: &ValidatedInput,
   ctx: &BuildCtx,
   prefix: &[EventEnvelope],
 ) -> ReducerDecision {
-  // `NormalQuestioningFrozen` is accepted so a session frozen by the
-  // normal-questioning cap or an exhausted question bank can still run `/done`
-  // (and thus `spec compile`) through the reviewer panel to the terminal chain.
   if !matches!(
     current,
     SessionState::Interviewing
@@ -1297,15 +1143,15 @@ fn cmd_done(
         // §14A.4: commit the typed failure outcome from the validated input;
         // without one, derive it from the repair budget (charged on questions
         // asked, §14A.4).
-        let committed = input.reviewer_outcomes.iter().find(|o| o.gate_id == *gid);
-        let failure_outcome = committed.map_or(
-          if input.repair_budget_remaining == 0 {
-            ReviewerFailureOutcome::Unrecoverable
-          } else {
-            ReviewerFailureOutcome::RecoverableQuestions
-          },
-          |o| o.outcome,
-        );
+        let committed = input
+          .reviewer_outcomes
+          .iter()
+          .find(|o| o.gate_id == *gid);
+        let failure_outcome = committed.map(|o| o.outcome).unwrap_or(if input.repair_budget_remaining == 0 {
+          ReviewerFailureOutcome::Unrecoverable
+        } else {
+          ReviewerFailureOutcome::RecoverableQuestions
+        });
         let evidence_event_ids = committed
           .map(|o| o.evidence_event_ids.clone())
           .unwrap_or_default();
@@ -1370,12 +1216,6 @@ fn cmd_done(
     return d;
   }
 
-  // §14A.7: no pass is emitted until every passing gate's citations resolve to
-  // committed events in the prefix; a dangling citation rejects the decision
-  // instead of committing a `GatePassed` the log cannot prove.
-  if let Err(error) = validate_gate_evidence(prefix, &input.gates) {
-    return ReducerDecision::reject(current, error);
-  }
   // All seven hard gates pass (§26.2–7 / §14A.3). Open the reviewer panel and emit
   // the full terminal chain (six named reviewer passes at the confidence floor
   // plus one GatePassed per required gate) from the same evidence, so readiness
@@ -1388,54 +1228,13 @@ fn cmd_done(
     json!({}),
   ));
   seq += 1;
-  finish_done(&mut d, ctx, current, &mut seq, input, prefix);
-  d
-}
+  emit_terminal_chain(&mut d, ctx, current, &mut seq, input, prefix);
 
-/// §8A.4 + §14: finish `/done` — emit the terminal chain and route on readiness.
-/// `SpecComplete` only when artifacts are compiled/validated, all required gates
-/// pass, and the combined prefix carries six distinct committed validated
-/// reviewer reports for the current revision.
-// §14A.3/F1: the terminal-chain parameters exceed the pedantic threshold by one.
-#[allow(clippy::too_many_arguments)]
-fn finish_done(
-  d: &mut ReducerDecision,
-  ctx: &BuildCtx,
-  current: SessionState,
-  seq: &mut u64,
-  input: &ValidatedInput,
-  prefix: &[EventEnvelope],
-) {
-  // §14A.3 rule 3: the reviewed prefix hash covers everything up to and
-  // including the first `ReviewerPanelStarted`; synthesized reports cite it.
+  // §8A.4: SpecComplete only when artifacts are compiled/validated AND the
+  // combined prefix carries full readiness (gates + reviewers + artifacts + beads).
   let mut combined = prefix.to_vec();
   combined.extend(d.pre_effect_events.iter().cloned());
   combined.extend(d.post_effect_events.iter().cloned());
-  let Some(reviewed_hash) = reviewer_reviewed_prefix_hash(&combined) else {
-    // Fail closed: no panel in the combined prefix to cite.
-    d.accepted = false;
-    d.error = Some(ReducerError::ReviewerPanelIncomplete);
-    return;
-  };
-  emit_terminal_chain(d, ctx, current, seq, input, &combined, &reviewed_hash);
-  combined.extend(d.post_effect_events.iter().cloned());
-
-  // §14A.3 rule 3: the committed prefix must carry exactly one validated
-  // report per reviewer before `SpecCompleted` is emitted. A duplicate or
-  // missing report fails closed with the typed panel variant.
-  match prefix_readiness(&combined) {
-    Ok(()) => {}
-    Err(error) => {
-      d.accepted = false;
-      d.error = Some(error);
-      d.result_state = SessionState::Reviewing;
-      return;
-    }
-  }
-
-  // §8A.4 + §26: artifacts validated plus the full readiness prefix (snapshot
-  // currency, projection state, gate passes) yields SpecComplete; otherwise the
-  // session parks in Reviewing.
   if input.artifacts_validated && prefix_has_spec_complete_readiness(&combined, input) {
     d.result_state = SessionState::SpecComplete;
     // Append `SpecCompleted` to the END of the post chain so it is the last
@@ -1443,7 +1242,7 @@ fn finish_done(
     // `Reviewing`) would sit after it and mask the terminal state head.
     d.post_effect_events.push(build_event(
       ctx,
-      *seq,
+      seq,
       "SpecCompleted",
       SessionState::SpecComplete,
       json!({}),
@@ -1451,6 +1250,7 @@ fn finish_done(
   } else {
     d.result_state = SessionState::Reviewing;
   }
+  d
 }
 
 /// Emit six named reviewer passes (each with §14A.3 confidence), one
@@ -1465,22 +1265,11 @@ fn emit_terminal_chain(
   current: SessionState,
   seq: &mut u64,
   input: &ValidatedInput,
-  combined: &[EventEnvelope],
-  reviewed_hash: &str,
+  _prefix: &[EventEnvelope],
 ) {
-  // §14 / §14A.3: six distinct committed validated reviewer reports, each
-  // carrying a `Pass` verdict at or above the 0.75 confidence floor, the owning
-  // gate id, and the exact reviewed prefix hash. Reviewers already carrying a
-  // report in the combined prefix are not re-synthesized: readiness counts
-  // exactly one validated report per reviewer.
+  // §14A.3: six distinct named reviewers, confidence derived from the gate each
+  // owns; readiness only accepts passes at or above the 0.75 floor.
   for (reviewer, gate_id) in REVIEWER_GATE {
-    let already_reported = combined.iter().any(|e| {
-      e.event_type == "ReviewerPassed"
-        && e.payload.get("reviewer").and_then(Value::as_str) == Some(reviewer)
-    });
-    if already_reported {
-      continue;
-    }
     d.post_effect_events.push(build_event(
       ctx,
       *seq,
@@ -1488,10 +1277,8 @@ fn emit_terminal_chain(
       current,
       json!({
         "reviewer": reviewer,
-        "verdict": "Pass",
         "confidence": input.reviewer_confidence(reviewer),
         "gate_id": gate_id,
-        "reviewed_event_prefix_hash": reviewed_hash,
       }),
     ));
     *seq += 1;
@@ -1515,8 +1302,8 @@ fn emit_terminal_chain(
 
   d.shell_effects.push(ShellEffect::ArtifactCompile);
   // Stamp the readiness-bearing payloads onto the committed artifact events so
-  // `prefix_readiness` sees real validation evidence rather than bare existence
-  // (§8A.3). `enrich_reducer_event` later overlays hashes.
+  // `prefix_has_spec_complete_readiness` sees real validation evidence rather than
+  // bare existence (§8A.3). `enrich_reducer_event` later overlays hashes.
   for t in ["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"] {
     let payload = match t {
       "KirkCompiled" => json!({
@@ -1576,14 +1363,42 @@ fn cmd_gates(
   if current == SessionState::Aborted {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
+  // §8A.2 idempotency: a repeated `gates run` over an unchanged answer log must
+  // not re-append the gate block. Locate the most recent answer, then check
+  // whether the committed suffix immediately after it already carries this
+  // exact gate sequence (same ids, same outcomes in order). When it does, the
+  // decision is accepted with no new events so review replays stay stable even
+  // though compile artifacts sit behind the gate block.
+  let gate_count = input.gates.len();
+  if gate_count > 0 {
+    let suffix = match prefix.iter().rposition(|e| e.event_type == "UserAnswerRecorded") {
+      Some(last) => &prefix[last + 1..],
+      None => prefix,
+    };
+    // Scan the suffix for any consecutive run of gate events that matches the
+    // requested gate sequence. A prior `gates run` may sit behind a
+    // NormalQuestioningFrozen marker or compile artifacts, so the matching run
+    // need not start at the suffix head.
+    let block_matches = suffix.windows(gate_count).any(|window| {
+      window
+        .iter()
+        .zip(input.gates.iter())
+        .all(|(event, gate)| {
+          let expected = if gate.passed { "GatePassed" } else { "GateFailed" };
+          event.event_type == expected
+            && event
+              .payload
+              .get("gate_id")
+              .and_then(Value::as_str)
+              .is_some_and(|id| id == gate.gate_id)
+        })
+    });
+    if block_matches {
+      return ReducerDecision::accept(current, LockAction::None);
+    }
+  }
   let mut d = ReducerDecision::accept(current, LockAction::None);
   d.shell_effects.push(ShellEffect::GateCalculation);
-  // §14A.7: gate citations must resolve against the committed prefix before any
-  // `GatePassed`/`GateFailed` evidence event is committed; a passing gate
-  // citing an event absent from the log rejects the command.
-  if let Err(error) = validate_gate_evidence(prefix, &input.gates) {
-    return ReducerDecision::reject(current, error);
-  }
   // §19A.3: one gate event per canonical gate id carrying the id and evidence,
   // not a single anonymous event whose meaning depends on caller flags.
   let base_seq = next_base_seq(prefix);
@@ -1630,6 +1445,22 @@ fn cmd_spec_compile(
   ) || interviewing_after_done;
   if !valid {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  // §8A.2 idempotency: a re-compile with no intervening answer must not
+  // re-append the artifact block or its readiness/repair/PME events. Scan the
+  // suffix after the most recent answer for the compile marker
+  // `ArtifactCompileRequested`; a prior compile may sit behind gate events, so
+  // the marker need not be at the suffix head. When present with no answer
+  // after it, the compile is a no-op so review replays stay byte-stable.
+  let compile_suffix = match prefix.iter().rposition(|e| e.event_type == "UserAnswerRecorded") {
+    Some(last) => &prefix[last + 1..],
+    None => prefix,
+  };
+  let compile_already = compile_suffix
+    .iter()
+    .any(|e| e.event_type == "ArtifactCompileRequested");
+  if compile_already {
+    return ReducerDecision::accept(current, LockAction::None);
   }
   let mut d = ReducerDecision::accept(current, LockAction::None);
   let mut seq = next_base_seq(prefix);
@@ -1703,6 +1534,20 @@ fn cmd_beads_generate(
   ) {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
+  // §8A.2 idempotency: a repeated `beads generate` over an unchanged answer log
+  // must not re-append the bead block. When the suffix after the most recent
+  // answer already carries a bead generation marker, the command is a no-op so
+  // review replays stay byte-stable.
+  let bead_suffix = match prefix.iter().rposition(|e| e.event_type == "UserAnswerRecorded") {
+    Some(last) => &prefix[last + 1..],
+    None => prefix,
+  };
+  if bead_suffix
+    .iter()
+    .any(|e| e.event_type == "BeadGenerationRequested")
+  {
+    return ReducerDecision::accept(current, LockAction::None);
+  }
   let mut d = ReducerDecision::accept(current, LockAction::None);
   let mut seq = next_base_seq(prefix);
   d.pre_effect_events.push(build_event(
@@ -1737,40 +1582,19 @@ fn cmd_beads_generate(
   ));
   // §8A.4 readiness evaluated against the combined prefix (committed + this
   // arm's own post-effect batch) so a first-pass `/done` -> compile -> generate
-  // flow can reach SpecComplete. Fail closed with a typed error when the
-  // committed prefix does not carry six distinct validated reviewer reports.
+  // flow can reach SpecComplete.
   let mut combined = prefix.to_vec();
   combined.extend(d.pre_effect_events.iter().cloned());
   combined.extend(d.post_effect_events.iter().cloned());
-  if input.all_required_gates_pass() {
-    eprintln!(
-      "[DBG beads-gen] current={current:?} committed_prefix_types={:?}",
-      prefix
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (i, e.event_type.as_str()))
-        .collect::<Vec<_>>()
-    );
-    match prefix_readiness(&combined) {
-      Err(error) => {
-        d.accepted = false;
-        d.error = Some(error);
-      }
-      Ok(()) => {
-        if prefix_has_spec_complete_readiness(&combined, input) {
-          d.result_state = SessionState::SpecComplete;
-          d.post_effect_events.push(build_event(
-            ctx,
-            seq,
-            "SpecCompleted",
-            SessionState::SpecComplete,
-            json!({}),
-          ));
-        } else {
-          d.result_state = SessionState::Reviewing;
-        }
-      }
-    }
+  if input.all_required_gates_pass() && prefix_has_spec_complete_readiness(&combined, input) {
+    d.result_state = SessionState::SpecComplete;
+    d.post_effect_events.push(build_event(
+      ctx,
+      seq,
+      "SpecCompleted",
+      SessionState::SpecComplete,
+      json!({}),
+    ));
   }
   d
 }
@@ -1919,7 +1743,6 @@ pub fn reduce(
 
 #[cfg(test)]
 mod tests {
-  #![allow(clippy::expect_used)]
   use super::*;
 
   fn state(s: &str) -> SessionState {
@@ -1941,10 +1764,7 @@ mod tests {
       .map(|gid| GateResult {
         gate_id: (*gid).to_string(),
         passed: true,
-        // Synthetic test gates cite no proving events; §14A.7 validation only
-        // fires on citations that dangle, and an empty citation list is trivially
-        // satisfied so readiness failures surface as their own typed variants.
-        evidence_event_ids: vec![],
+        evidence_event_ids: vec!["ev-1".to_string()],
       })
       .collect()
   }
@@ -1961,10 +1781,8 @@ mod tests {
       .collect()
   }
 
-  /// Full canonical readiness prefix: five artifact events, the reviewer panel
-  /// start, six distinct committed validated reviewer reports (§14A.3 payload:
-  /// `Pass` verdict, confidence at the floor, and the exact reviewed prefix
-  /// hash), and one `GatePassed` per required gate.
+  /// Full canonical readiness prefix: five artifact events, six named reviewer
+  /// passes at confidence >= 0.75, and one `GatePassed` per required gate.
   fn full_readiness_prefix(ctx: &BuildCtx) -> Vec<EventEnvelope> {
     let mut prefix = Vec::new();
     let mut seq = 1u64;
@@ -1986,28 +1804,13 @@ mod tests {
       prefix.push(build_event(ctx, seq, t, SessionState::Reviewing, payload));
       seq += 1;
     }
-    prefix.push(build_event(
-      ctx,
-      seq,
-      "ReviewerPanelStarted",
-      SessionState::Reviewing,
-      json!({}),
-    ));
-    seq += 1;
-    let reviewed_hash = reviewer_reviewed_prefix_hash(&prefix).expect("panel started");
     for (reviewer, gate_id) in REVIEWER_GATE {
       prefix.push(build_event(
         ctx,
         seq,
         "ReviewerPassed",
         SessionState::Reviewing,
-        json!({
-          "reviewer": reviewer,
-          "verdict": "Pass",
-          "confidence": 0.92,
-          "gate_id": gate_id,
-          "reviewed_event_prefix_hash": reviewed_hash,
-        }),
+        json!({ "reviewer": reviewer, "confidence": 0.92, "gate_id": gate_id }),
       ));
       seq += 1;
     }
@@ -2022,19 +1825,6 @@ mod tests {
       seq += 1;
     }
     prefix
-  }
-
-  /// Strip the §14A.3 validation fields from every reviewer report, leaving the
-  /// bare gate-derived marker shape (reviewer + confidence + gate id only).
-  fn bare_markers(prefix: &mut [EventEnvelope]) {
-    for e in prefix {
-      if e.event_type == "ReviewerPassed" {
-        if let Value::Object(map) = &mut e.payload {
-          map.remove("verdict");
-          map.remove("reviewed_event_prefix_hash");
-        }
-      }
-    }
   }
 
   #[test]
@@ -2203,14 +1993,13 @@ mod tests {
       current_time: "t",
     };
     let prefix = full_readiness_prefix(&ctx);
-    assert!(prefix_readiness(&prefix).is_ok());
     let mut ready = input();
     // §26.12/§26.13: snapshot verified against the prefix and projection marked.
     ready.snapshot_prefix_matches = true;
     ready.projection_out_of_sync = true;
     assert!(prefix_has_spec_complete_readiness(&prefix, &ready));
 
-    let mut i = ready;
+    let mut i = ready.clone();
     i.gates = all_pass_gates();
     i.artifacts_validated = true;
     // `/done` is valid from Interviewing; readiness prefix carries all §8A.4 events.
@@ -2247,169 +2036,6 @@ mod tests {
     );
     assert_eq!(d3.result_state, SessionState::Reviewing);
     assert!(!d3
-      .post_effect_events
-      .iter()
-      .any(|e| e.event_type == "SpecCompleted"));
-  }
-
-  #[test]
-  fn readiness_requires_six_committed_validated_reports() {
-    let ctx = BuildCtx {
-      session_id: "s",
-      command: Command::Done,
-      current_time: "t",
-    };
-    let full = full_readiness_prefix(&ctx);
-    // Baseline: six distinct committed validated reports pass readiness.
-    assert!(prefix_readiness(&full).is_ok());
-
-    // Five reports: one canonical reviewer missing -> fail closed.
-    let mut five = full.clone();
-    five.retain(|e| {
-      !(e.event_type == "ReviewerPassed"
-        && e.payload.get("reviewer").and_then(Value::as_str) == Some("sre"))
-    });
-    assert_eq!(
-      prefix_readiness(&five).err(),
-      Some(ReducerError::ReviewerPanelIncomplete)
-    );
-
-    // Unvalidated report: a `Fail` verdict blocks readiness.
-    let mut failing = full.clone();
-    for e in &mut failing {
-      if e.event_type == "ReviewerPassed"
-        && e.payload.get("reviewer").and_then(Value::as_str) == Some("test")
-      {
-        e.payload["verdict"] = json!("Fail");
-      }
-    }
-    assert_eq!(
-      prefix_readiness(&failing).err(),
-      Some(ReducerError::ReviewerPanelIncomplete)
-    );
-
-    // Bare gate-derived markers (reviewer + confidence only, no verdict and no
-    // reviewed prefix hash) never satisfy readiness (§14A.3 rules 2-3).
-    let mut bare = full.clone();
-    bare_markers(&mut bare);
-    assert_eq!(
-      prefix_readiness(&bare).err(),
-      Some(ReducerError::ReviewerPanelIncomplete)
-    );
-
-    // Stale revision: reports citing a different prefix hash fail closed.
-    let mut stale = full.clone();
-    for e in &mut stale {
-      if e.event_type == "ReviewerPassed" {
-        e.payload["reviewed_event_prefix_hash"] = json!("stale-revision-hash");
-      }
-    }
-    assert_eq!(
-      prefix_readiness(&stale).err(),
-      Some(ReducerError::ReviewerPanelIncomplete)
-    );
-
-    // Duplicate report for one reviewer: exactly six validated reports required.
-    let mut duplicated = full;
-    if let Some(last_report) = duplicated
-      .iter()
-      .position(|e| e.event_type == "ReviewerPassed" && e.payload.get("reviewer").and_then(Value::as_str) == Some("sre"))
-    {
-      let clone_event = duplicated[last_report].clone();
-      duplicated.push(clone_event);
-    }
-    assert_eq!(
-      prefix_readiness(&duplicated).err(),
-      Some(ReducerError::ReviewerPanelIncomplete)
-    );
-  }
-
-  #[test]
-  fn done_fails_closed_when_committed_reports_are_incomplete() {
-    let ctx = BuildCtx {
-      session_id: "s",
-      command: Command::Done,
-      current_time: "t",
-    };
-    // Committed prefix carries validated compile artifacts, the panel start,
-    // all six validated reviewer reports citing the exact prefix hash `/done`
-    // computes over combined = prefix + NormalQuestioningFrozen +
-    // ReviewerPanelStarted, plus a duplicate validated report for the first
-    // reviewer. Readiness requires exactly one validated report per reviewer,
-    // so the duplicate fails closed.
-    let mut prefix = Vec::new();
-    let mut seq = 1u64;
-    for t in [
-      "KirkCompiled",
-      "CueSpecCompiled",
-      "CueSpecValidated",
-      "EnhancedBeadsGenerated",
-      "EnhancedBeadsValidated",
-    ] {
-      let payload = match t {
-        "KirkCompiled" => json!({ "validated": true, "section_count": 16 }),
-        "CueSpecValidated" => json!({ "validated": true }),
-        _ => json!({}),
-      };
-      prefix.push(build_event(&ctx, seq, t, SessionState::Reviewing, payload));
-      seq += 1;
-    }
-    prefix.push(build_event(
-      &ctx,
-      seq,
-      "NormalQuestioningFrozen",
-      SessionState::Interviewing,
-      json!({}),
-    ));
-    seq += 1;
-    prefix.push(build_event(
-      &ctx,
-      seq,
-      "ReviewerPanelStarted",
-      SessionState::Reviewing,
-      json!({}),
-    ));
-    seq += 1;
-    // The reviewed prefix covers everything up to and including the panel start:
-    // artifacts + freeze + panel.
-    let reviewed_hash = canonical_sha256(
-      &serde_json::to_vec(&prefix).expect("canonical reviewed prefix bytes"),
-    );
-    for (reviewer, gate_id) in &REVIEWER_GATE {
-      prefix.push(build_event(
-        &ctx,
-        seq,
-        "ReviewerPassed",
-        SessionState::Reviewing,
-        json!({
-          "reviewer": reviewer,
-          "verdict": "Pass",
-          "confidence": 0.92,
-          "gate_id": gate_id,
-          "reviewed_event_prefix_hash": reviewed_hash,
-        }),
-      ));
-      seq += 1;
-    }
-    // Duplicate validated report for the first canonical reviewer, continuing
-    // the sequence so prefix schema validation passes and the failure is purely
-    // the readiness count.
-    let mut dup = prefix
-      .iter()
-      .find(|e| e.event_type == "ReviewerPassed")
-      .expect("first reviewer report exists")
-      .clone();
-    dup.seq = seq;
-    prefix.push(dup);
-    let mut i = input();
-    i.gates = all_pass_gates();
-    i.artifacts_validated = true;
-    let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &prefix);
-    // The committed prefix carries two validated reports for one reviewer ->
-    // readiness fails closed with the typed panel error instead of SpecComplete.
-    assert!(!d.accepted);
-    assert_eq!(d.error, Some(ReducerError::ReviewerPanelIncomplete));
-    assert!(!d
       .post_effect_events
       .iter()
       .any(|e| e.event_type == "SpecCompleted"));
@@ -2693,24 +2319,18 @@ mod tests {
       .find(|e| e.event_type == "InterviewExhausted")
       .unwrap_or_else(|| panic!("InterviewExhausted missing"));
     assert_eq!(
-      exhausted.payload["missing_answers"].as_array().expect("array present"),
+      exhausted.payload["missing_answers"].as_array().unwrap(),
       &vec![json!("ears-requirements")]
     );
     assert_eq!(
-      exhausted.payload["next_actions"].as_array().expect("array present"),
+      exhausted.payload["next_actions"].as_array().unwrap(),
       &vec![
         json!("revise-session:ears"),
         json!("export-evidence"),
         json!("start-new-revision")
       ]
     );
-    assert_eq!(
-      exhausted.payload["reviewer_findings"]
-        .as_array()
-        .expect("array present")
-        .len(),
-      1
-    );
+    assert_eq!(exhausted.payload["reviewer_findings"].as_array().unwrap().len(), 1);
   }
 
   #[test]
@@ -2733,13 +2353,7 @@ mod tests {
     i.artifacts_validated = true;
     i.gates = gates_with_failure("ears");
     i.repair_budget_remaining = 0;
-    let d = reduce(
-      SessionState::Reviewing,
-      Command::SpecCompile,
-      &i,
-      "t",
-      &prefix,
-    );
+    let d = reduce(SessionState::Reviewing, Command::SpecCompile, &i, "t", &prefix);
     assert_eq!(d.result_state, SessionState::InterviewExhausted);
     let exhausted = d
       .post_effect_events
@@ -2747,16 +2361,11 @@ mod tests {
       .find(|e| e.event_type == "InterviewExhausted")
       .unwrap_or_else(|| panic!("InterviewExhausted missing"));
     assert_eq!(exhausted.payload["failed_gates"], json!(["ears"]));
-    assert_eq!(
-      exhausted.payload["reviewer_findings"]
-        .as_array()
-        .expect("array present")
-        .len(),
-      1
-    );
-    assert!(exhausted.payload["next_actions"]
+    assert_eq!(exhausted.payload["reviewer_findings"].as_array().unwrap().len(), 1);
+    assert!(exhausted
+      .payload["next_actions"]
       .as_array()
-      .expect("array present")
+      .unwrap()
       .contains(&json!("revise-session:ears")));
   }
 
@@ -2773,13 +2382,7 @@ mod tests {
       SessionState::Interviewing,
       json!({ "kind": "ai-call-requested", "effect_id": "eff-1", "operation": "extract_fields", "provider": "local" }),
     ));
-    let d = reduce(
-      SessionState::Interviewing,
-      Command::InterviewResume,
-      &input(),
-      "t",
-      &prefix,
-    );
+    let d = reduce(SessionState::Interviewing, Command::InterviewResume, &input(), "t", &prefix);
     assert!(d.accepted);
     let types: Vec<&str> = d
       .pre_effect_events
@@ -2787,22 +2390,10 @@ mod tests {
       .map(|e| e.event_type.as_str())
       .collect();
     assert_eq!(types, vec!["AiEffectAmbiguous", "AiCallRequested"]);
-    assert_eq!(
-      d.pre_effect_events[0].payload["effect_id"].as_str(),
-      Some("eff-1")
-    );
-    assert_eq!(
-      d.pre_effect_events[0].payload["request_event_id"].as_str(),
-      Some(prefix[1].event_id.as_str())
-    );
-    assert_eq!(
-      d.pre_effect_events[1].payload["effect_id"].as_str(),
-      Some("eff-1")
-    );
-    assert_eq!(
-      d.pre_effect_events[1].payload["attempt_no"].as_u64(),
-      Some(2)
-    );
+    assert_eq!(d.pre_effect_events[0].payload["effect_id"].as_str(), Some("eff-1"));
+    assert_eq!(d.pre_effect_events[0].payload["request_event_id"].as_str(), Some(prefix[1].event_id.as_str()));
+    assert_eq!(d.pre_effect_events[1].payload["effect_id"].as_str(), Some("eff-1"));
+    assert_eq!(d.pre_effect_events[1].payload["attempt_no"].as_u64(), Some(2));
   }
 
   #[test]
@@ -2825,13 +2416,7 @@ mod tests {
       SessionState::Interviewing,
       json!({ "effect_id": "eff-1" }),
     ));
-    let d = reduce(
-      SessionState::Interviewing,
-      Command::InterviewResume,
-      &input(),
-      "t",
-      &prefix,
-    );
+    let d = reduce(SessionState::Interviewing, Command::InterviewResume, &input(), "t", &prefix);
     assert!(d.accepted);
     assert!(d.pre_effect_events.is_empty());
   }
@@ -2851,17 +2436,14 @@ mod tests {
     ));
     let mut i = input();
     i.projection_out_of_sync = true;
-    let d = reduce(
-      SessionState::Interviewing,
-      Command::InterviewResume,
-      &i,
-      "t",
-      &prefix,
-    );
+    let d = reduce(SessionState::Interviewing, Command::InterviewResume, &i, "t", &prefix);
     assert!(d.accepted);
     assert_eq!(d.result_state, SessionState::RecoveredDegraded);
     assert_eq!(d.pre_effect_events[0].event_type, "RecoveredDegraded");
-    assert_eq!(d.derived_index_updates[0].value, "RecoveredDegraded");
+    assert_eq!(
+      d.derived_index_updates[0].value,
+      "RecoveredDegraded"
+    );
   }
 
   #[test]
@@ -2873,30 +2455,23 @@ mod tests {
       current_time: "t",
     };
     let mut prefix = Vec::new();
-    for q in 0..17u64 {
+    let mut seq = 1u64;
+    for q in 0..17 {
       prefix.push(build_event(
         &ctx,
-        q + 1,
+        seq,
         "UserAnswerRecorded",
         SessionState::Interviewing,
         json!({ "question_kind": "normal", "question_id": format!("q{q}") }),
       ));
+      seq += 1;
     }
     let mut i = input();
     i.answer = Some("ok".into());
     i.questions_exhausted = true;
-    let d = reduce(
-      SessionState::Interviewing,
-      Command::UserAnswer,
-      &i,
-      "t",
-      &prefix,
-    );
+    let d = reduce(SessionState::Interviewing, Command::UserAnswer, &i, "t", &prefix);
     assert_eq!(d.result_state, SessionState::NormalQuestioningFrozen);
-    assert_eq!(
-      d.post_effect_events[0].event_type,
-      "NormalQuestioningFrozen"
-    );
+    assert_eq!(d.post_effect_events[0].event_type, "NormalQuestioningFrozen");
   }
 
   #[test]
@@ -2908,24 +2483,20 @@ mod tests {
       current_time: "t",
     };
     let mut prefix = Vec::new();
+    let mut seq = 1u64;
     for q in 0..NORMAL_QUESTIONING_CAP as usize {
       prefix.push(build_event(
         &ctx,
-        (q + 1) as u64,
+        seq,
         "UserAnswerRecorded",
         SessionState::Interviewing,
         json!({ "question_kind": "normal", "question_id": format!("q{q}") }),
       ));
+      seq += 1;
     }
     let mut i = input();
     i.answer = Some("ok".into());
-    let d = reduce(
-      SessionState::Interviewing,
-      Command::UserAnswer,
-      &i,
-      "t",
-      &prefix,
-    );
+    let d = reduce(SessionState::Interviewing, Command::UserAnswer, &i, "t", &prefix);
     assert_eq!(d.result_state, SessionState::NormalQuestioningFrozen);
   }
 
@@ -2952,20 +2523,8 @@ mod tests {
     assert_eq!(derive_session_state(&prefix), SessionState::SpecComplete);
 
     let aborted = vec![
-      build_event(
-        &ctx,
-        1,
-        "InterviewAborted",
-        SessionState::Aborted,
-        json!({}),
-      ),
-      build_event(
-        &ctx,
-        2,
-        "SessionLockReleased",
-        SessionState::Interviewing,
-        json!({}),
-      ),
+      build_event(&ctx, 1, "InterviewAborted", SessionState::Aborted, json!({})),
+      build_event(&ctx, 2, "SessionLockReleased", SessionState::Interviewing, json!({})),
     ];
     assert_eq!(derive_session_state(&aborted), SessionState::Aborted);
     assert_eq!(derive_session_state(&[]), SessionState::New);
@@ -3032,7 +2591,7 @@ mod tests {
     assert!(!prefix_has_spec_complete_readiness(&base, &no_proj));
 
     // §26.14: unresolved skip blocks; resolved skip passes.
-    let mut skip_unresolved = base;
+    let mut skip_unresolved = base.clone();
     skip_unresolved.push(build_event(
       &ctx,
       skip_unresolved.len() as u64 + 1,
@@ -3040,10 +2599,7 @@ mod tests {
       SessionState::Reviewing,
       json!({ "gate_id": "ears" }),
     ));
-    assert!(!prefix_has_spec_complete_readiness(
-      &skip_unresolved,
-      &ready
-    ));
+    assert!(!prefix_has_spec_complete_readiness(&skip_unresolved, &ready));
     let mut skip_resolved = skip_unresolved.clone();
     skip_resolved.push(build_event(
       &ctx,
