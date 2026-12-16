@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const SESSION_HASH_BYTES: usize = 16;
+pub(crate) const SESSION_HASH_BYTES: usize = 16;
 
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {

@@ -37,3 +37,10 @@ pub mod providers;
 pub mod server;
 pub mod storage;
 pub mod types;
+
+// Kani key-space harnesses for the fjall event store (beads cl-d7w / cl-kse).
+// `cargo kani` sets `--cfg kani` and compiles this module, exposing the
+// harnesses as `kani_proofs::verify_*`; normal builds/tests/clippy skip it.
+#[cfg(kani)]
+#[path = "../../proofs/fjall_event_store_kani.rs"]
+mod kani_proofs;
