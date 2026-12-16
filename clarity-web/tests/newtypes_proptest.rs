@@ -5,7 +5,7 @@
 //! | Bead | `cl-0n6` |
 //! | Target | `clarity-web/src/domain/newtypes.rs` |
 //! | Lane | **P** (proptest) — PO-NT-P-01..P-09 |
-//! | Output | `proofs/newtypes_proptest.rs` |
+//! | Output | `clarity-web/tests/newtypes_proptest.rs` |
 //!
 //! # Proptest obligations
 //!
@@ -24,14 +24,17 @@
 //! `clarity-web/src/domain/mod.rs` denies `unwrap_used`, `expect_used` at module
 //! level. Proptest bodies use `?` or `if let / else` instead of `.unwrap()` to
 //! satisfy this constraint. The proptest file lives outside the domain module tree
-//! (at `proofs/newtypes_proptest.rs`) to avoid triggering the deny lints during
+//! (at `clarity-web/tests/newtypes_proptest.rs`) to avoid triggering the deny lints during
 //! normal compilation of the library.
 //!
-//! # Wiring note
+//! # Location
 //!
-//! This file lives at `proofs/newtypes_proptest.rs` per the proof-writer brief.
-//! To execute it as a `cargo test` integration test, copy or move the file to
-//! `clarity-web/tests/newtypes_proptest.rs`.
+//! This file is the wired cargo test integration target for the P lane
+//! (strategy (c) of `proofs/newtypes-plan-repair-guide.md` Change 2): it lives
+//! outside the `domain/` module tree, so the module-level deny lints in
+//! `clarity-web/src/domain/mod.rs` do not apply. The original proof-writer
+//! artifact remains at `proofs/newtypes_proptest.rs`. Run with:
+//! `cargo test -p clarity-web --test newtypes_proptest`.
 
 #![allow(
   clippy::unwrap_used,
