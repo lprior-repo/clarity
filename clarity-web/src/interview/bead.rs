@@ -22,8 +22,17 @@ struct Scenario<'a> {
   unwanted: &'a str,
 }
 
+/// Compile the ten answer events into the single scenario.
+///
+/// A present-but-blank answer (empty or whitespace-only) reads as missing:
+/// generation then fails with `ArtifactGenerationIncomplete` instead of
+/// filing a bead titled `Scenario: ` with a blank scope line. Non-blank
+/// answers keep their exact recorded text.
 fn scenario(events: &[EventEnvelope]) -> Option<Scenario<'_>> {
-  let answer = |seq: usize| events.get(seq)?.payload.get("answer")?.as_str();
+  let answer = |seq: usize| {
+    let a = events.get(seq)?.payload.get("answer")?.as_str()?;
+    (!a.trim().is_empty()).then_some(a)
+  };
   Some(Scenario {
     scope: answer(1)?,
     problem: answer(2)?,
@@ -268,4 +277,104 @@ pub fn generate(id: &str) -> Output {
       .into(),
   );
   Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn envelope(seq: u64, payload: Value) -> EventEnvelope {
+    EventEnvelope {
+      session_id: "session-a".to_string(),
+      seq,
+      event_id: format!("event-{seq}"),
+      event_type: if seq == 0 {
+        "InterviewStarted".to_string()
+      } else {
+        "AnswerRecorded".to_string()
+      },
+      payload,
+      created_at: "2026-12-15T00:00:00Z".to_string(),
+      idempotency_key: format!("idempotency-{seq}"),
+      schema_version: "1".to_string(),
+      actor: "interview".to_string(),
+      prev_event_hash: None,
+      event_hash: None,
+    }
+  }
+
+  fn envelopes(answers: &[&str]) -> Vec<EventEnvelope> {
+    let mut events = Vec::with_capacity(answers.len() + 1);
+    events.push(envelope(0, json!({"profile": "rust-cli"})));
+    events.extend(
+      (1_u64..)
+        .zip(answers)
+        .map(|(seq, answer)| envelope(seq, json!({"answer": *answer}))),
+    );
+    events
+  }
+
+  // Vec positions 1..=17 hold q1..q17; scenario() reads positions
+  // 1,2,4,6,9,10,13,15,16,17, and 15..=17 must parse as EARS.
+  const VALID_ANSWERS: [&str; 17] = [
+    "Ship the clarity interview CLI",
+    "Operators cannot reproduce a failed run",
+    "technical: stale reads | adoption: missing UX | business: cost",
+    "A solo operator on a private workstation",
+    "Shared machines change the toolchain mid-interview",
+    "Add the interview command and test it end to end",
+    "The command ships with passing tests and a real session",
+    "Batch schedulers and hosted CI are out of scope",
+    "The operator runs beads generate",
+    "A private task draft appears in the output",
+    "The operator sees exactly what will be filed",
+    "Documentation and the sessions list point to the command",
+    "The session is interrupted before the answers are recorded",
+    "The operator loses motivation when a step fails",
+    "The system shall record every answer",
+    "When the operator answers, the system shall record the answer",
+    "If the session restarts, the system shall not lose prior answers",
+  ];
+
+  #[test]
+  fn blank_q1_scope_is_treated_as_missing() {
+    for blank in ["", "   ", "\t \n"] {
+      let mut answers = VALID_ANSWERS;
+      answers[1] = blank;
+      assert!(
+        scenario(&envelopes(&answers)).is_none(),
+        "blank q1 answer {blank:?} must fail scenario compilation"
+      );
+    }
+  }
+
+  #[test]
+  fn blank_answers_at_any_read_position_are_treated_as_missing() {
+    let mut answers = VALID_ANSWERS;
+    answers[9] = "   ";
+    assert!(scenario(&envelopes(&answers)).is_none());
+    let mut answers = VALID_ANSWERS;
+    answers[16] = "  ";
+    assert!(scenario(&envelopes(&answers)).is_none());
+  }
+
+  #[test]
+  fn complete_answers_compile_a_scenario_and_payload() {
+    let events = envelopes(&VALID_ANSWERS);
+    let compiled = scenario(&events);
+    assert!(compiled.is_some(), "complete answers must compile");
+    let Some(s) = compiled else { return };
+    assert_eq!(s.scope, VALID_ANSWERS[0]);
+    assert_eq!(s.problem, VALID_ANSWERS[1]);
+    assert_eq!(s.persona, VALID_ANSWERS[3]);
+    assert_eq!(s.solution, VALID_ANSWERS[5]);
+    assert_eq!(s.trigger, VALID_ANSWERS[8]);
+    assert_eq!(s.outcome, VALID_ANSWERS[9]);
+    assert_eq!(s.edge, VALID_ANSWERS[12]);
+    assert_eq!(s.invariant, VALID_ANSWERS[14]);
+    assert_eq!(s.event, VALID_ANSWERS[15]);
+    assert_eq!(s.unwanted, VALID_ANSWERS[16]);
+    assert!(Requirements::parse(&s).is_some(), "EARS answers must parse");
+    assert!(payload(&s, &["event-15"]).is_some(), "payload must build");
+  }
 }
