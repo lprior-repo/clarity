@@ -24,5 +24,5 @@ pub use error::ClarityError;
 pub use newtypes::{AnswerId, AnswerValue, BeadId, StepId, Timestamp};
 pub use pme_adapter::{AntithesisPoint, CdiEvidence, NfrTradeoffs, PmeEvidence};
 pub use scenario::{Hole, HolePunchingResults, HoleType, ScenarioField};
-pub use straw_man::{StrawManTrap, StrawManValidation, validate_limitations};
+pub use straw_man::{validate_limitations, StrawManTrap, StrawManValidation};
 pub use types::{Answer, Behavior, Feature, Spec};

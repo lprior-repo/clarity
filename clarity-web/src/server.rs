@@ -67,6 +67,31 @@ pub enum Phase {
   Deliver,
 }
 
+impl Phase {
+  /// Stable wire name for event payloads (§11 Double Diamond tagging).
+  #[must_use]
+  pub const fn as_str(&self) -> &'static str {
+    match self {
+      Self::Discover => "Discover",
+      Self::Define => "Define",
+      Self::Develop => "Develop",
+      Self::Deliver => "Deliver",
+    }
+  }
+
+  /// Ordering rank for Double Diamond phase monotonicity checks: a compiled
+  /// answer sequence must never move backwards through the phases.
+  #[must_use]
+  pub const fn rank(&self) -> u8 {
+    match self {
+      Self::Discover => 0,
+      Self::Define => 1,
+      Self::Develop => 2,
+      Self::Deliver => 3,
+    }
+  }
+}
+
 /// Bead status
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BeadStatus {

@@ -17,10 +17,25 @@ const REQUIREMENTS: [&str; 3] = [
   "When resumed, the CLI shall display the next question.",
   "If saving fails, the CLI shall not report success.",
 ];
-const RISKS:&str=concat!(
- "technical: Two terminals could save 2 conflicting answers because the database lock expires before commit. | ",
- "adoption: Developers might ignore warnings because the CLI only shows them after the session ends. | ",
- "resources: Replaying 10000 answers on every write could exceed the memory budget for small machines."
+const RISKS: &str = concat!(
+  "technical: Two terminals could save 2 conflicting answers because the database lock expires before commit. | ",
+  "adoption: Developers might ignore warnings because the CLI only shows them after the session ends. | ",
+  "resources: Replaying 10000 answers on every write could exceed the memory budget for small machines."
+);
+
+const PERSONA_FRICTION: &str =
+  "Developers get distracted by multiple terminals and forget which session holds the lock.";
+
+const WORKAROUND_FRICTION: &str = concat!(
+  "Lazy teams copy answers manually because the CLI latency is unacceptable under load ",
+  "and developers get impatient waiting for the lock; Private example for planning."
+);
+
+const VORP_ANSWER: &str = concat!(
+  "Ship the interview CLI immediately to save developers 2 hours per session across the whole team | ",
+  "The value is immediately clear because saving 2 hours per session right away is obvious | ",
+  "Survey research with 40 developers confirms simultaneous submissions cause real data loss weekly | ",
+  "The team can build this with existing Rust technology and skill within 2 weeks"
 );
 const VALUE: &str = concat!(
   "Prevent 2 simultaneous submissions from saving answers under the wrong question. | ",
@@ -182,8 +197,20 @@ async fn saved(folder: &Path, file: &str) -> Result<Value> {
 async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
   let ordinary = "Private example for planning";
   let answers = [
-    ordinary, ordinary, RISKS, ordinary, ordinary, ordinary, VALUE, ordinary, ordinary, ordinary,
-    ordinary, ordinary, ordinary, ordinary,
+    ordinary,
+    ordinary,
+    RISKS,
+    PERSONA_FRICTION,
+    WORKAROUND_FRICTION,
+    ordinary,
+    VALUE,
+    ordinary,
+    ordinary,
+    ordinary,
+    ordinary,
+    ordinary,
+    ordinary,
+    ordinary,
   ];
   for (seq, answer) in (1_u8..=17).zip(answers.into_iter().chain(REQUIREMENTS)) {
     let before = db.ok(&["interview", "resume", sid]).await?;
@@ -411,17 +438,35 @@ async fn interactive_session(db: &Workspace<'_>, prior_bead: &str) -> Result<Str
     field(&partial, "/data/answered_questions/0/prompt")?.contains("What exact Rust work scope")
   );
   assert_eq!(partial["data"]["question"], status["data"]["question"]);
-  let input = format!(
-    "{}{}\n",
-    "Example answer\n".repeat(13),
-    REQUIREMENTS.join("\n")
-  );
+  // q0 is pre-answered by the pause plan, then stdin lines fill q1..q16 in
+  // order: input_lines[j] answers question j+1 (answers index j+1). The §12
+  // evidence slots map as: idx2=q2 antithesis (RISKS), idx4=q4 workaround
+  // (replacement comparison + friction), idx3=q3 friction, idx6=q6 VORP.
+  // q14..q16 carry the EARS requirements.
+  let mut input_lines = vec!["Example answer".to_string(); 16];
+  input_lines[1] = RISKS.to_string();
+  input_lines[2] = PERSONA_FRICTION.to_string();
+  input_lines[3] = WORKAROUND_FRICTION.to_string();
+  input_lines[5] = VORP_ANSWER.to_string();
+  input_lines[13] = REQUIREMENTS[0].to_string();
+  input_lines[14] = REQUIREMENTS[1].to_string();
+  input_lines[15] = REQUIREMENTS[2].to_string();
+  let input = format!("{}\n", input_lines.join("\n"));
   let finished = db.plan(&["--resume", active], &input).await?;
   assert!(finished.contains("The CLI shall save the plan."));
   let result = db.ok(&["interview", "status", active]).await?;
   let assessment = &result["data"]["assessment"];
-  assert_eq!(assessment.get("risks"), Some(&Value::Null));
-  assert_eq!(assessment.get("vorp"), Some(&Value::Null));
+  assert_eq!(
+    assessment["risks"].as_array().map(Vec::len),
+    Some(3),
+    "structured antithesis answer must produce three failure categories"
+  );
+  assert!(
+    assessment["vorp"]["score"]
+      .as_f64()
+      .is_some_and(|s| s >= 0.75),
+    "structured VORP answer must score at or above the draft threshold"
+  );
   let dir = db.0.join("private-plan");
   let args = [
     "--resume",

@@ -839,7 +839,7 @@ impl FjallEventStore {
   /// # Errors
   ///
   /// Returns [`FjallStoreError::ArtifactValueTooLarge`] when the record exceeds
-  /// the 4 MiB cap, or a storage error on serialization/write failure.
+  /// the `4 MiB` cap, or a storage error on serialization/write failure.
   pub fn write_artifact(
     &self,
     session_id: &str,
@@ -908,6 +908,13 @@ impl FjallEventStore {
       .transpose()
   }
 
+  /// Persist a snapshot for `session_id` at `source_seq` with its prefix hash.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::SnapshotValueTooLarge`] when the record exceeds
+  /// the snapshot cap, [`FjallStoreError::WriterUnavailable`] when the writer
+  /// lock is poisoned, or a storage error on serialization/write failure.
   pub fn write_snapshot(
     &self,
     session_id: &str,
@@ -935,7 +942,10 @@ impl FjallEventStore {
       .writer
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    self.snapshots.insert(&key, value).map_err(FjallStoreError::from)?;
+    self
+      .snapshots
+      .insert(&key, value)
+      .map_err(FjallStoreError::from)?;
     self
       .db
       .persist(fjall::PersistMode::SyncAll)
@@ -943,6 +953,13 @@ impl FjallEventStore {
     Ok(())
   }
 
+  /// Read the snapshot for `session_id` at `source_seq`, verifying its prefix
+  /// hash against `expected_prefix_hash`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::SnapshotHashMismatch`] when the stored payload
+  /// is corrupt or its prefix hash mismatches, or a storage error on read.
   pub fn read_snapshot(
     &self,
     session_id: &str,
@@ -1838,7 +1855,10 @@ mod tests {
     let err = store
       .read_snapshot("corrupt-snap", 3, "sha256:any")
       .expect_err("corrupt snapshot must fail");
-    assert!(matches!(err, FjallStoreError::SnapshotHashMismatch { source_seq: 3, .. }));
+    assert!(matches!(
+      err,
+      FjallStoreError::SnapshotHashMismatch { source_seq: 3, .. }
+    ));
   }
 
   #[test]

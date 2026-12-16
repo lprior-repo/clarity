@@ -193,15 +193,39 @@ impl Default for VorpScore {
   }
 }
 
-/// One parsed risk point: failure category, normalized text, specificity score.
+// ============================================================================
+// Interview answer heuristics (the single copy shared by the interview bin,
+// the §12 PME adapter, and the gate derivation)
+// ============================================================================
+
+/// One parsed antithesis risk point.
+///
+/// §12 `PmeFailureCategoriesMapped` maps each of the three points to its
+/// category; the point text is the user-visible statement.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ParsedRisk {
-  /// The failure category the risk maps to.
+pub struct Risk {
+  /// PME failure category the point maps to.
   pub category: FailureCategory,
-  /// The normalized risk text (lowercased, whitespace-collapsed).
+  /// Normalized point text (the statement emitted with the PME event).
+  /// Skipped from the advisory gates report so raw risk reasoning never leaks
+  /// into draft output; the PME antithesis event carries it as statement text.
+  #[serde(skip)]
   pub point: String,
-  /// Heuristic specificity score in `[0.0, 1.0]`.
+  /// Heuristic specificity score for the point (0.0-1.0).
   pub specificity: f64,
+}
+
+/// Assessment derived from the committed interview answers by text heuristics.
+/// `None` means missing or unstructured evidence — never invented evidence.
+#[derive(Clone, Debug, Serialize)]
+pub struct Assessment {
+  /// Three distinct categorized risks from the Antithesis Points answer.
+  pub risks: Option<[Risk; 3]>,
+  /// VORP score from the VORP Justification answer, with the Straw Man
+  /// workarounds as the replacement comparison.
+  pub vorp: Option<VorpScore>,
+  /// Method label surfaced with the assessment.
+  pub method: &'static str,
 }
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -221,7 +245,7 @@ fn score(text: &str, heuristic: fn(&str) -> f64) -> f64 {
   }
 }
 
-fn risk_point(part: &str) -> Option<(FailureCategory, String, f64)> {
+fn risk_part(part: &str) -> Option<(Risk, String)> {
   let (label, point) = part.split_once(':')?;
   let category = match label.trim().to_ascii_lowercase().as_str() {
     "problem" => FailureCategory::ProblemDoesntExist,
@@ -237,37 +261,29 @@ fn risk_point(part: &str) -> Option<(FailureCategory, String, f64)> {
     return None;
   }
   let normalized = words(point).collect::<Vec<_>>().join(" ");
-  Some((category, normalized, score(point, calculate_specificity)))
+  Some((
+    Risk {
+      category,
+      point: normalized.clone(),
+      specificity: score(point, calculate_specificity),
+    },
+    normalized,
+  ))
 }
 
-/// Parse the three pipe-separated `category: point` risks into distinct points.
+/// Parse three distinct categorized risks separated by `|`
+/// (`category: reason | category: reason | category: reason`).
 #[must_use]
-pub fn parse_risks(text: &str) -> Option<[ParsedRisk; 3]> {
+pub fn parse_risks(text: &str) -> Option<[Risk; 3]> {
   let mut parts = text.split('|');
-  let (c1, p1, s1) = risk_point(parts.next()?)?;
-  let (c2, p2, s2) = risk_point(parts.next()?)?;
-  let (c3, p3, s3) = risk_point(parts.next()?)?;
-  let distinct = p1 != p2 && p2 != p3 && p1 != p3;
-  (parts.next().is_none() && distinct).then_some([
-    ParsedRisk {
-      category: c1,
-      point: p1,
-      specificity: s1,
-    },
-    ParsedRisk {
-      category: c2,
-      point: p2,
-      specificity: s2,
-    },
-    ParsedRisk {
-      category: c3,
-      point: p3,
-      specificity: s3,
-    },
-  ])
+  let (first, a) = risk_part(parts.next()?)?;
+  let (second, b) = risk_part(parts.next()?)?;
+  let (third, c) = risk_part(parts.next()?)?;
+  (parts.next().is_none() && a != b && b != c && a != c).then_some([first, second, third])
 }
 
-/// Parse the four pipe-separated VORP dimensions into a [`VorpScore`].
+/// Parse the four-part VORP justification (`value | obvious | real | possible`).
+/// Freeform answers and unstructured splits yield `None`.
 #[must_use]
 pub fn parse_vorp(text: &str) -> Option<VorpScore> {
   if text.trim_start().starts_with("freeform:") {
@@ -289,6 +305,84 @@ pub fn parse_vorp(text: &str) -> Option<VorpScore> {
   )
 }
 
+/// Validate a structured answer for question `index` (§26.8).
+///
+/// Question 2 requires the three-part antithesis format and question 6 the
+/// four-part VORP format when the answer uses pipes; freeform answers pass.
+///
+/// # Errors
+/// Returns the remediation string when a piped answer breaks the required
+/// structure for its question.
+pub fn validate(index: usize, text: &str) -> Result<(), &'static str> {
+  // A single shell pipeline or a boolean OR can occur in freeform prose.
+  let pipes = text.matches('|').count();
+  if text.trim_start().starts_with("freeform:")
+    || pipes == 0
+    || (pipes == 2 && text.contains("||"))
+    || (pipes == 1 && (index != 2 || text.split('|').next().and_then(risk_part).is_none()))
+  {
+    return Ok(());
+  }
+  match index {
+    2 if parse_risks(text).is_none() => {
+      Err("Provide three distinct categorized risks separated by |. Example prefix: technical: ")
+    }
+    6 if parse_vorp(text).is_none() => {
+      Err("Separate four nonempty descriptions with | in Value, Obvious, Real, Possible order.")
+    }
+    _ => Ok(()),
+  }
+}
+
+impl Assessment {
+  /// Derive the assessment from a committed log by answer order: question
+  /// index 2 is the Antithesis Points answer, index 4 the Straw Man
+  /// workarounds (the de facto replacement comparison), index 6 the VORP
+  /// Justification answer. Answers are filtered to `UserAnswerRecorded`, so
+  /// leading lock/start artifacts cannot shift the question slots.
+  #[must_use]
+  pub fn from_events(events: &[crate::storage::EventEnvelope]) -> Self {
+    let answers: Vec<&crate::storage::EventEnvelope> = events
+      .iter()
+      .filter(|e| e.event_type == "UserAnswerRecorded")
+      .collect();
+    let answer = |n: usize| {
+      answers
+        .get(n)
+        .and_then(|e| e.payload.get("answer"))
+        .and_then(serde_json::Value::as_str)
+    };
+    let replacement = answer(4)
+      .map(|workaround| format!("Current workarounds users rely on instead: {workaround}"));
+    Self {
+      risks: answer(2).and_then(parse_risks),
+      vorp: answer(6)
+        .and_then(parse_vorp)
+        .map(|score| match replacement {
+          Some(comparison) => score.with_replacement(comparison),
+          None => score,
+        }),
+      method: "Text heuristics only. Null indicates missing or unstructured evidence.",
+    }
+  }
+
+  /// §15 antithesis gate: each point at or above the 0.30 specificity floor
+  /// (rounded) and a mean at or above 0.60.
+  #[must_use]
+  pub fn risks_pass(&self) -> bool {
+    self.risks.as_ref().is_some_and(|points| {
+      points.iter().all(|r| round_score(r.specificity) >= 0.30)
+        && round_score(points.iter().map(|r| r.specificity).sum::<f64>() / 3.0) >= 0.60
+    })
+  }
+
+  /// §15 VORP gate: per-dimension floor and mean from [`VorpScore::passes`].
+  #[must_use]
+  pub fn vorp_pass(&self) -> bool {
+    self.vorp.as_ref().is_some_and(VorpScore::passes)
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -298,5 +392,137 @@ mod tests {
     assert!(!VorpScore::new(0.70, 0.70, 0.70, 0.70).passes());
     assert!(!VorpScore::new(1.0, 0.68, 1.0, 1.0).passes());
     assert!(VorpScore::new(0.70, 0.80, 0.75, 0.75).passes());
+  }
+
+  fn answer_event(seq: u64, text: &str) -> crate::storage::EventEnvelope {
+    crate::storage::EventEnvelope {
+      session_id: "session".to_string(),
+      seq,
+      event_id: format!("event-{seq}"),
+      event_type: "UserAnswerRecorded".to_string(),
+      payload: serde_json::json!({"answer": text}),
+      created_at: String::new(),
+      idempotency_key: String::new(),
+      schema_version: "1.0.0".to_string(),
+      actor: "test".to_string(),
+      prev_event_hash: None,
+      event_hash: None,
+    }
+  }
+
+  fn full_log() -> Vec<crate::storage::EventEnvelope> {
+    let mut events = vec![crate::storage::EventEnvelope {
+      session_id: "session".to_string(),
+      seq: 0,
+      event_id: "event-start".to_string(),
+      event_type: "InterviewStarted".to_string(),
+      payload: serde_json::json!({"profile": "test"}),
+      created_at: String::new(),
+      idempotency_key: String::new(),
+      schema_version: "1.0.0".to_string(),
+      actor: "test".to_string(),
+      prev_event_hash: None,
+      event_hash: None,
+    }];
+    for seq in 1..=7u64 {
+      events.push(answer_event(seq, &format!("answer for question {seq}")));
+    }
+    events
+  }
+
+  #[test]
+  fn borderline_risk_scores_do_not_spuriously_fail_the_gate() {
+    // One ULP below the intended 0.30 floor: binary arithmetic (0.1 + 0.2)
+    // lands on 0.29999999999999993 instead of 0.30. Unrounded it fails the
+    // `>= 0.30` gate; after round_score it is exactly 0.30 and passes.
+    let ulp_below_floor = 0.299_999_999_999_999_93_f64;
+    assert!(ulp_below_floor < 0.30, "raw ULP value sits below the gate");
+    // Rounding maps the ULP-below value onto the 0.30 floor exactly.
+    assert!((round_score(ulp_below_floor) - 0.30).abs() < 1e-9);
+
+    let passes = |scores: [f64; 3]| {
+      let mut result = Assessment::from_events(&[]);
+      result.risks = Some(scores.map(|specificity| Risk {
+        category: FailureCategory::NoAdoption,
+        point: String::new(),
+        specificity,
+      }));
+      result.risks_pass()
+    };
+    assert!(passes([ulp_below_floor, 1.0, 1.0]));
+    // A genuinely-below value still fails after rounding.
+    assert!(!passes([0.29, 1.0, 1.0]));
+  }
+
+  #[test]
+  fn risk_thresholds_require_both_minimum_and_mean() {
+    let passes = |scores: [f64; 3]| {
+      let mut result = Assessment::from_events(&[]);
+      result.risks = Some(scores.map(|specificity| Risk {
+        category: FailureCategory::NoAdoption,
+        point: String::new(),
+        specificity,
+      }));
+      result.risks_pass()
+    };
+    assert!(passes([0.30, 0.75, 0.75]));
+    assert!(!passes([0.29, 1.0, 1.0]));
+    assert!(!passes([0.30, 0.75, 0.74]));
+  }
+
+  #[test]
+  fn vorp_thresholds_require_both_minimum_and_mean() {
+    let passes = |scores: [f64; 4]| {
+      let mut result = Assessment::from_events(&[]);
+      let [v, o, r, p] = scores;
+      result.vorp = Some(VorpScore::new(v, o, r, p));
+      result.vorp_pass()
+    };
+    assert!(passes([0.7, 0.8, 0.75, 0.75]));
+    assert!(!passes([0.69, 1.0, 1.0, 1.0]));
+    assert!(!passes([0.7, 0.7, 0.7, 0.7]));
+  }
+
+  #[test]
+  fn risk_points_must_be_distinct_even_across_categories() {
+    let point = "Two operators lose their work because only one session can be saved at a time";
+    let duplicate = format!(
+      "technical: {point} | adoption: {}. | timing: {point}",
+      point.to_uppercase()
+    );
+    assert!(validate(2, &duplicate).is_err());
+    assert!(parse_risks(&duplicate).is_none());
+  }
+
+  #[test]
+  fn repetition_alone_cannot_pass() {
+    let filler = "save 42 ".repeat(12);
+    let explanation = format!("{filler} | clear {filler} | research {filler} | team {filler}");
+    let mut result = Assessment::from_events(&[]);
+    result.vorp = parse_vorp(&explanation);
+    result.risks = parse_risks(&format!(
+      "technical: {filler} | timing: slow {filler} | adoption: costly {filler}"
+    ));
+    assert!(!result.vorp_pass());
+    assert!(!result.risks_pass());
+  }
+
+  #[test]
+  fn status_vorp_carries_justification_and_replacement_evidence() {
+    let mut events = full_log();
+    // Question index 4 (Straw Man workarounds) is answer slot 4; question
+    // index 6 (VORP) is answer slot 6. Filtered answer indexing keeps these
+    // stable regardless of leading lock/start artifacts.
+    events[5].payload["answer"] = serde_json::json!("Operators export JSON by hand today");
+    events[7].payload["answer"] = serde_json::json!(
+      "Saves ten minutes a day per operator | Obvious in usage analytics | Real operators confirmed it | Possible with the existing export pipeline"
+    );
+    let assessment = Assessment::from_events(&events);
+    let vorp = assessment.vorp.expect("structured VORP answer");
+    assert_eq!(
+      vorp.replacement_comparison,
+      "Current workarounds users rely on instead: Operators export JSON by hand today"
+    );
+    assert!(!vorp.justification.is_empty());
   }
 }

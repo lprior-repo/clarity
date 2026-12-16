@@ -1,73 +1,92 @@
-mod assessment;
 pub mod bead;
 use super::{
   json, open_store, session_event, state_after_event, storage_failure, CliFailure, CliOutput,
   EventEnvelope, FjallEventStore, Uuid, Value,
 };
-use assessment::Assessment;
 use bead::validate_requirement;
+use clarity_web::domain::assessment::{self, round_score, Assessment};
+use clarity_web::domain::pme_adapter::{self, PmeEvidence};
 use clarity_web::domain::HolePunchingResults;
+use clarity_web::kirk::progressive_discover::KirkContract16;
+use clarity_web::server::Phase;
 use clarity_web::storage::canonical_sha256;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 
 type Output = Result<CliOutput, CliFailure>;
-const QUESTIONS: [(&str, &str); 17] = [
+// §11 Double Diamond phase tagging. MASTER_DOC §11 groups VORP, scenario and
+// hole-punching evidence under Discover, but the question bank order places
+// them after the Solution Description, so the phase sequence stays monotonic
+// (Discover -> Define -> Deliver) with the bank-order deviation documented.
+const QUESTIONS: [(&str, &str, Phase); 17] = [
   (
     "Original Prompt",
     "What exact Rust work scope are we planning?",
+    Phase::Discover,
   ),
   (
     "Problem Statement",
     "What breaks today, and how can you reproduce it?",
+    Phase::Discover,
   ),
   (
     "Antithesis Points",
     "Give three reasons this proposal could fail. For scoring, use category: reason | category: reason | category: reason. Categories: problem, adoption, business, technical, timing, competition, resources.",
+    Phase::Discover,
   ),
-  ("Target Persona", "Who needs this, and in what situation?"),
+  ("Target Persona", "Who needs this, and in what situation?", Phase::Discover),
   (
     "Straw Man Validation",
     "What real user limitations or workarounds challenge your assumptions?",
+    Phase::Discover,
   ),
   (
     "Solution Description",
     "What is the smallest useful change, and how will you test it?",
+    Phase::Define,
   ),
   (
     "VORP Justification",
     "What evidence makes it valuable, obvious, real and possible? For scoring, separate the four explanations with | in that order.",
+    Phase::Define,
   ),
-  ("Non-Persona", "Who and what use cases are out of scope?"),
-  ("Scenario Trigger", "What action starts the scenario?"),
+  ("Non-Persona", "Who and what use cases are out of scope?", Phase::Define),
+  ("Scenario Trigger", "What action starts the scenario?", Phase::Define),
   (
     "Scenario Value Moment",
     "What observable result tells the user it worked?",
+    Phase::Define,
   ),
   (
     "Scenario Feeling",
     "How should the user feel, and what feedback will help?",
+    Phase::Define,
   ),
-  ("Discovery Hole", "How will a new user find this behavior?"),
+  ("Discovery Hole", "How will a new user find this behavior?", Phase::Define),
   (
     "Edge Case Hole",
     "What failure or privacy boundary matters most, and how should recovery work?",
+    Phase::Define,
   ),
   (
     "Motivation Drop-off",
     "Where might the user give up, and how can they resume?",
+    Phase::Define,
   ),
   (
     "EARS Requirements",
     "Write one testable requirement using 'The ... shall ...'.",
+    Phase::Define,
   ),
   (
     "Event-driven requirement",
     "When a specific event happens, what shall the system do? Use 'When ..., the ... shall ...'.",
+    Phase::Define,
   ),
   (
     "Unwanted behavior",
     "Which failure must be prevented? Use 'If ..., the ... shall not ...'.",
+    Phase::Deliver,
   ),
 ];
 
@@ -142,7 +161,7 @@ pub fn load(
     }
     match event.event_type.as_str() {
       "UserAnswerRecorded"
-        if QUESTIONS.get(answers_so_far).is_some_and(|(label, _)| {
+        if QUESTIONS.get(answers_so_far).is_some_and(|(label, _, _)| {
           event.payload.get("section").and_then(Value::as_str) == Some(*label)
         }) && event
           .payload
@@ -310,18 +329,19 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   let question = QUESTIONS
     .get(count)
     .filter(|_| state == "Interviewing")
-    .map(|(_, q)| *q);
+    .map(|(_, q, _)| *q);
   let answered: Vec<_> = QUESTIONS
     .iter()
     .take(count)
-    .map(|(name, prompt)| json!({"title":name,"prompt":prompt}))
+    .map(|(name, prompt, _)| json!({"title":name,"prompt":prompt}))
     .collect();
   let revision_of = events.first().and_then(|e| e.payload.get("revision_of"));
   // §6A.4 start/resume/status data contract: derive the lock expiry, current lock
   // state, projection status, artifact inventory, and gate summary from the
   // committed log so the shared summary satisfies every command's matrix row.
   let assessment = Assessment::from_events(&events);
-  let gates = draft_gates(&events, &assessment);
+  let evidence = pme_adapter::run(&pme_extraction_context(id, &events));
+  let gates = draft_gates(&events, &assessment, &evidence);
   let lock_expires_at = events
     .iter()
     .rev()
@@ -375,7 +395,8 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
       "question":question,"next_action":action,"last_seq":head.seq,
       "event_count":events.len(),"storage":"fjall",
       "question_counts":{"answered":count,"total":QUESTIONS.len()},
-      "pme_evidence":{"vorp_scored":pme_vorp_scored,"failure_categories_mapped":pme_failure_categories_mapped}
+      "pme_evidence":{"vorp_scored":pme_vorp_scored,"failure_categories_mapped":pme_failure_categories_mapped,
+        "valid":evidence.is_valid(),"invalid_sections":evidence.invalid_sections()}
     }),
     warnings: vec![
       "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).".to_string(),
@@ -504,7 +525,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     .iter()
     .filter(|event| event.event_type == "UserAnswerRecorded")
     .count();
-  let (section, _) = QUESTIONS.get(index).ok_or_else(|| {
+  let (section, _, phase) = QUESTIONS.get(index).ok_or_else(|| {
     failure(
       CMD,
       id,
@@ -525,6 +546,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     "normalized_answer_hash": canonical_sha256(normalized.as_bytes()),
     "supported_gate_ids": supported_gates(index),
     "section": section,
+    "phase": phase.as_str(),
     "answer": text.trim(),
   });
   let answer_input = clarity_web::reducer::ValidatedInput {
@@ -571,6 +593,17 @@ pub fn resume(id: &str) -> Output {
     projection_out_of_sync,
     ..clarity_web::reducer::ValidatedInput::default()
   };
+  // Resume is idempotent for an already-complete session: a plan --resume
+  // --output pass over a SpecComplete interview returns the terminal state
+  // instead of being rejected, so artifact export can proceed.
+  let mut out = summary(CMD, id, &events)?;
+  if out.state == Some(clarity_web::reducer::SessionState::SpecComplete.as_str()) {
+    out.human = format!(
+      "Session already complete in state {}.",
+      clarity_web::reducer::SessionState::SpecComplete.as_str()
+    );
+    return Ok(out);
+  }
   let result_state = reducer_gate(
     &events,
     &ReducerCall {
@@ -582,7 +615,7 @@ pub fn resume(id: &str) -> Output {
     },
   )?;
   let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
-  let mut out = summary(CMD, id, &events)?;
+  out = summary(CMD, id, &events)?;
   out.state = Some(result_state.as_str());
   out.human = format!("Session resumed in state {}.", result_state.as_str());
   Ok(out)
@@ -955,14 +988,19 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
       "Missing answers. Use interview resume to see the next question.",
     ));
   }
-  let scores = Assessment::from_events(&events);
-  if draft_gates(&events, &scores).iter().any(|gate| {
-    !gate.passed
-      && matches!(
-        gate.gate_id,
-        "interview-coverage" | "hole-punching" | "straw-man" | "ears"
-      )
-  }) {
+  let stripped = without_compile_artifacts(&events);
+  let scores = Assessment::from_events(&stripped);
+  let evidence = pme_adapter::run(&pme_extraction_context(id, &stripped));
+  if draft_gates(&stripped, &scores, &evidence)
+    .iter()
+    .any(|gate| {
+      !gate.passed
+        && matches!(
+          gate.gate_id,
+          "interview-coverage" | "hole-punching" | "straw-man" | "ears"
+        )
+    })
+  {
     return Err(failure(
       cmd,
       id,
@@ -1047,7 +1085,7 @@ fn state_bearing_head(events: &[EventEnvelope]) -> Option<&EventEnvelope> {
 fn question_slug(index: usize) -> String {
   QUESTIONS
     .get(index)
-    .map_or("", |(title, _)| *title)
+    .map_or("", |(title, _, _)| *title)
     .chars()
     .map(|c| {
       if c.is_ascii_alphanumeric() {
@@ -1072,10 +1110,17 @@ fn supported_gates(index: usize) -> Vec<String> {
     14..=16 => gates.push("ears".to_string()),
     _ => {}
   }
+  if (1..=6).contains(&index) {
+    gates.push("pme".to_string());
+  }
   gates
 }
 
-fn draft_gates<'a>(events: &'a [EventEnvelope], scores: &'a Assessment) -> Vec<DraftGate<'a>> {
+fn draft_gates<'a>(
+  events: &'a [EventEnvelope],
+  scores: &'a Assessment,
+  pme_evidence: &'a PmeEvidence,
+) -> Vec<DraftGate<'a>> {
   let answers: Vec<_> = events
     .iter()
     .filter(|e| e.event_type == "UserAnswerRecorded")
@@ -1117,13 +1162,33 @@ fn draft_gates<'a>(events: &'a [EventEnvelope], scores: &'a Assessment) -> Vec<D
     },
     DraftGate {
       gate_id: "straw-man",
-      passed: answer(4).is_some_and(|s| !s.trim().is_empty()),
+      passed: pme_evidence.straw_man.passed,
       evidence_event_ids: evidence(4, 1),
     },
     DraftGate {
       gate_id: "ears",
       passed: ears,
       evidence_event_ids: evidence(14, 3),
+    },
+    // §12 pme gate: fails closed on missing/invalid PME evidence. When valid,
+    // cite the answers backing the VORP/antithesis/straw-man evidence; when
+    // invalid, the section names are the reviewer-question evidence before
+    // SpecComplete.
+    DraftGate {
+      gate_id: "pme",
+      passed: pme_evidence.is_valid(),
+      evidence_event_ids: if pme_evidence.invalid_sections().is_empty() {
+        let mut cited = evidence(2, 1);
+        cited.extend(evidence(6, 1));
+        cited.extend(evidence(4, 1));
+        cited
+      } else {
+        pme_evidence
+          .invalid_sections()
+          .into_iter()
+          .map(|s| s as &'a str)
+          .collect()
+      },
     },
   ];
   if scores.risks.is_some() {
@@ -1140,13 +1205,14 @@ fn draft_gates<'a>(events: &'a [EventEnvelope], scores: &'a Assessment) -> Vec<D
       evidence_event_ids: evidence(6, 1),
     });
   }
-  // §26.8: the KIRK16 gate passes when the interview produced the full answer
-  // set (14 zipped sections + EARS + metadata = 16 KIRK16 sections). Shared by
-  // `spec compile` and `gates run` so both sides of the readiness comparison
-  // carry the same gate.
+  // §26.8: the KIRK16 gate is a real contract check — the full answer set,
+  // non-empty content for every zipped section, and valid EARS patterns for
+  // the three requirement sections. Shared by `spec compile` and `gates run`
+  // so both sides of the readiness comparison carry the same gate.
+  let kirk_content_ok = (0..14).all(|i| answer(i).is_some_and(|s| !s.trim().is_empty()));
   gates.push(DraftGate {
     gate_id: "kirk16",
-    passed: answers.len() == QUESTIONS.len(),
+    passed: answers.len() == QUESTIONS.len() && kirk_content_ok && ears,
     evidence_event_ids: evidence(0, QUESTIONS.len()),
   });
   gates
@@ -1159,7 +1225,8 @@ fn draft_gates<'a>(events: &'a [EventEnvelope], scores: &'a Assessment) -> Vec<D
 /// than a single aggregate boolean.
 fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer::GateResult> {
   let scores = Assessment::from_events(events);
-  let draft = draft_gates(events, &scores);
+  let evidence = pme_adapter::run(&pme_extraction_context("canonical", events));
+  let draft = draft_gates(events, &scores, &evidence);
   clarity_web::reducer::REQUIRED_GATES
     .iter()
     .map(|gid| {
@@ -1188,6 +1255,487 @@ fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer:
     .collect()
 }
 
+fn pme_extraction_context(
+  id: &str,
+  events: &[EventEnvelope],
+) -> clarity_web::providers::ExtractionContext {
+  let answers = interview_answers(events);
+  let answer_ids: Vec<String> = events
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded")
+    .take(QUESTIONS.len())
+    .map(|e| e.event_id.clone())
+    .collect();
+  let profile = events
+    .first()
+    .and_then(|e| e.payload.get("profile"))
+    .and_then(Value::as_str)
+    .unwrap_or("");
+  let combined = answers.join("\n").to_lowercase();
+  let mut extra = json!({"answers":answers,"answer_ids":answer_ids});
+  extra["personas"] = pme_personas(&answers);
+  extra["cdi_entries"] = pme_cdi_entries(id, &answers, &answer_ids);
+  extra["nfr"] = pme_nfr(&combined, profile);
+  extra["brutal_truth_weights"] = pme_truth_weights(&combined);
+  clarity_web::providers::ExtractionContext {
+    document_type: Some(profile.to_string()),
+    locale: Some("en".into()),
+    schema: None,
+    extra,
+  }
+}
+
+fn interview_answers(events: &[EventEnvelope]) -> Vec<String> {
+  events
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded")
+    .take(QUESTIONS.len())
+    .filter_map(|e| {
+      e.payload
+        .get("answer")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    })
+    .collect()
+}
+
+// Personas derived by keyword scan of the persona and straw-man answers;
+// severity comes from the specificity heuristic on the straw-man answer.
+fn pme_personas(answers: &[String]) -> Value {
+  use clarity_web::server::calculate_specificity;
+  let persona_text = answers
+    .iter()
+    .enumerate()
+    .filter(|(i, _)| *i == 3 || *i == 4)
+    .map(|(_, a)| a.to_lowercase())
+    .collect::<Vec<_>>();
+  let severity = answers
+    .get(4)
+    .map_or(0.5, |text| round_score(calculate_specificity(text)));
+  let mut limitations = Vec::new();
+  for kind in [
+    "lazy",
+    "distracted",
+    "risk_averse",
+    "impatient",
+    "forgetful",
+  ] {
+    if persona_text.iter().any(|t| t.contains(kind)) {
+      limitations.push(json!({"type": kind, "severity": severity}));
+    }
+    if limitations.len() == 3 {
+      break;
+    }
+  }
+  if limitations.is_empty() {
+    return json!([]);
+  }
+  // One persona object carrying every modeled limitation so the adapter's
+  // `parse_limitations` reads all three slots instead of only the first.
+  json!([{ "limitations": limitations }])
+}
+
+// CDI entries: problem statement (idx 1) and workaround evidence (idx 4).
+fn pme_cdi_entries(id: &str, answers: &[String], answer_ids: &[String]) -> Value {
+  use clarity_web::server::calculate_specificity;
+  let mut entries = Vec::new();
+  for (index, signal_type) in [(1usize, "problem"), (4, "workaround")] {
+    if let Some(text) = answers.get(index) {
+      let specificity = calculate_specificity(text);
+      let strength = if specificity >= 0.6 {
+        "high"
+      } else if specificity >= 0.3 {
+        "mixed"
+      } else {
+        "low"
+      };
+      entries.push(json!({
+        "id": format!("cdi-{id}-{index}"),
+        "participant": format!("interview-{id}"),
+        "signals": [{"content":text,"type":signal_type,"strength":strength}],
+        "outcome": "completed",
+        "source_answer_id": answer_ids.get(index).cloned(),
+      }));
+    }
+  }
+  json!(entries)
+}
+
+// NFR tradeoffs: keyword scan across all answers, persona derived from profile.
+fn pme_nfr(combined: &str, profile: &str) -> Value {
+  let persona_type = match profile {
+    "rust-web-service" | "rust-async-service" => "enterprise",
+    "rust-ui" => "consumer_app",
+    "rust-cli" | "rust-library" | "rust-storage" | "rust-refactor" => "internal_tool",
+    _ => "startup",
+  };
+  let nfr_scan: [(&str, &str, &[&str]); 5] = [
+    (
+      "availability",
+      "high",
+      &["uptime", "availability", "outage", "reliab", "99.", "slas"],
+    ),
+    (
+      "security",
+      "high",
+      &[
+        "security",
+        "auth",
+        "encryption",
+        "audit",
+        "compliance",
+        "privacy",
+        "secret",
+      ],
+    ),
+    (
+      "latency_consistency",
+      "medium",
+      &[
+        "latency",
+        "fast",
+        "slow",
+        "performance",
+        "response time",
+        "p99",
+      ],
+    ),
+    (
+      "scalability",
+      "medium",
+      &[
+        "scal",
+        "load",
+        "throughput",
+        "concurrent",
+        "fleet",
+        "10x",
+        "growth",
+      ],
+    ),
+    (
+      "maintainability",
+      "medium",
+      &[
+        "maintain",
+        "tech debt",
+        "refactor",
+        "operat",
+        "observab",
+        "debug",
+      ],
+    ),
+  ];
+  let mut selected = Vec::new();
+  let mut rejected = Vec::new();
+  for (category, level, keywords) in nfr_scan {
+    if let Some(kw) = keywords.iter().find(|kw| combined.contains(*kw)) {
+      let position = u8::try_from(selected.len() + 1).map_or(5, |p| p);
+      selected.push(json!({
+        "category":category,"priority":level,"position":position,
+        "rationale":format!("Answer evidence: keyword {kw:?} in answers")
+      }));
+    } else {
+      rejected.push(json!({"category":category,"priority":level}));
+    }
+  }
+  json!({
+    "recorded": !selected.is_empty(),
+    "persona": persona_type,
+    "trade_offs": selected,
+    "rejected_categories": rejected
+  })
+}
+
+// Brutal truth weights: keyword scan across all answers. Keys match the
+// adapter's `parse_brutal_truth_weights` snake_case vocabulary.
+fn pme_truth_weights(combined: &str) -> Value {
+  let truth_scan: [(&str, f64, &[&str]); 4] = [
+    ("scale_is_hard", 0.6, &["scale", "fleet", "10x", "growth"]),
+    (
+      "user_value_back_loaded",
+      0.5,
+      &["back-loaded", "backloaded", "long term", "eventually"],
+    ),
+    (
+      "differentiation_back_loaded",
+      0.5,
+      &["differentiat", "compet", "unique"],
+    ),
+    (
+      "sustaining_value_is_hard",
+      0.4,
+      &["sustain", "maintenance", "maintain"],
+    ),
+  ];
+  let mut weights = serde_json::Map::new();
+  for (name, weight, keywords) in truth_scan {
+    if keywords.iter().any(|kw| combined.contains(kw)) {
+      weights.insert(name.to_string(), json!(weight));
+    }
+  }
+  json!(weights)
+}
+
+/// Shared context for the five PME event emitters (§12 contract).
+#[derive(Clone, Copy)]
+struct PmeEventCtx<'a> {
+  cmd: &'static str,
+  id: &'a str,
+  state: &'a str,
+}
+
+fn pme_evidence_events(
+  ctx: PmeEventCtx<'_>,
+  evidence: &PmeEvidence,
+  answers: &[&EventEnvelope],
+) -> Vec<EventEnvelope> {
+  let answer_id = |index: usize| -> Vec<String> {
+    answers
+      .get(index)
+      .map(|e| vec![e.event_id.clone()])
+      .unwrap_or_default()
+  };
+  let invalid = evidence.invalid_sections();
+  let mut events = Vec::new();
+  // 1. VORP scored: score + brutal truth weights + the answer backing VORP (idx 6).
+  if let Some(vorp) = &evidence.vorp_score {
+    events.push(pme_vorp_event(
+      ctx,
+      vorp,
+      &evidence.brutal_truth_weights,
+      &answer_id(6),
+    ));
+  }
+  // 2. Failure categories mapped: the three antithesis points with categories.
+  events.push(pme_antithesis_event(
+    ctx,
+    evidence,
+    invalid.contains(&"antithesis"),
+    &answer_id(2),
+  ));
+  // 3. Human limitations modeled + straw-man traps.
+  events.push(pme_limitations_event(
+    ctx,
+    evidence,
+    &invalid,
+    &answer_id(4),
+  ));
+  // 4. CDI evidence recorded.
+  events.push(pme_cdi_event(ctx, evidence));
+  // 5. NFR tradeoffs recorded.
+  events.push(pme_nfr_event(ctx, evidence, &answer_id(4)));
+  events
+}
+
+fn pme_vorp_event(
+  ctx: PmeEventCtx<'_>,
+  vorp: &clarity_web::domain::assessment::VorpScore,
+  brutal_truth_weights: &[(clarity_web::pme::define::brutal_truths::BrutalTruth, f64)],
+  input_event_ids: &[String],
+) -> EventEnvelope {
+  let (weakest_name, weakest_score) = vorp.weakest_dimension();
+  let weights: serde_json::Map<String, Value> = brutal_truth_weights
+    .iter()
+    .map(|(truth, weight)| (brutal_truth_key(*truth).to_string(), json!(weight)))
+    .collect();
+  let mut ev = session_event(ctx.id, 0, "PmeVorpScored", ctx.cmd, ctx.state);
+  ev.payload = json!({
+    "kind":"gate","gate_id":"vorp","passed":vorp.passes(),"threshold":0.75,"score":vorp.score,
+    "evaluator_version":"pme-adapter-v1","input_event_ids":input_event_ids,
+    "failure_reasons":vorp.recommendations(),
+    "dimensions":{
+      "value":vorp.value_score,"obvious":vorp.obvious_score,
+      "real":vorp.real_score,"possible":vorp.possible_score
+    },
+    "weakest_dimension":{"dimension":weakest_name,"score":weakest_score},
+    "brutal_truth_weights":weights,
+    "replacement_comparison":vorp.replacement_comparison,
+    "justification":vorp.justification
+  });
+  ev
+}
+
+const fn brutal_truth_key(
+  truth: clarity_web::pme::define::brutal_truths::BrutalTruth,
+) -> &'static str {
+  use clarity_web::pme::define::brutal_truths::BrutalTruth;
+  match truth {
+    BrutalTruth::ScaleIsHard => "scale_is_hard",
+    BrutalTruth::UserValueBackLoaded => "user_value_back_loaded",
+    BrutalTruth::DifferentiationBackLoaded => "differentiation_back_loaded",
+    BrutalTruth::SustainingValueHard => "sustaining_value_is_hard",
+  }
+}
+
+fn pme_antithesis_event(
+  ctx: PmeEventCtx<'_>,
+  evidence: &PmeEvidence,
+  antithesis_invalid: bool,
+  input_event_ids: &[String],
+) -> EventEnvelope {
+  let antithesis_points: Vec<Value> = evidence
+    .antithesis
+    .iter()
+    .map(|point| {
+      json!({
+        "statement":point.statement,
+        "failure_categories":point.failure_categories,
+        "specificity":point.specificity
+      })
+    })
+    .collect();
+  // Fixed-size array: always exactly three points (§12 contract).
+  let mean_specificity = evidence
+    .antithesis
+    .iter()
+    .map(|p| round_score(p.specificity))
+    .sum::<f64>()
+    / 3.0;
+  let antithesis_pass = !antithesis_invalid
+    && evidence
+      .antithesis
+      .iter()
+      .all(|p| round_score(p.specificity) >= 0.30)
+    && mean_specificity >= 0.60;
+  let mut ev = session_event(ctx.id, 0, "PmeFailureCategoriesMapped", ctx.cmd, ctx.state);
+  ev.payload = json!({
+    "kind":"gate","gate_id":"antithesis","passed":antithesis_pass,"threshold":0.60,
+    "evaluator_version":"pme-adapter-v1","input_event_ids":input_event_ids,
+    "failure_reasons":evidence.antithesis.iter()
+      .filter(|p| !p.is_valid())
+      .map(|p| format!("Antithesis point missing failure categories: {}", p.statement))
+      .collect::<Vec<_>>(),
+    "antithesis_points":antithesis_points,"mean_specificity":mean_specificity
+  });
+  ev
+}
+
+fn pme_limitations_event(
+  ctx: PmeEventCtx<'_>,
+  evidence: &PmeEvidence,
+  invalid: &[&str],
+  input_event_ids: &[String],
+) -> EventEnvelope {
+  let limitations_pass = !invalid.contains(&"limitations") && !invalid.contains(&"straw_man");
+  let mut ev = session_event(ctx.id, 0, "PmeHumanLimitationsModeled", ctx.cmd, ctx.state);
+  ev.payload = json!({
+    "kind":"gate","gate_id":"limitations","passed":limitations_pass,
+    "evaluator_version":"pme-adapter-v1","input_event_ids":input_event_ids,
+    "limitations":evidence.limitations.iter().zip(evidence.limitation_severities).map(|(l,severity)| json!({
+      "type":format!("{l:?}").to_lowercase(),"severity":severity
+    })).collect::<Vec<_>>(),
+    "straw_man_traps":evidence.straw_man.traps_detected.iter().map(|t| t.label()).collect::<Vec<_>>(),
+    "straw_man_passed":evidence.straw_man.passed
+  });
+  ev
+}
+
+fn pme_cdi_event(ctx: PmeEventCtx<'_>, evidence: &PmeEvidence) -> EventEnvelope {
+  let mut ev = session_event(ctx.id, 0, "PmeCdiEvidenceRecorded", ctx.cmd, ctx.state);
+  ev.payload = json!({
+    "kind":"gate","gate_id":"cdi","passed":evidence.cdi.recorded,
+    "evaluator_version":"pme-adapter-v1",
+    "input_event_ids":evidence.cdi.source_answer_ids,
+    "recorded":evidence.cdi.recorded,
+    "avg_score":evidence.cdi.output.as_ref().map_or(0.0, |o| o.signal_analysis.avg_score),
+    "entry_count":evidence.cdi.output.as_ref().map_or(0, |o| o.entries.len())
+  });
+  ev
+}
+
+fn pme_nfr_event(
+  ctx: PmeEventCtx<'_>,
+  evidence: &PmeEvidence,
+  input_event_ids: &[String],
+) -> EventEnvelope {
+  let mut ev = session_event(ctx.id, 0, "PmeNfrTradeoffsRecorded", ctx.cmd, ctx.state);
+  ev.payload = json!({
+    "kind":"gate","gate_id":"nfr","passed":evidence.nfr.recorded,
+    "evaluator_version":"pme-adapter-v1","input_event_ids":input_event_ids,
+    "persona":evidence.nfr.persona.map_or(Value::Null, |p| json!(format!("{p:?}"))),
+    "selected":evidence.nfr.selected.iter().map(|c| json!({
+      "category":format!("{:?}",c.category),
+      "priority":format!("{:?}",c.priority),
+      "position":c.position
+    })).collect::<Vec<_>>(),
+    "rejected_categories":evidence.nfr.rejected_categories,
+    "summary":evidence.nfr.summary().map(|s| json!({
+      "persona":format!("{:?}",s.persona),
+      "critical_nfrs":s.critical_nfrs.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+      "high_nfrs":s.high_nfrs.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+      "decision_count":s.decision_count,"gate_count":s.gate_count
+    }))
+  });
+  ev
+}
+
+fn phase_order_violation(events: &[EventEnvelope]) -> Option<String> {
+  let mut last_rank = 0;
+  for (index, event) in events
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded")
+    .enumerate()
+  {
+    let expected = QUESTIONS.get(index)?;
+    let phase = event.payload.get("phase").and_then(Value::as_str)?;
+    if phase != expected.2.as_str() {
+      return Some(format!(
+        "answer {index} phase {phase:?} does not match question phase {:?}",
+        expected.2.as_str()
+      ));
+    }
+    let rank = expected.2.rank();
+    if rank < last_rank {
+      return Some("Double Diamond phases must not move backwards".into());
+    }
+    last_rank = rank;
+  }
+  None
+}
+
+fn compile_lattice_report(events: &[EventEnvelope]) -> Value {
+  let answers: Vec<String> = events
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded")
+    .take(QUESTIONS.len())
+    .filter_map(|e| {
+      e.payload
+        .get("answer")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    })
+    .collect();
+  let join_idx = |indices: &[usize]| -> String {
+    indices
+      .iter()
+      .filter_map(|i| answers.get(*i))
+      .cloned()
+      .collect::<Vec<_>>()
+      .join("\n")
+  };
+  let ears_text = join_idx(&[14, 15, 16]);
+  let ears = clarity_web::lattice::ears::parse_requirements(&ears_text);
+  let problem = answers.first().cloned().unwrap_or_default();
+  let solution = answers.get(5).cloned().unwrap_or_default();
+  let inversion = clarity_web::lattice::inversion::invert(&problem, &solution);
+  let effects = clarity_web::lattice::effects::trace_effects(&solution);
+  let premortem_inputs: Vec<&str> = vec![
+    answers.get(12).map_or("", String::as_str),
+    answers.get(13).map_or("", String::as_str),
+  ];
+  let premortem = clarity_web::lattice::premortem::generate_premortem(&solution, &premortem_inputs);
+  json!({
+    "ears":{"requirements":ears.requirements.len(),"errors":ears.errors},
+    "inversion":match inversion {
+      Ok(output) => json!({"challenges":output.challenges.len(),"quality_score":output.quality_score,"critical_count":output.critical_count}),
+      Err(err) => json!({"error":err.to_string()}),
+    },
+    "effects":{"effects":effects.effects.len(),"warnings":effects.warnings},
+    "premortem":{"scenarios":premortem.scenarios.len(),"high_risk":premortem.high_risk_scenarios.len()},
+    "kirk16":{"sections":KirkContract16::SECTION_TITLES.len(),"titles":KirkContract16::SECTION_TITLES}
+  })
+}
 pub fn gates(id: &str, draft: bool) -> Output {
   const CMD: &str = "gates run";
   let all = complete_answers(CMD, id)?;
@@ -1225,9 +1773,10 @@ pub fn gates(id: &str, draft: bool) -> Output {
     return Err(pending);
   }
   let scores = Assessment::from_events(&events);
+  let evidence = pme_adapter::run(&pme_extraction_context(id, &events));
   out.data = json!({
     "assessment": &scores,
-    "gates": draft_gates(&events, &scores),
+    "gates": draft_gates(&events, &scores, &evidence),
     "release_ready": false,
   });
   let label = |present, passed| match (present, passed) {
@@ -1421,42 +1970,27 @@ fn reducer_gate(
   );
   let pme_already_emitted = full.iter().any(|e| e.event_type == "PmeVorpScored");
   if is_compile && !pme_already_emitted {
-    let scores = Assessment::from_events(&without_compile_artifacts(full));
-    let answer_ids: Vec<String> = full
+    // §12: run the domain PME adapter over the stripped log and emit all five
+    // PME evidence events from the resulting bundle. Score the STRIPPED log so
+    // the fixed-index extraction matches `compile`/`summary` (the full log
+    // carries leading lock artifacts that shift answer slots).
+    let stripped = without_compile_artifacts(full);
+    let evidence = pme_adapter::run(&pme_extraction_context(call.id, &stripped));
+    let answer_events: Vec<&EventEnvelope> = stripped
       .iter()
       .filter(|e| e.event_type == "UserAnswerRecorded")
-      .map(|e| e.event_id.clone())
       .collect();
-    if let Some(vorp) = &scores.vorp {
-      let mut ev = session_event(call.id, seq, "PmeVorpScored", call.cmd, current.as_str());
-      ev.payload = json!({
-        "dimensions": {
-          "value": vorp.value_score,
-          "obvious": vorp.obvious_score,
-          "real": vorp.real_score,
-          "possible": vorp.possible_score,
-        },
-        "composite_score": vorp.score,
-        "threshold_passed": vorp.passes(),
-        "evidence_answer_ids": answer_ids,
-      });
-      store
-        .append_event_sync_all(&ev)
-        .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
-      seq += 1;
-    }
-    if let Some(risks) = &scores.risks {
-      let mut ev = session_event(
-        call.id,
-        seq,
-        "PmeFailureCategoriesMapped",
-        call.cmd,
-        current.as_str(),
-      );
-      // §18A.1/§19A.1: the payload must be a JSON object — nest the antithesis
-      // risk array under `antithesis_points` rather than serializing the bare
-      // `[Risk; 3]`, which the store's events.cue validation rejects.
-      ev.payload = json!({ "antithesis_points": risks });
+    for mut ev in pme_evidence_events(
+      PmeEventCtx {
+        cmd: call.cmd,
+        id: call.id,
+        state: current.as_str(),
+      },
+      &evidence,
+      &answer_events,
+    ) {
+      ev.seq = seq;
+      ev.idempotency_key = format!("pme:{}:{seq}", call.id);
       store
         .append_event_sync_all(&ev)
         .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
@@ -1581,42 +2115,33 @@ fn enrich_reducer_event(
   ev
 }
 
-pub fn compile(id: &str) -> Output {
-  const CMD: &str = "spec compile";
-  let all = complete_answers(CMD, id)?;
-  verify_schema_manifest(CMD, id)?;
-  // Compile output must be idempotent across repeated runs: drop the
-  // compile/export artifact events a prior run appended so `last`, the event
-  // log hash, the section zip and the draft gates stay stable. The full log
-  // still seeds `persist_compile_artifacts` so each run appends at a fresh
-  // sequence (avoiding an idempotency-key collision on the same seq).
-  let events = without_compile_artifacts(&all);
-  let mut out = summary(CMD, id, &events)?;
-  let last = events
-    .last()
-    .ok_or_else(|| failure(CMD, id, 7, "SessionNotFound", "Missing answers"))?;
-  let bytes =
-    serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?;
-  let hash = canonical_sha256(&bytes);
-  let profile = events.first().and_then(|e| e.payload.get("profile"));
-  let scores = Assessment::from_events(&events);
-  let gates = draft_gates(&events, &scores);
-  let mut sections: Vec<_> = QUESTIONS
+/// Build the 16 KIRK16 sections (14 zipped questions + EARS + metadata) and
+/// enforce the canonical section-title contract (§26.8).
+#[allow(clippy::too_many_arguments)]
+fn build_kirk_sections(
+  cmd: &'static str,
+  id: &str,
+  events: &[EventEnvelope],
+  last: &EventEnvelope,
+  hash: &str,
+  gates: &[DraftGate],
+) -> Result<Vec<Value>, CliFailure> {
+  let mut sections: Vec<Value> = QUESTIONS
     .iter()
     .take(14)
     .zip(events.iter().skip(1))
     .enumerate()
-    .map(|(index, ((title, _), event))| {
+    .map(|(index, ((title, _, _), event))| {
       json!({
         "index":index,"title":title,"content":event.payload.get("answer"),
         "evidence_event_ids":[event.event_id]
       })
     })
     .collect();
-  let answers = events.iter().skip(15);
-  let requirements = compile_requirements(&events);
-  let ids: Vec<_> = answers.clone().map(|e| &e.event_id).collect();
+  let answers: Vec<_> = events.iter().skip(15).collect();
+  let ids: Vec<String> = answers.iter().map(|e| e.event_id.clone()).collect();
   let content = answers
+    .iter()
     .filter_map(|e| e.payload.get("answer").and_then(Value::as_str))
     .collect::<Vec<_>>()
     .join("\n");
@@ -1630,6 +2155,65 @@ pub fn compile(id: &str) -> Output {
       "event_log_hash":hash,"ai_provider":"clarity-local","model":"kirk-compile-v1",
       "reviewer_panel_results":[],"gate_results":gates}
   }));
+  // §26.8 KIRK16 contract: section titles must match the canonical contract
+  // and every content section must carry evidence.
+  for (index, section) in sections.iter().enumerate() {
+    let title = section.get("title").and_then(Value::as_str).unwrap_or("");
+    if title != KirkContract16::SECTION_TITLES[index] {
+      return Err(failure(
+        cmd,
+        id,
+        5,
+        "SchemaValidationFailed",
+        &format!(
+          "KIRK16 section {index} title {title:?} violates the canonical contract {:?}",
+          KirkContract16::SECTION_TITLES[index]
+        ),
+      ));
+    }
+    if index < 15 {
+      let content = section.get("content").and_then(Value::as_str).unwrap_or("");
+      if content.trim().is_empty() {
+        return Err(failure(
+          cmd,
+          id,
+          5,
+          "SchemaValidationFailed",
+          &format!("KIRK16 section {index} ({title}) has empty content"),
+        ));
+      }
+    }
+  }
+  Ok(sections)
+}
+pub fn compile(id: &str) -> Output {
+  const CMD: &str = "spec compile";
+  let all = complete_answers(CMD, id)?;
+  verify_schema_manifest(CMD, id)?;
+  // Compile output must be idempotent across repeated runs: drop the
+  // compile/export artifact events a prior run appended so `last`, the event
+  // log hash, the section zip and the draft gates stay stable. The full log
+  // still seeds `persist_compile_artifacts` so each run appends at a fresh
+  // sequence (avoiding an idempotency-key collision on the same seq).
+  let events = without_compile_artifacts(&all);
+  // §11 Double Diamond ordering: committed answers must carry the question
+  // bank's phase and never move backwards through the phases.
+  if let Some(violation) = phase_order_violation(&events) {
+    return Err(failure(CMD, id, 7, "InvalidHistory", violation.as_str()));
+  }
+  let mut out = summary(CMD, id, &events)?;
+  let last = events
+    .last()
+    .ok_or_else(|| failure(CMD, id, 7, "SessionNotFound", "Missing answers"))?;
+  let bytes =
+    serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?;
+  let hash = canonical_sha256(&bytes);
+  let profile = events.first().and_then(|e| e.payload.get("profile"));
+  let scores = Assessment::from_events(&events);
+  let evidence = pme_adapter::run(&pme_extraction_context(id, &events));
+  let gates = draft_gates(&events, &scores, &evidence);
+  let sections = build_kirk_sections(CMD, id, &events, last, hash.as_str(), &gates)?;
+  let requirements = compile_requirements(&events);
   // §26.8: the KIRK16 gate passes only when all 16 sections are present. The
   // section list is always built as 14 zipped questions + EARS + metadata, so it
   // is complete exactly when the interview has the full answer set.
@@ -1692,7 +2276,10 @@ pub fn compile(id: &str) -> Output {
     "cue_artifact_id":cue_artifact_id,
     "schema_hashes":{"kirk":kirk_schema_hash,"cue":cue_schema_hash},
     "kirk":kirk,
-    "spec":spec
+    "spec":spec,
+    "pme":{"valid":evidence.is_valid(),"invalid_sections":evidence.invalid_sections(),
+      "vorp_score":evidence.vorp_score.as_ref().map(|vorp| vorp.score)},
+    "lattices":compile_lattice_report(&events)
   });
   out
     .warnings
@@ -1743,7 +2330,7 @@ fn draft_human(id: &str, events: &[EventEnvelope]) -> String {
     QUESTIONS
       .iter()
       .zip(events.iter().skip(1))
-      .map(|((title, _), e)| format!(
+      .map(|((title, _, _), e)| format!(
         "\n{title}\n{}",
         e.payload
           .get("answer")
@@ -1863,5 +2450,133 @@ mod tests {
     assert_eq!(err.exit_code, 11);
     assert_eq!(err.error_code, "RecoveredDegraded");
     assert_eq!(err.state, Some("RecoveredDegraded"));
+  }
+
+  // §12 PME gate contract tests. The dogfood shell defaults the pme gate to
+  // passed:false when no evidence evaluator exists; these pin the gate to the
+  // compiled PmeEvidence so it fails closed on missing evidence and passes on
+  // a complete §12 answer set.
+
+  const PME_RISKS: &str = "technical: Two terminals could save 2 conflicting answers because the database lock expires before commit. | adoption: Developers might ignore warnings because the CLI only shows them after the session ends. | resources: Replaying 10000 answers on every write could exceed the memory budget for small machines.";
+  const PME_PERSONA_FRICTION: &str =
+    "Developers get distracted by multiple terminals and forget which session holds the lock.";
+  const PME_WORKAROUND_FRICTION: &str = "Lazy teams copy answers manually because the CLI latency is unacceptable under load and developers get impatient waiting for the lock; Private example for planning.";
+  const PME_VORP: &str = "Prevent 2 simultaneous submissions from saving answers under the wrong question. | The developer immediately sees a clear message identifying the stale question. | A local interview using 2 concurrent terminals reproduced the issue reliably. | The team can build this using the existing database sequence checks.";
+
+  fn pme_answer_event(seq: u64, answer: &str, profile: Option<&str>) -> EventEnvelope {
+    let mut payload = json!({ "answer": answer });
+    if let Some(profile) = profile {
+      payload["profile"] = json!(profile);
+    }
+    EventEnvelope {
+      session_id: "sid".to_string(),
+      seq,
+      event_id: format!("pme-ev-{seq}"),
+      event_type: "UserAnswerRecorded".to_string(),
+      payload,
+      created_at: "2026-01-01T00:00:00Z".to_string(),
+      idempotency_key: format!("pme-key-{seq}"),
+      schema_version: "1".to_string(),
+      actor: "User".to_string(),
+      prev_event_hash: None,
+      event_hash: None,
+    }
+  }
+
+  /// Complete 17-answer stream matching the §12 evidence slots: idx2 antithesis
+  /// risks, idx3/idx4 friction (personas + replacement), idx6 VORP, idx13-15
+  /// EARS requirements.
+  fn complete_pme_answers() -> Vec<EventEnvelope> {
+    let mut answers = vec!["Example answer".to_string(); 17];
+    answers[0] = "A CLI project".to_string();
+    answers[2] = PME_RISKS.to_string();
+    answers[3] = PME_PERSONA_FRICTION.to_string();
+    answers[4] = PME_WORKAROUND_FRICTION.to_string();
+    answers[6] = PME_VORP.to_string();
+    answers[13] = "The CLI shall save the plan.".to_string();
+    answers[14] = "When resumed, the CLI shall display the next question.".to_string();
+    answers[15] = "If saving fails, the CLI shall not report success.".to_string();
+    answers
+      .iter()
+      .enumerate()
+      .map(|(i, a)| pme_answer_event(i as u64, a, if i == 0 { Some("rust-cli") } else { None }))
+      .collect()
+  }
+
+  fn gate_by_id(
+    results: &[clarity_web::reducer::GateResult],
+    gate_id: &str,
+  ) -> clarity_web::reducer::GateResult {
+    results
+      .iter()
+      .find(|g| g.gate_id == gate_id)
+      .cloned()
+      .expect("gate present in REQUIRED_GATES")
+  }
+
+  #[test]
+  fn pme_gate_passes_on_complete_evidence() {
+    let results = canonical_gate_results(&complete_pme_answers());
+    let pme = gate_by_id(&results, "pme");
+    assert!(
+      pme.passed,
+      "pme gate must pass on a complete §12 answer set; evidence invalid sections not surfaced here"
+    );
+    assert!(
+      !pme.evidence_event_ids.is_empty(),
+      "passing pme gate cites its evidence events"
+    );
+  }
+
+  #[test]
+  fn pme_gate_fails_closed_on_missing_evidence() {
+    // All answers are short freeform: no structured VORP, no antithesis points,
+    // no friction limitations -> StoicMonk trap -> evidence invalid -> gate fails.
+    let answers: Vec<EventEnvelope> = (0..17)
+      .map(|i| {
+        pme_answer_event(
+          i,
+          "Example answer",
+          if i == 0 { Some("rust-cli") } else { None },
+        )
+      })
+      .collect();
+    let results = canonical_gate_results(&answers);
+    assert!(
+      !gate_by_id(&results, "pme").passed,
+      "pme gate must fail closed when PME evidence is invalid"
+    );
+  }
+
+  #[test]
+  fn compile_emits_all_five_pme_events() {
+    // The compile path runs the §12 adapter and emits every PME evidence event.
+    let answers = complete_pme_answers();
+    let evidence = pme_adapter::run(&pme_extraction_context("sid", &answers));
+    assert!(
+      evidence.is_valid(),
+      "test fixture must produce valid evidence: {:?}",
+      evidence.invalid_sections()
+    );
+    let ctx = PmeEventCtx {
+      cmd: "spec compile",
+      id: "sid",
+      state: "SpecComplete",
+    };
+    let refs: Vec<&EventEnvelope> = answers.iter().collect();
+    let events = pme_evidence_events(ctx, &evidence, &refs);
+    let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+    for expected in [
+      "PmeVorpScored",
+      "PmeFailureCategoriesMapped",
+      "PmeHumanLimitationsModeled",
+      "PmeCdiEvidenceRecorded",
+      "PmeNfrTradeoffsRecorded",
+    ] {
+      assert!(
+        types.contains(&expected),
+        "compile path must emit {expected}; got {types:?}"
+      );
+    }
   }
 }

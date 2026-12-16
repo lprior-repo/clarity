@@ -35,9 +35,8 @@
 //!   distinct categories), index 4 is the Straw Man Validation answer
 //!   (current workarounds — used as the replacement comparison), and index 6
 //!   is the VORP Justification answer (`value | obvious | real | possible`).
-//!   The parsing mirrors the advisory heuristics in `interview/assessment.rs`
-//!   (bin crate, not reachable from the library) against the same public
-//!   scoring functions.
+//!   The parsing reuses the single copy of the answer heuristics in
+//!   [`crate::domain::assessment`] (`parse_risks` / `parse_vorp`).
 //! - `answer_ids`: optional JSON array aligned with `answers` (evidence IDs).
 //! - `personas`: optional JSON array; the first persona carrying a
 //!   `limitations` array contributes them. Each limitation is
@@ -194,8 +193,9 @@ impl NfrTradeoffs {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PmeEvidence {
   /// Canonical VORP score (the `domain::assessment` model per §12, computed
-  /// through the PME `VorpCalculator`). `None` when the VORP answer is
-  /// missing, freeform, or unstructured.
+  /// with [`crate::domain::assessment::parse_vorp`] plus the Straw Man
+  /// workarounds as the replacement comparison). `None` when the VORP answer
+  /// is missing, freeform, or unstructured.
   pub vorp_score: Option<VorpScore>,
   /// Exactly three antithesis points, each mapped to one or more failure
   /// categories (§12 `PmeFailureCategoriesMapped`).
@@ -325,7 +325,8 @@ pub fn run(ctx: &ExtractionContext) -> PmeEvidence {
 }
 
 // ============================================================================
-// Answer heuristics (single copy in `crate::domain::assessment`)
+// Answer heuristics: the single copy lives in [`crate::domain::assessment`];
+// this module only maps the parsed risks onto the §12 antithesis model.
 // ============================================================================
 
 fn parse_antithesis(text: Option<&str>) -> [AntithesisPoint; 3] {

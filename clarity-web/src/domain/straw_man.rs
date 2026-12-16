@@ -118,10 +118,14 @@ impl StrawManTrap {
 /// Validate a persona's modeled human limitations against the straw man
 /// traps (§12 `HumanLimitation`↔`StrawManTrap` composition).
 ///
-/// A persona that models no friction at all, or whose limitations average
-/// below [`MIN_REALISM_SEVERITY`], falls into the [`StrawManTrap::StoicMonk`]
-/// trap: real users abandon products at the first sign of difficulty, so
-/// insufficient modeled friction is an unrealistic persona.
+/// The [`StrawManTrap::StoicMonk`] trap fires when no modeled friction
+/// limitation contradicts it: [`StrawManTrap::contradicted_by`] names Lazy,
+/// Distracted, and Impatient, and at least one of those must carry a severity
+/// at or above [`MIN_REALISM_SEVERITY`]. A persona that models no friction at
+/// all, whose friction limitations all sit below the realism floor, or whose
+/// limitations average below the floor, falls into the `StoicMonk` trap: real
+/// users abandon products at the first sign of difficulty, so insufficient
+/// modeled friction is an unrealistic persona.
 #[must_use]
 pub fn validate_limitations(limitations: &[(HumanLimitation, f64)]) -> StrawManValidation {
   if limitations.is_empty() {
@@ -134,7 +138,11 @@ pub fn validate_limitations(limitations: &[(HumanLimitation, f64)]) -> StrawManV
   // Slice lengths are far below 2^53, so the cast is exact in practice.
   #[allow(clippy::cast_precision_loss)]
   let average = total / limitations.len() as f64;
-  if average < MIN_REALISM_SEVERITY {
+  let friction_contradicts_stoic_monk = limitations.iter().any(|(kind, severity)| {
+    StrawManTrap::StoicMonk.contradicted_by().contains(kind)
+      && severity.clamp(0.0, 1.0) >= MIN_REALISM_SEVERITY
+  });
+  if average < MIN_REALISM_SEVERITY || !friction_contradicts_stoic_monk {
     StrawManValidation::new(vec![StrawManTrap::StoicMonk])
   } else {
     StrawManValidation::passing()
@@ -413,6 +421,31 @@ mod tests {
     assert_eq!(validation.trap_count(), 0);
   }
 
+  #[test]
+  fn test_validate_limitations_friction_below_floor_fails() {
+    // Severities average above the floor, but no friction limitation that
+    // contradicts StoicMonk clears it: the persona is still a StoicMonk.
+    let limitations = [
+      (HumanLimitation::RiskAverse, 0.9),
+      (HumanLimitation::Forgetful, 0.9),
+      (HumanLimitation::Lazy, 0.0),
+    ];
+    let validation = validate_limitations(&limitations);
+    assert!(!validation.passed);
+    assert!(validation.has_trap(StrawManTrap::StoicMonk));
+  }
+
+  #[test]
+  fn test_validate_limitations_friction_above_floor_passes() {
+    let limitations = [
+      (HumanLimitation::Distracted, 0.5),
+      (HumanLimitation::RiskAverse, 0.5),
+      (HumanLimitation::Impatient, 0.1),
+    ];
+    let validation = validate_limitations(&limitations);
+    assert!(validation.passed);
+    assert_eq!(validation.trap_count(), 0);
+  }
   #[test]
   fn test_validate_limitations_clamps_severities() {
     // Out-of-range severities are clamped before averaging; a persona of

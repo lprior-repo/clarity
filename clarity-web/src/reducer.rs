@@ -299,9 +299,10 @@ pub struct DerivedIndexUpdate {
   pub value: String,
 }
 
-/// §26.2–7 plus the §12 PME contract: the eight hard gates whose current
-/// validated pass is required before `SpecComplete`. Readiness consumes one
-/// `GatePassed` event per id.
+/// §26.2–7 + §12: the eight hard gates whose current validated pass is required
+/// before `SpecComplete`. Readiness consumes one `GatePassed` event per id.
+///
+/// The `pme` gate fails closed on missing or invalid PME evidence (§12).
 pub const REQUIRED_GATES: [&str; 8] = [
   "required-fields",
   "vorp",
