@@ -1453,9 +1453,9 @@ fn reducer_gate(
         call.cmd,
         current.as_str(),
       );
-      // §18A.1: the event payload must be a JSON object for the Fjall envelope
-      // validator (`payload must be a JSON object`), so stamp the antithesis
-      // array under a key rather than serializing the bare `[Risk; 3]`.
+      // §18A.1/§19A.1: the payload must be a JSON object — nest the antithesis
+      // risk array under `antithesis_points` rather than serializing the bare
+      // `[Risk; 3]`, which the store's events.cue validation rejects.
       ev.payload = json!({ "antithesis_points": risks });
       store
         .append_event_sync_all(&ev)
