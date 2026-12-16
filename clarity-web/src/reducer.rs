@@ -299,9 +299,10 @@ pub struct DerivedIndexUpdate {
   pub value: String,
 }
 
-/// §26.2–7: the seven hard gates whose current validated pass is required before
-/// `SpecComplete`. Readiness consumes one `GatePassed` event per id.
-pub const REQUIRED_GATES: [&str; 7] = [
+/// §26.2–7 plus the §12 PME contract: the eight hard gates whose current
+/// validated pass is required before `SpecComplete`. Readiness consumes one
+/// `GatePassed` event per id.
+pub const REQUIRED_GATES: [&str; 8] = [
   "required-fields",
   "vorp",
   "straw-man",
@@ -309,6 +310,7 @@ pub const REQUIRED_GATES: [&str; 7] = [
   "hole-punching",
   "ears",
   "kirk16",
+  "pme",
 ];
 
 /// §14A.6 reviewer↔evidence-family matrix, reduced to one owning gate per
@@ -1336,7 +1338,7 @@ mod tests {
   }
 
   /// Full canonical readiness prefix: five artifact events, six named reviewer
-  /// passes at confidence >= 0.75, and six per-gate `GatePassed` events.
+  /// passes at confidence >= 0.75, and one `GatePassed` per required gate.
   fn full_readiness_prefix(ctx: &BuildCtx) -> Vec<EventEnvelope> {
     let mut prefix = Vec::new();
     let mut seq = 1u64;

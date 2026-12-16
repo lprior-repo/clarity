@@ -1,5 +1,10 @@
 //! Shared planning types used by the CLI and product management engine.
+use crate::server::{
+  calculate_specificity, validate_o_dimension, validate_p_dimension, validate_r_dimension,
+  validate_v_dimension,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Categories of potential failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -186,6 +191,102 @@ impl Default for VorpScore {
   fn default() -> Self {
     Self::new(0.0, 0.0, 0.0, 0.0)
   }
+}
+
+/// One parsed risk point: failure category, normalized text, specificity score.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParsedRisk {
+  /// The failure category the risk maps to.
+  pub category: FailureCategory,
+  /// The normalized risk text (lowercased, whitespace-collapsed).
+  pub point: String,
+  /// Heuristic specificity score in `[0.0, 1.0]`.
+  pub specificity: f64,
+}
+
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+  text
+    .split(|c: char| !c.is_alphanumeric())
+    .filter(|word| !word.is_empty())
+    .map(str::to_lowercase)
+}
+
+// Word-count and keyword boosts cannot turn repeated filler into evidence.
+fn score(text: &str, heuristic: fn(&str) -> f64) -> f64 {
+  let distinct = words(text).collect::<BTreeSet<_>>();
+  if distinct.len() < 4 {
+    0.0
+  } else {
+    heuristic(text)
+  }
+}
+
+fn risk_point(part: &str) -> Option<(FailureCategory, String, f64)> {
+  let (label, point) = part.split_once(':')?;
+  let category = match label.trim().to_ascii_lowercase().as_str() {
+    "problem" => FailureCategory::ProblemDoesntExist,
+    "adoption" => FailureCategory::NoAdoption,
+    "business" => FailureCategory::BusinessModelFailure,
+    "technical" => FailureCategory::TechnicalInfeasibility,
+    "timing" => FailureCategory::WrongTiming,
+    "competition" => FailureCategory::CompetitiveThreat,
+    "resources" => FailureCategory::ResourceConstraints,
+    _ => return None,
+  };
+  if point.trim().is_empty() {
+    return None;
+  }
+  let normalized = words(point).collect::<Vec<_>>().join(" ");
+  Some((category, normalized, score(point, calculate_specificity)))
+}
+
+/// Parse the three pipe-separated `category: point` risks into distinct points.
+#[must_use]
+pub fn parse_risks(text: &str) -> Option<[ParsedRisk; 3]> {
+  let mut parts = text.split('|');
+  let (c1, p1, s1) = risk_point(parts.next()?)?;
+  let (c2, p2, s2) = risk_point(parts.next()?)?;
+  let (c3, p3, s3) = risk_point(parts.next()?)?;
+  let distinct = p1 != p2 && p2 != p3 && p1 != p3;
+  (parts.next().is_none() && distinct).then_some([
+    ParsedRisk {
+      category: c1,
+      point: p1,
+      specificity: s1,
+    },
+    ParsedRisk {
+      category: c2,
+      point: p2,
+      specificity: s2,
+    },
+    ParsedRisk {
+      category: c3,
+      point: p3,
+      specificity: s3,
+    },
+  ])
+}
+
+/// Parse the four pipe-separated VORP dimensions into a [`VorpScore`].
+#[must_use]
+pub fn parse_vorp(text: &str) -> Option<VorpScore> {
+  if text.trim_start().starts_with("freeform:") {
+    return None;
+  }
+  let mut parts = text.split('|').map(str::trim);
+  let (v, o, r, p) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+  if parts.next().is_some() || [v, o, r, p].contains(&"") {
+    return None;
+  }
+  Some(
+    VorpScore::new(
+      score(v, validate_v_dimension),
+      score(o, validate_o_dimension),
+      score(r, validate_r_dimension),
+      score(p, validate_p_dimension),
+    )
+    .with_justification(text.trim().to_string()),
+  )
 }
 
 #[cfg(test)]

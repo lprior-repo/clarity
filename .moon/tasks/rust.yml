@@ -12,9 +12,16 @@ tasks:
     command: "cargo fmt --all --check"
     description: "Check code formatting (rustfmt)"
     inputs:
-      - "src/**/*.rs"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
       - "/rustfmt.toml"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
       cache: true
       runInCI: true
@@ -23,19 +30,35 @@ tasks:
     command: "cargo fmt --all"
     description: "Auto-fix code formatting"
     inputs:
-      - "src/**/*.rs"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
+      - "/Cargo.lock"
+      - "/rustfmt.toml"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
-      cache: false  # Never cache - always format
+      cache: false
+      runInCI: false
 
   clippy:
     command: "cargo clippy --workspace --all-targets -- -D warnings"
     description: "Lint with Clippy (strict mode, excludes integration-tests)"
     inputs:
-      - "src/**/*.rs"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
       - "/.clippy.toml"
+      - "/clippy.toml"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
       cache: true
       runInCI: true
@@ -48,13 +71,21 @@ tasks:
     script: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings"
     description: "Fast format + lint check (cached, excludes integration-tests)"
     inputs:
-      - "src/**/*.rs"
-      - "tests/**/*.rs"
-      - "/schemas/**/*.cue"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/schemas/**/*.cue"
       - "/rustfmt.toml"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
       - "/.clippy.toml"
+      - "/clippy.toml"
+      - "/scripts/local-launcher"
+      - "/tests/local-kit.sh"
     options:
       cache: true
       runInCI: false
@@ -63,16 +94,24 @@ tasks:
     command: "cargo check --workspace --all-targets"
     description: "Fast type check without building (excludes integration-tests)"
     inputs:
-      - "src/**/*.rs"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
       cache: true
       runInCI: true
 
   schema-vet:
-    script: "cue vet ../schemas/questions.cue && cue vet ../schemas/kirk.cue && cue vet ../schemas/enhanced-bead.cue && cue vet ../schemas/reviewer-report.cue && cue vet ../schemas/events.cue && cue vet ../schemas/clarity-spec.cue"
+    script: "cue vet schemas/questions.cue && cue vet schemas/kirk.cue && cue vet schemas/enhanced-bead.cue && cue vet schemas/reviewer-report.cue && cue vet schemas/events.cue && cue vet schemas/clarity-spec.cue"
     description: "Validate canonical Clarity CUE schemas"
+    inputs:
+      - "/schemas/**/*.cue"
     options:
       cache: false
       runInCI: true
@@ -85,13 +124,23 @@ tasks:
     command: "cargo test --workspace --all-features"
     description: "Run all tests"
     inputs:
-      - "src/**/*.rs"
-      - "tests/**/*.rs"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "clarity-web/tests/**/*.rs"
+      - "e2e-tests/tests/**/*.rs"
       - "/schemas/**/*.cue"
       - "/scripts/local-launcher"
+      - "/tests/local-kit.sh"
       - "$CLARITY_TEST_ARCHIVE"
-      - "Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
+      - "/.clippy.toml"
+      - "/clippy.toml"
     options:
       cache: true
       runInCI: true
@@ -102,9 +151,15 @@ tasks:
     command: "cargo test --doc --workspace"
     description: "Run documentation tests"
     inputs:
-      - "src/**/*.rs"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
       cache: true
       runInCI: true
@@ -113,12 +168,18 @@ tasks:
     command: "cargo test --workspace --lib"
     description: "Run unit tests only"
     inputs:
-      - "src/**/*.rs"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
       cache: true
-      runInCI: true
+      runInCI: false
 
   # ============================================================================
   # STAGE 4: BUILDING
@@ -128,23 +189,35 @@ tasks:
     command: "cargo build --workspace"
     description: "Build all crates (debug mode)"
     inputs:
-      - "src/**/*.rs"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
       - "/schemas/**/*.cue"
-      - "Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
-      cache: true
+      cache: false
       runInCI: true
 
   release:
     command: "cargo build --workspace --release"
     description: "Build release binaries"
     inputs:
-      - "src/**/*.rs"
-      - "Cargo.toml"
+      - "clarity-web/**/*.rs"
+      - "e2e-tests/**/*.rs"
+      - "clarity-web/Cargo.toml"
+      - "e2e-tests/Cargo.toml"
+      - "/Cargo.toml"
       - "/Cargo.lock"
+      - "/rust-toolchain.toml"
+      - "/.moon/toolchain.yml"
+      - "/.cargo/config.toml"
     options:
-      cache: true
+      cache: false
       runInCI: false
 
   # ============================================================================

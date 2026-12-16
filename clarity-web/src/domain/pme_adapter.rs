@@ -68,9 +68,9 @@
 //! [`PmeEvidence::invalid_sections`] names the failing sections so the
 //! reducer can raise reviewer-required questions before `SpecComplete`.
 
-use crate::domain::assessment::{FailureCategory, VorpScore};
+use crate::domain::assessment::{parse_risks, parse_vorp, FailureCategory, VorpScore};
 use crate::domain::straw_man::{validate_limitations, StrawManValidation};
-use crate::pme::define::brutal_truths::{BrutalTruth, VorpCalculator};
+use crate::pme::define::brutal_truths::BrutalTruth;
 use crate::pme::discover::cdi_logger::{
   CdiEntry, CdiLogger, CdiLoggerOutput, CdiSignal, InterviewOutcome, SignalStrength, SignalType,
 };
@@ -80,14 +80,9 @@ use crate::pme::nfr_wizard::{
   TradeOffChoice,
 };
 use crate::providers::ExtractionContext;
-use crate::server::{
-  calculate_specificity, validate_o_dimension, validate_p_dimension, validate_r_dimension,
-  validate_v_dimension,
-};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 // ============================================================================
 // Evidence types
@@ -314,7 +309,11 @@ pub fn run(ctx: &ExtractionContext) -> PmeEvidence {
   PmeEvidence {
     vorp_score: answers
       .get(6)
-      .and_then(|text| score_vorp(text, replacement.as_deref())),
+      .and_then(|text| parse_vorp(text))
+      .map(|score| match replacement {
+        Some(comparison) => score.with_replacement(comparison),
+        None => score,
+      }),
     antithesis: parse_antithesis(answers.get(2).map(String::as_str)),
     limitations,
     limitation_severities,
@@ -326,70 +325,8 @@ pub fn run(ctx: &ExtractionContext) -> PmeEvidence {
 }
 
 // ============================================================================
-// Answer heuristics (mirrors interview/assessment.rs against the same public
-// scoring functions; the bin-side copy is not reachable from the library)
+// Answer heuristics (single copy in `crate::domain::assessment`)
 // ============================================================================
-
-/// One parsed risk point: category, normalized text, specificity score.
-#[derive(Clone, Debug, PartialEq)]
-struct ParsedRisk {
-  category: FailureCategory,
-  point: String,
-  specificity: f64,
-}
-
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-  text
-    .split(|c: char| !c.is_alphanumeric())
-    .filter(|word| !word.is_empty())
-    .map(str::to_lowercase)
-}
-
-// Word-count and keyword boosts cannot turn repeated filler into evidence.
-fn score(text: &str, heuristic: fn(&str) -> f64) -> f64 {
-  let distinct = words(text).collect::<BTreeSet<_>>();
-  if distinct.len() < 4 {
-    0.0
-  } else {
-    heuristic(text)
-  }
-}
-
-fn risk(part: &str) -> Option<(ParsedRisk, String)> {
-  let (label, point) = part.split_once(':')?;
-  let category = match label.trim().to_ascii_lowercase().as_str() {
-    "problem" => FailureCategory::ProblemDoesntExist,
-    "adoption" => FailureCategory::NoAdoption,
-    "business" => FailureCategory::BusinessModelFailure,
-    "technical" => FailureCategory::TechnicalInfeasibility,
-    "timing" => FailureCategory::WrongTiming,
-    "competition" => FailureCategory::CompetitiveThreat,
-    "resources" => FailureCategory::ResourceConstraints,
-    _ => return None,
-  };
-  if point.trim().is_empty() {
-    return None;
-  }
-  let normalized = words(point).collect::<Vec<_>>().join(" ");
-  Some((
-    ParsedRisk {
-      category,
-      point: normalized.clone(),
-      specificity: score(point, calculate_specificity),
-    },
-    normalized,
-  ))
-}
-
-/// Three distinct categorized risks separated by `|`, each mapped to exactly
-/// one PME failure category.
-fn parse_risks(text: &str) -> Option<[ParsedRisk; 3]> {
-  let mut parts = text.split('|');
-  let (first, a) = risk(parts.next()?)?;
-  let (second, b) = risk(parts.next()?)?;
-  let (third, c) = risk(parts.next()?)?;
-  (parts.next().is_none() && a != b && b != c && a != c).then_some([first, second, third])
-}
 
 fn parse_antithesis(text: Option<&str>) -> [AntithesisPoint; 3] {
   match text.and_then(parse_risks) {
@@ -412,27 +349,6 @@ fn parse_antithesis(text: Option<&str>) -> [AntithesisPoint; 3] {
     ],
     None => [invalid_point(), invalid_point(), invalid_point()],
   }
-}
-
-fn score_vorp(text: &str, replacement: Option<&str>) -> Option<VorpScore> {
-  if text.trim_start().starts_with("freeform:") {
-    return None;
-  }
-  let mut parts = text.split('|').map(str::trim);
-  let (v, o, r, p) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-  if parts.next().is_some() || [v, o, r, p].contains(&"") {
-    return None;
-  }
-  let mut calculator = VorpCalculator::new()
-    .with_value(score(v, validate_v_dimension))
-    .with_obvious(score(o, validate_o_dimension))
-    .with_real(score(r, validate_r_dimension))
-    .with_possible(score(p, validate_p_dimension))
-    .with_justification(text.trim().to_string());
-  if let Some(comparison) = replacement {
-    calculator = calculator.with_replacement(comparison.to_string());
-  }
-  Some(calculator.calculate())
 }
 
 // ============================================================================
