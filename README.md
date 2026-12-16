@@ -13,8 +13,6 @@ scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 
 Saved drafts require CUE on PATH. Keep plaintext plans outside your checkout. If you have the [offline Linux kit](docs/local-kit.md), it includes CUE and runs without a build.
 
-The desktop development notes below are historical. The CLI is the active entry point.
-
 ## Table of Contents
 
 - [Overview](#overview)
@@ -31,274 +29,200 @@ The desktop development notes below are historical. The CLI is the active entry 
 
 ## Overview
 
-Clarity is a desktop Rust application that demonstrates modern application development practices with a focus on:
+Clarity is a CLI-first Rust planning tool. It walks an operator through a 17-prompt EARS-style requirements interview, scores each answer, compiles the result into a CUE-validated spec and emits an enhanced bead for downstream tracking. Every step runs locally against an embedded Fjall event store; there is no HTTP server, no cloud dependency and no desktop framework.
 
-- **Functional Programming**: Immutable data structures, pure functions, and explicit error handling
-- **Test-Driven Development**: ATDD (Acceptance Test-Driven Development) with the RED-GREEN-REFACTOR cycle
-- **Type Safety**: Leverage Rust's type system to prevent runtime errors at compile time
-- **Zero-Panic Architecture**: No `unwrap()`, `expect()`, or `panic!()` - proper error handling with `Result<T, E>`
+The workspace has two crates:
 
-The application uses a two-crate architecture with clear separation of concerns:
-- **Frontend**: Dioxus desktop framework
-- **Core**: Shared types, validation, and embedded database layer
+- **`clarity-web`** — the primary CLI, domain logic, Fjall storage, AI provider integration and server functions
+- **`e2e-tests`** — a Rust e2e library plus Playwright specs
+
+Design constraints:
+
+- **Zero-panic architecture**: workspace lints deny `unwrap`, `expect`, `panic`, `todo` and `unimplemented`; `unsafe` is forbidden
+- **Type safety**: typed errors and `Result<T, E>` everywhere; no unchecked indexing or lossy casts in production code
+- **Immutable, committed state**: every accepted answer is committed to Fjall before the next prompt, so sessions survive restarts
+
+### The four binaries
+
+| Binary | Source | Purpose |
+|---|---|---|
+| `clarity-web` | `clarity-web/src/main.rs` | Primary CLI: interview, gates, spec, beads and sessions |
+| `clarity-plan` | `clarity-web/src/bin/clarity-plan.rs` | Guided interview runner that commits each answer and writes a CUE-validated private draft |
+| `clarity-review` | `clarity-web/src/bin/clarity-review.rs` | Compares a saved plan against the live session and writes a reviewer report validated by `schemas/reviewer-report.cue` |
+| `package-local` | `clarity-web/src/bin/package-local.rs` | Builds the offline Linux kit from HEAD |
+
+### The planning pipeline
+
+The pipeline drives an EARS interview → `KirkContract16` → enhanced bead:
+
+1. `clarity-plan` runs the interview. Each answer is one line of up to 8 KiB, saved before the next question; `/pause` stops and prints a resume command.
+2. `clarity-web gates run --draft SESSION_ID` checks interview coverage, scenario gaps and requirement patterns. It never certifies release readiness.
+3. `clarity-web spec compile SESSION_ID` produces the CUE-validated spec (`schemas/clarity-spec.cue`).
+4. `clarity-web beads generate` / `beads emit SESSION_ID` produce the enhanced bead (`schemas/enhanced-bead.cue`).
+5. `clarity-web sessions list` pages through saved sessions (`--limit`, `--after`).
 
 ## Architecture
 
-### Three-Crate Structure
+### Workspace layout
 
 ```
 clarity/
-├── clarity-client/     # Dioxus desktop frontend (UI, components)
-├── clarity-core/       # Shared types, validation, embedded database
-└── migrations/         # SQLx database migrations
+├── clarity-web/                # CLI, domain, storage, server functions
+│   └── src/
+│       ├── main.rs             # clarity-web CLI (interview/gates/spec/beads/sessions)
+│       ├── bin/                # clarity-plan, clarity-review, package-local
+│       ├── interview/          # interview session logic (bead, assessment)
+│       ├── kirk/               # KirkContract16 and progressive discover
+│       ├── lattice/            # quality scoring
+│       ├── providers/          # AI provider integration
+│       ├── server.rs           # server functions (rate limited)
+│       └── storage/            # Fjall event store, redb transcript store
+├── e2e-tests/                  # Rust e2e lib + Playwright specs
+├── schemas/                    # canonical CUE schemas
+├── refactor code/              # Next.js web UI prototype
+├── scripts/                    # launcher wrappers (clarity-plan, clarity-review, local-launcher, package-local)
+└── docs/                       # dogfooding guide, local kit guide, contracts
 ```
 
-### Crate Responsibilities
+### clarity-web
 
-#### clarity-core
-- Shared data models and domain types
-- Input validation and business logic
-- Database operations with SQLx
-- Reusable utilities and error types
-- No framework-specific code
+The `clarity-web` crate carries the whole planning domain:
 
+- **Interview sessions** (`src/interview/`): session state, answer commits, revisions and assessment scoring. These are BIN modules exercised by the `clarity-web` binary's test target.
+- **KirkContract16** (`src/kirk/`): the contract compiled from interview answers, including progressive discover and terminal integration.
+- **Quality lattice** (`src/lattice/`): deterministic scoring of freeform answers (specificity, mean thresholds) without any provider call.
+- **Providers** (`src/providers/`): AI provider resolution and extraction (e.g. OpenCode provider) used by the server functions.
+- **Storage** (`src/storage/`): Fjall event store for sessions and a redb transcript store. Sessions live under `$XDG_DATA_HOME/clarity/fjall` or `$HOME/.local/share/clarity/fjall`; set `CLARITY_FJALL_ROOT` to override.
 
-#### clarity-client
-- Dioxus desktop application
-- Native UI components
-- Client-side state management
-- Direct database integration through clarity-core
-- User interaction handling
+### Server functions
 
-### Technology Stack
+`clarity-web/src/server.rs` exposes plain server functions for AI-backed work: field extraction, field suggestion, quality scoring and straw-man validation. Provider initialization is a lazily-loaded singleton and requests are rate limited per session (10 requests/min). These are library functions for the CLI and the web UI to call — there is no HTTP server, no listening port and no frontend framework attached.
 
-- **Rust**: Latest stable toolchain (2024 edition)
-- **Dioxus 0.7**: Desktop UI framework for Rust
-- **SQLx 0.8**: Compile-time checked database queries
-- **SQLite**: Embedded database with UUID primary keys
-- **Tokio**: Async runtime for Rust
-- **MoonRepo**: Build system with aggressive caching
+### Web UI
 
-### Design Principles
+The web UI is a React 19 / Next.js app under [`refactor code/`](./refactor%20code). It renders the planning flow with `PlanningCoach`, `ArtifactPanel`, `GraphVisualizer` and `StateMachine` components over the four Double Diamond phases: discover, define, develop, deliver. Run it with `npm run dev` from that directory; it is a prototype and does not replace the CLI.
 
-1. **Immutability**: All data structures are immutable by default
-2. **Pure Functions**: No side effects, same input always produces same output
-3. **Explicit Error Handling**: `Result<T, E>` instead of exceptions
-4. **Type Safety**: Catch errors at compile time, not runtime
-5. **Function Composition**: Build complex operations from simple functions
+### CUE schemas
+
+`schemas/` holds the canonical CUE schemas: `questions`, `kirk`, `enhanced-bead`, `reviewer-report`, `events` and `clarity-spec`. Saved drafts and reviewer reports are validated against them with CUE on PATH; `moon run schema-vet` vets the schemas themselves.
+
+### Issue tracking and gates
+
+- **`bd` (beads)** tracks all work; see [AGENTS.md](AGENTS.md) for the workflow.
+- **Moon** runs the gates: `fmt`, `fmt-fix`, `clippy`, `quick`, `check`, `schema-vet`, `test`, `test-doc`, `test-unit`, `build`, `release` and `ci`.
 
 ## Prerequisites
 
-Before you begin, ensure you have the following installed:
-
-### Required Tools
-
-- **Rust**: Latest stable release
-  ```bash
-  rustup --version
-  rustc --version
-  cargo --version
-  ```
-
-- **MoonRepo**: Build system (version 1.0.0 or higher)
-  ```bash
-  moon --version
-  ```
-
-- **SQLx CLI**: Database migration tool
-  ```bash
-  sqlx --version
-  ```
-
-### Installation
-
-#### Installing Rust
-
-If you don't have Rust installed:
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-
-#### Installing MoonRepo
+- **Rust**: 1.90 or newer (Fjall requires it); the verified toolchain is Rust 1.97.0-nightly with Cargo, rustfmt and Clippy
+- **Moon**: 2.6.9 or newer
+- **CUE**: 0.18.0, required only for validating saved drafts and reviewer reports
 
 ```bash
-curl -fsSL https://moonrepo.dev/install/setup.sh | bash
+rustc --version && cargo --version
+moon --version
+cue version
 ```
 
-#### Installing SQLx CLI
-
-```bash
-cargo install sqlx-cli --no-default-features --features rustls,sqlite
-```
-
-### Database Setup
-
-1. **Run migrations** (SQLite database will be created automatically):
-   ```bash
-   moon run :db-migrate
-   ```
+Install Rust with `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` and Moon with `curl -fsSL https://moonrepo.dev/install/setup.sh | bash`.
 
 ## Quick Start
 
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/yourusername/clarity.git
+git clone https://github.com/lprior-repo/clarity.git
 cd clarity
 ```
 
-### 2. Install Dependencies
-
-Moon will automatically manage Rust dependencies:
-```bash
-moon run :check
-```
-
-### 3. Database Setup
-
-Run database migrations:
-```bash
-moon run :db-migrate
-```
-
-### 4. Run the Application
+### 2. Build
 
 ```bash
-moon run :client
+moon run clarity-web:build
 ```
 
-The desktop application will start as a native window.
+### 3. Run an interview
 
-### 5. Verify It's Working
+```bash
+scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
+```
 
-- The application window should open
-- Try interacting with the application
-- Check the terminal for any errors
+Choose a new output directory under an existing parent. Omit `--output` to print the draft in the terminal without running CUE. Each answer is one line; enter `/pause` to save your place and continue later with the printed resume command. See the [dogfooding guide](docs/dogfooding.md) for scoring, revisions and review.
+
+### 4. Verify it works
+
+```bash
+target/debug/clarity-web sessions list
+```
+
+Your session should appear. If CUE is missing, `clarity-plan` exits 7 with a setup message before changing any session.
 
 ## Development Setup
 
-### Initial Setup
+The project uses **MoonRepo** for build operations. Raw cargo commands work but bypass the cache and the gate definitions.
 
-1. **Fork and clone the repository:**
-   ```bash
-   git clone https://github.com/yourusername/clarity.git
-   cd clarity
-   ```
+#### Quick iteration loop (cached)
 
-2. **Set up the database:**
-   ```bash
-   moon run :db-migrate
-   ```
-
-3. **Verify your setup:**
-   ```bash
-   moon run :quick
-   moon run :test
-   ```
-
-### Development Workflow
-
-The project uses **MoonRepo** for all build operations. NEVER use raw cargo commands.
-
-#### Quick Iteration Loop (6-7ms with cache)
-
-When making code changes:
 ```bash
-# Edit your code...
-moon run :quick  # Parallel format + lint check (cached)
+moon run quick    # parallel format + lint check
 ```
 
-#### Before Committing
+#### Before committing
 
-Always run the full pipeline:
 ```bash
-moon run :fmt-fix  # Auto-fix formatting issues
-moon run :ci       # Full CI pipeline (format, lint, test)
+moon run fmt-fix  # auto-fix formatting
+moon run ci       # full pipeline: fmt, clippy, test, test-doc
 ```
 
-#### Running Tests
+#### Running tests
 
 ```bash
-# Run all tests
-moon run :test
-
-# Run only unit tests
-moon run :test-unit
-
-# Run documentation tests
-moon run :test-doc
+moon run test       # all tests (workspace, all features)
+moon run test-unit  # unit tests only
+moon run test-doc   # documentation tests
 ```
 
-#### Type Checking
+Targeted runs go straight to cargo, e.g. `cargo test -p clarity-web interview` for the interview BIN-module tests.
+
+#### Type checking
 
 ```bash
-# Fast type check without building
-moon run :check
-
-# Full build
-moon run :build
+moon run check   # fast type check
+moon run build   # debug build
 ```
 
 ## Available Commands
 
-### Code Quality
+### Moon tasks
 
-- **`moon run :quick`** - Fast format + lint check (cached, 6-7ms)
-- **`moon run :fmt-fix`** - Auto-fix code formatting issues
-- **`moon run :fmt`** - Check code formatting (fails if not formatted)
-- **`moon run :clippy`** - Run Clippy linter (strict mode)
+- **`moon run quick`** — fast format + lint check (cached)
+- **`moon run fmt-fix`** — auto-fix formatting
+- **`moon run fmt`** — check formatting
+- **`moon run clippy`** — Clippy in strict mode (`-D warnings`)
+- **`moon run check`** — fast type check
+- **`moon run schema-vet`** — vet the canonical CUE schemas
+- **`moon run test`** / **`test-unit`** / **`test-doc`** — test suites
+- **`moon run build`** / **`release`** — debug / release builds
+- **`moon run ci`** — full pipeline (fmt, clippy, test, test-doc)
 
-### Testing
+### clarity-web CLI
 
-- **`moon run :test`** - Run all tests (unit, integration, doc)
-- **`moon run :test-unit`** - Run unit tests only
-- **`moon run :test-doc`** - Run documentation tests
-
-### Building
-
-- **`moon run :check`** - Fast type check without building
-- **`moon run :build`** - Build all crates (debug mode)
-- **`moon run :release`** - Build release binaries (optimized)
-
-### Running the Application
-
-- **`moon run :client`** - Run the Dioxus desktop client
-
-### Full Pipeline
-
-- **`moon run :ci`** - Run complete CI pipeline (format, lint, test)
-
-### Database Operations
-
-- **`moon run :db-migrate`** - Run database migrations
-- **`moon run :db-migrate-add <name>`** - Create a new migration
-
-### Individual Crate Builds
-
-- **`moon run :build-core`** - Build clarity-core only
-- **`moon run :build-client`** - Build clarity-client only
-
-### Important: Always Use Moon
-
-**NEVER use raw cargo commands:**
-
-```bash
-# ❌ WRONG
-cargo test
-cargo build
-cargo fmt
-
-# ✅ CORRECT
-moon run :test
-moon run :build
-moon run :fmt-fix
+```
+clarity-web [--json] <command>
 ```
 
-Moon provides:
-- Aggressive caching (6-7ms vs ~450ms for cargo)
-- Parallel execution across crates
-- Dependency-aware builds
-- Consistent environment
+- `interview start --profile <PROFILE>` — start a session (profiles: `rust-cli`, `rust-library`, `rust-web-service`, `rust-async-service`, `rust-storage`, `rust-ui`, `rust-refactor`)
+- `interview answer SESSION_ID [--expected-seq N]` — read one answer from stdin
+- `interview revise SESSION_ID --question N --expected-seq N` — new session with one replaced answer
+- `interview resume SESSION_ID` — continue a partial session
+- `interview status SESSION_ID` — show session state and sequence
+- `interview export SESSION_ID [--raw]` — export the session
+- `interview abort SESSION_ID` — abort a session
+- `gates run SESSION_ID [--draft]` — coverage, scenario gaps and requirement patterns
+- `spec compile SESSION_ID` — compile the CUE-validated spec
+- `beads generate SESSION_ID` / `beads emit SESSION_ID` — produce the enhanced bead
+- `sessions list [--limit N] [--after CURSOR]` — page through saved sessions
+
+`scripts/clarity-plan` and `scripts/clarity-review` are thin wrappers around the `clarity-plan` and `clarity-review` binaries; `scripts/package-local` builds the offline Linux kit.
 
 ## Testing Philosophy
 
@@ -341,12 +265,12 @@ For every feature, follow this cycle:
 
 ### Zero-Panic Architecture
 
-This project has strict rules:
+This project has strict rules, enforced by workspace lints:
 
-- **No `unwrap()`** - Use `?` operator or proper error handling
-- **No `expect()`** - Handle errors gracefully
-- **No `panic!()`** - Return `Result<T, E>` instead
-- **No `todo!()` or `unimplemented!()`** - Write tests first
+- **No `unwrap()`** — use `?` or proper error handling
+- **No `expect()`** — handle errors gracefully
+- **No `panic!()`** — return `Result<T, E>` instead
+- **No `todo!()` or `unimplemented!()`** — write tests first
 
 **Example:**
 
@@ -366,108 +290,55 @@ fn get_user(id: &str) -> Result<User, DbError> {
 ### Running Tests
 
 ```bash
-# Run all tests
-moon run :test
-
-# Run specific test
-moon run :test -- user::tests::test_create_user
-
-# Run tests with output
-moon run :test -- --nocapture
-
-# Run tests in release mode (faster)
-moon run :test --release
+moon run test
+moon run test -- user::tests::test_create_user   # specific test
+moon run test -- --nocapture                     # with output
 ```
 
-For more detailed testing guidelines, see [AGENTS.md](AGENTS.md).
+The `interview` modules (`bead.rs`, `assessment.rs`) are BIN modules: their tests run under the `clarity-web` binary target, so use `cargo test -p clarity-web <filter>` for them. For more detailed testing guidelines, see [AGENTS.md](AGENTS.md).
 
 ## CI/CD Pipeline
 
-This project uses a comprehensive CI/CD pipeline with GitHub Actions and MoonRepo.
+The gate pipeline is defined in `.moon/tasks/rust.yml` and runs locally with `moon run ci`:
 
-### Pipeline Stages
+1. `fmt` — rustfmt check
+2. `clippy` — Clippy in strict mode (`-D warnings`); any warning fails
+3. `test` — all workspace tests with all features
+4. `test-doc` — documentation tests
 
-The CI pipeline runs in three parallel jobs:
-
-#### 1. Code Quality (Fast Feedback)
-- Check code formatting with rustfmt
-- Run Clippy linter in strict mode
-- Fails if any warnings are found
-
-#### 2. Test (Parallel)
-- Run tests on stable and nightly Rust
-- Execute unit tests and integration tests
-- Run documentation tests
-
-#### 3. Build (Release)
-- Build release binaries for all crates
-- Upload artifacts for deployment
-- Verify production build works
-
-### Performance
-
-MoonRepo provides aggressive caching:
-- **Cached tasks**: 6-7ms (vs ~450ms uncached)
-- **Parallel execution**: All crates build simultaneously
-- **Dependency awareness**: Only rebuild what changed
-
-### Running CI Locally
-
-Before pushing, always run:
-```bash
-moon run :ci
-```
-
-This runs the complete pipeline:
-1. Code formatting check
-2. Clippy linting (strict mode)
-3. All tests (unit, integration, doc)
-
-### CI Configuration
-
-The CI pipeline is defined in `.github/workflows/ci.yml` and mirrors the local Moon tasks.
+`schema-vet` vets the canonical CUE schemas and runs in CI. Before pushing, always run `moon run ci` and confirm it is green.
 
 ## Project Structure
 
 ```
 clarity/
-├── .github/
-│   └── workflows/
-│       └── ci.yml              # CI/CD pipeline configuration
-├── .moon/
-│   ├── tasks.yml               # Moon task definitions
-│   └── workspace.yml           # Moon workspace configuration
-├── .beads/
-│   └── issues.jsonl            # Issue tracking (beads)
-├── clarity-client/             # Desktop application
-│   ├── src/
-│   │   ├── main.rs
-│   │   ├── components/
-│   │   └── routes/
-│   └── Cargo.toml
-├── clarity-core/               # Shared business logic
-│   ├── src/
-│   │   ├── models/
-│   │   ├── validation/
-│   │   ├── db/
-│   │   └── lib.rs
-│   ├── migrations/             # Database migrations
-│   │   └── 001_initial_schema.sql
-│   └── Cargo.toml
-├── migrations/                 # Symlink to clarity-core/migrations
-├── Cargo.toml                  # Workspace configuration
-├── Cargo.lock
-├── AGENTS.md                   # Development guidelines for AI agents
-└── README.md                   # This file
+├── clarity-web/                # primary crate: CLI, domain, storage, server functions
+│   ├── src/main.rs             # clarity-web binary
+│   ├── src/bin/                # clarity-plan, clarity-review, package-local
+│   ├── src/server.rs           # server functions (AI providers, rate limiting)
+│   └── src/storage/            # Fjall event store, redb transcript store
+├── e2e-tests/                  # Rust e2e lib + Playwright specs
+│   ├── lib.rs
+│   └── tests/                  # mode-switching, progressive-discover, refine-cycle
+├── schemas/                    # canonical CUE schemas
+│   ├── questions.cue
+│   ├── kirk.cue
+│   ├── enhanced-bead.cue
+│   ├── reviewer-report.cue
+│   ├── events.cue
+│   └── clarity-spec.cue
+├── refactor code/              # Next.js web UI prototype (React 19)
+├── scripts/                    # launcher wrappers
+│   ├── clarity-plan
+│   ├── clarity-review
+│   ├── local-launcher          # entry point shipped inside the offline kit
+│   └── package-local
+├── docs/                       # dogfooding guide, local kit guide, contracts
+├── .beads/                     # beads issue tracker data
+├── .moon/                      # MoonRepo task and toolchain configuration
+├── AGENTS.md                   # development guidelines for AI agents
+└── README.md                   # this file
 ```
-
-### Key Directories
-
-- **`clarity-client/`**: Dioxus desktop UI with components and routes
-- **`clarity-core/`**: Shared types, validation, and embedded database
-- **`migrations/`**: SQLx database migrations
-- **`.moon/`**: MoonRepo build configuration
-- **`.github/`**: CI/CD pipeline configuration
 
 ## Contributing
 
@@ -477,182 +348,57 @@ We welcome contributions! Please follow these guidelines.
 
 AI agents should read [AGENTS.md](AGENTS.md) for detailed development practices. Key requirements:
 
-1. **Load Required Skills**:
-   - `/tdd15` - 15-phase TDD workflow
-   - `/zjj` - Workspace isolation with Jujutsu
-   - `/functional-rust-generator` - Zero-panic functional patterns
-
-2. **Follow ATDD**:
-   - Write tests FIRST
-   - Follow RED-GREEN-REFACTOR cycle
-   - Test edge cases and failure modes
-
-3. **Use Moon Commands**:
-   - Never use raw cargo commands
-   - Always use `moon run :task-name`
-   - Run `moon run :ci` before completing work
-
-4. **Zero-Panic Code**:
-   - No `unwrap()`, `expect()`, or `panic!()`
-   - Use `Result<T, E>` with proper error propagation
-   - Functional patterns: `map()`, `and_then()`, combinators
+1. **Load Required Skills**: `holzman-rust` and `functional-rust` before any Rust work
+2. **Follow ATDD**: write tests first, follow the RED-GREEN-REFACTOR cycle
+3. **Use Moon Commands**: `moon run ci` before completing work
+4. **Zero-Panic Code**: no `unwrap()`, `expect()`, or `panic!()`
 
 ### For Human Contributors
 
-#### Setting Up Development Environment
+1. **Fork and clone** the repository and create a feature branch
+2. **Verify your setup**: `moon run quick` and `moon run test`
+3. **Write tests first**, then implement
+4. **Run the full pipeline** (`moon run fmt-fix`, `moon run ci`) before pushing
+5. **Open a pull request** with a clear description and reference to related beads issues
 
-1. **Fork and clone** the repository
-2. **Create a feature branch**:
-   ```bash
-   git checkout -b feature/your-feature-name
-   ```
-3. **Set up the database** (see [Prerequisites](#prerequisites))
-4. **Run tests** to verify setup:
-   ```bash
-   moon run :test
-   ```
+Follow conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`.
 
-#### Making Changes
+All submissions go through review: automated gates (`moon run ci`) plus human review for code quality and design.
 
-1. **Write tests first** following ATDD principles
-2. **Implement the feature** to make tests pass
-3. **Run the full pipeline**:
-   ```bash
-   moon run :fmt-fix
-   moon run :ci
-   ```
-4. **Ensure all tests pass**
-
-#### Commit Guidelines
-
-Follow conventional commits:
-
-- `feat:` - New feature
-- `fix:` - Bug fix
-- `refactor:` - Code refactoring
-- `test:` - Adding or updating tests
-- `docs:` - Documentation changes
-- `chore:` - Maintenance tasks
-
-Examples:
-```
-feat: add user authentication
-fix: handle database connection timeout
-refactor: simplify error handling in user module
-test: add edge case tests for email validation
-```
-
-#### Submitting Changes
-
-1. **Push your branch**:
-   ```bash
-   git push origin feature/your-feature-name
-   ```
-
-2. **Create a Pull Request** with:
-   - Clear description of changes
-   - Reference to related issues (if any)
-   - Screenshots for UI changes (if applicable)
-
-3. **Address review feedback**:
-   - Make requested changes
-   - Ensure CI passes
-   - Respond to all comments
-
-#### Code Review Process
-
-All submissions go through review:
-- Automated checks (CI pipeline)
-- Human review for code quality and design
-- Testing verification
-
-#### Code Style
-
-- Follow Rust standard naming conventions
-- Use functional patterns (iterators, combinators)
-- Prefer immutable data structures
-- Document public APIs with rustdoc
-- Keep functions small and focused
-
-### Issue Tracking
-
-We use "beads" for issue tracking. See [AGENTS.md](AGENTS.md) for details on working with beads.
+We use "beads" (`bd`) for issue tracking. See [AGENTS.md](AGENTS.md) for details on working with beads.
 
 ## Troubleshooting
 
-For comprehensive troubleshooting information, see the [Troubleshooting Guide](docs/troubleshooting.md).
+For interview workflows, scoring and review details, see the [dogfooding guide](docs/dogfooding.md). Common CLI exit codes:
 
-### Quick Links
+| Exit code | Meaning | Action |
+|---|---|---|
+| 2 | Invalid page cursor (`InvalidPage`) | Pass the returned `next_cursor` unchanged to `--after` |
+| 3 | Stale question (`StaleQuestion`) or command not allowed in state | Resume the session, or check `interview status SESSION_ID` |
+| 6 | Database already open (`DatabaseAlreadyOpen`) | Wait for the other command to finish; never remove the lock file |
+| 7 | CUE missing, or `CommitOutcomeUnknown` | Install CUE or use the offline kit; check `interview status SESSION_ID` before retrying |
 
-- [Database Issues](docs/troubleshooting.md#database-issues) - Connection problems, migrations, permissions
-- [Build & Compilation Issues](docs/troubleshooting.md#build--compilation-issues) - Moon, Cargo, Clippy errors
-- [Testing Issues](docs/troubleshooting.md#testing-issues) - Test failures, panics, flaky tests
-- [Runtime Issues](docs/troubleshooting.md#runtime-issues) - Port conflicts, WebSocket, performance
-- [Development Environment Issues](docs/troubleshooting.md#development-environment-issues) - Tool setup, editor integration
-- [Performance Issues](docs/troubleshooting.md#performance-issues) - Compile times, test execution
-
-### Quick Diagnostics
-
-If you're experiencing issues, run these commands first:
-
-```bash
-# Check your environment
-rustc --version && cargo --version && moon --version
-
-# Check database
-ls -la clarity.db
-
-# Check build status
-moon run :quick
-```
-
-### Common Issues
-
-**Database connection issues:**
-```bash
-# Re-run migrations to recreate database
-moon run :db-migrate
-```
-
-**Moon command not found:**
-```bash
-curl -fsSL https://moonrepo.dev/install/setup.sh | bash
-```
-
-**Clippy warnings:**
-```bash
-# NEVER modify clippy config - fix the code instead
-moon run :clippy
-# See docs/troubleshooting.md for zero-unwrap patterns
-```
-
-**Tests failing:**
-```bash
-# Ensure database is set up
-moon run :db-migrate
-moon run :test
-```
-
-For detailed solutions to these and other issues, see the full [Troubleshooting Guide](docs/troubleshooting.md).
+Plaintext sessions live under `$XDG_DATA_HOME/clarity/fjall` (or `$HOME/.local/share/clarity/fjall`); set `CLARITY_FJALL_ROOT` to override. Keep that location consistent across commands and never commit it.
 
 ## License
 
-MIT License - see LICENSE file for details
+MIT License (declared in the workspace `Cargo.toml`)
 
 ## Acknowledgments
 
 Built with:
 - [Rust](https://www.rust-lang.org/)
-- [Dioxus](https://dioxuslabs.com/)
-- [SQLx](https://github.com/launchbadge/sqlx)
-- [MoonRepo](https://moonrepo.dev/)
+- [Fjall](https://crates.io/crates/fjall) — embedded event store
+- [CUE](https://cuelang.org/) — schema validation
+- [MoonRepo](https://moonrepo.dev/) — build system
+- [Playwright](https://playwright.dev/) — e2e tests
 
 ## Resources
 
 - [Rust Documentation](https://doc.rust-lang.org/)
-- [Dioxus Guide](https://dioxuslabs.com/learn/0.7/)
-- [SQLx Guide](https://docs.rs/sqlx/)
 - [MoonRepo Documentation](https://moonrepo.dev/docs)
+- [Dogfooding guide](docs/dogfooding.md)
+- [Offline Linux kit guide](docs/local-kit.md)
 
 ---
 
