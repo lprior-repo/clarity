@@ -893,7 +893,7 @@ fn emit_terminal_chain(
   current: SessionState,
   seq: &mut u64,
   input: &ValidatedInput,
-  prefix: &[EventEnvelope],
+  _prefix: &[EventEnvelope],
 ) {
   // §14A.3: six distinct named reviewers, confidence derived from the gate each
   // owns; readiness only accepts passes at or above the 0.75 floor.
@@ -905,7 +905,7 @@ fn emit_terminal_chain(
       current,
       json!({
         "reviewer": reviewer,
-        "confidence": input.reviewer_confidence(reviewer, prefix),
+        "confidence": input.reviewer_confidence(reviewer),
         "gate_id": gate_id,
       }),
     ));
