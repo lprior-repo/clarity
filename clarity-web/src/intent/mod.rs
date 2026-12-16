@@ -45,7 +45,7 @@ pub mod validation;
 // Re-export core types at module level for convenience
 pub use interview::types::{
   Answer, Conflict, ConflictResolution, Gap, InterviewSession, InterviewStage, Perspective,
-  Profile, Question, QuestionCategory, QuestionPriority,
+  Question, QuestionCategory, QuestionPriority, RustProfile,
 };
 
 // Re-export spec types

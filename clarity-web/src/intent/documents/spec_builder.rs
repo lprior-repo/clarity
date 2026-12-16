@@ -13,7 +13,7 @@
 
 use itertools::Itertools;
 
-use crate::intent::interview::types::{Answer, InterviewSession, Profile};
+use crate::intent::interview::types::{Answer, InterviewSession, RustProfile};
 use crate::intent::types::{AIHints, Behavior, Feature, ImplementationHints, SecurityHints, Spec};
 use crate::intent::util::contains_any_ignore_case;
 
@@ -68,7 +68,7 @@ pub fn extract_features_from_answers(answers: &[Answer]) -> Vec<String> {
 
 /// Extract API behaviors (methods, paths, status codes)
 #[must_use]
-pub fn extract_behaviors_from_answers(answers: &[Answer], _profile: &Profile) -> String {
+pub fn extract_behaviors_from_answers(answers: &[Answer], _profile: &RustProfile) -> String {
   let api_answers: Vec<&Answer> = answers
     .iter()
     .filter(|answer| {
@@ -284,7 +284,21 @@ pub fn create_test_spec(behavior_count: usize) -> Spec {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp, clippy::needless_collect, clippy::unnecessary_debug_formatting, clippy::match_same_arms, clippy::option_if_let_else, clippy::suspicious_else_formatting, clippy::manual_let_else, clippy::match_wild_err_arm, clippy::match_like_matches_macro, clippy::needless_pass_by_value)]
+#[allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::float_cmp,
+  clippy::needless_collect,
+  clippy::unnecessary_debug_formatting,
+  clippy::match_same_arms,
+  clippy::option_if_let_else,
+  clippy::suspicious_else_formatting,
+  clippy::manual_let_else,
+  clippy::match_wild_err_arm,
+  clippy::match_like_matches_macro,
+  clippy::needless_pass_by_value
+)]
 mod tests {
   use super::*;
   use crate::intent::interview::types::Perspective;
@@ -306,7 +320,7 @@ mod tests {
   fn make_test_session(answers: Vec<Answer>) -> InterviewSession {
     InterviewSession {
       id: "test".to_string(),
-      profile: Profile::Api,
+      profile: RustProfile::RustWebService,
       created_at: "2024-01-01".to_string(),
       updated_at: "2024-01-01".to_string(),
       completed_at: None,
@@ -421,7 +435,7 @@ mod tests {
   fn test_extract_behaviors_from_answers_empty() {
     let answers = vec![make_test_answer("What is your name?", "John")];
 
-    let behaviors = extract_behaviors_from_answers(&answers, &Profile::Api);
+    let behaviors = extract_behaviors_from_answers(&answers, &RustProfile::RustWebService);
     assert!(behaviors.contains("// Define API behaviors here"));
   }
 
@@ -432,7 +446,7 @@ mod tests {
       make_test_answer("What paths?", "/api/v1"),
     ];
 
-    let behaviors = extract_behaviors_from_answers(&answers, &Profile::Api);
+    let behaviors = extract_behaviors_from_answers(&answers, &RustProfile::RustWebService);
     assert!(behaviors.contains("// API behaviors from interview"));
   }
 }

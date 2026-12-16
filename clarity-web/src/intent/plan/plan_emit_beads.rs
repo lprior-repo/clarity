@@ -10,7 +10,7 @@
 #![warn(clippy::nursery)]
 #![forbid(unsafe_code)]
 
-use crate::intent::interview::types::{Answer, InterviewSession, InterviewStage, Profile};
+use crate::intent::interview::types::{Answer, InterviewSession, InterviewStage, RustProfile};
 use crate::intent::plan::types::{ExecutionPlan, PlanBead, PlanError, PlanPhase};
 use std::collections::HashSet;
 
@@ -386,14 +386,15 @@ fn update_plan_phases(plan: &mut ExecutionPlan) {
 /// # Returns
 /// Vector of profile-specific beads
 #[must_use]
-pub fn generate_profile_beads(profile: Profile, phase: u32) -> Vec<PlanBead> {
+pub fn generate_profile_beads(profile: RustProfile, phase: u32) -> Vec<PlanBead> {
   match profile {
-    Profile::Api => generate_api_beads(phase),
-    Profile::Cli => generate_cli_beads(phase),
-    Profile::Event => generate_event_beads(phase),
-    Profile::Data => generate_data_beads(phase),
-    Profile::Workflow => generate_workflow_beads(phase),
-    Profile::Ui => generate_ui_beads(phase),
+    RustProfile::RustWebService => generate_api_beads(phase),
+    RustProfile::RustCli => generate_cli_beads(phase),
+    RustProfile::RustAsyncService => generate_event_beads(phase),
+    RustProfile::RustStorage => generate_data_beads(phase),
+    RustProfile::RustRefactor => generate_workflow_beads(phase),
+    RustProfile::RustUi => generate_ui_beads(phase),
+    RustProfile::RustLibrary => generate_library_beads(phase),
   }
 }
 
@@ -508,6 +509,28 @@ fn generate_workflow_beads(phase: u32) -> Vec<PlanBead> {
     .collect()
 }
 
+fn generate_library_beads(phase: u32) -> Vec<PlanBead> {
+  let tasks = [
+    ("library-public-api", "Define public API surface", 2),
+    ("library-type-contracts", "Encode type contracts", 3),
+    ("library-semver", "Establish semver policy", 1),
+    ("library-property-tests", "Add property tests", 2),
+  ];
+
+  tasks
+    .iter()
+    .filter_map(|(id, title, effort)| {
+      PlanBead::new((*id).to_string(), title.to_string(), phase)
+        .ok()
+        .map(|b| {
+          b.with_description(format!("Library task: {title}"))
+            .with_effort(*effort)
+            .with_tag("library".to_string())
+        })
+    })
+    .collect()
+}
+
 fn generate_ui_beads(phase: u32) -> Vec<PlanBead> {
   let tasks = [
     ("ui-components", "Create UI components", 3),
@@ -554,7 +577,7 @@ mod tests {
   fn create_test_session() -> InterviewSession {
     let mut session = InterviewSession::new(
       "test-session".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-02-27T00:00:00Z".to_string(),
     );
     // Advance to refinement stage
@@ -634,7 +657,7 @@ mod tests {
   fn test_emit_beads_discovery_stage() {
     let session = InterviewSession::new(
       "test".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-02-27T00:00:00Z".to_string(),
     );
     let mut plan = create_test_plan();
@@ -844,7 +867,7 @@ mod tests {
 
   #[test]
   fn test_generate_profile_beads_api() {
-    let beads = generate_profile_beads(Profile::Api, 1);
+    let beads = generate_profile_beads(RustProfile::RustWebService, 1);
     assert!(!beads.is_empty());
 
     for bead in &beads {
@@ -855,7 +878,7 @@ mod tests {
 
   #[test]
   fn test_generate_profile_beads_cli() {
-    let beads = generate_profile_beads(Profile::Cli, 2);
+    let beads = generate_profile_beads(RustProfile::RustCli, 2);
     assert!(!beads.is_empty());
 
     for bead in &beads {
@@ -867,12 +890,12 @@ mod tests {
   #[test]
   fn test_generate_profile_beads_all_profiles() {
     let profiles = [
-      Profile::Api,
-      Profile::Cli,
-      Profile::Event,
-      Profile::Data,
-      Profile::Workflow,
-      Profile::Ui,
+      RustProfile::RustWebService,
+      RustProfile::RustCli,
+      RustProfile::RustAsyncService,
+      RustProfile::RustStorage,
+      RustProfile::RustRefactor,
+      RustProfile::RustUi,
     ];
 
     for profile in profiles {

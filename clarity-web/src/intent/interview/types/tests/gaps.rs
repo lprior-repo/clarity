@@ -15,10 +15,10 @@
 use std::collections::HashMap;
 
 use crate::intent::interview::types::{
-  Answer, Gap, InterviewError, InterviewSession, InterviewSessionError, Perspective, Profile,
+  Answer, Gap, InterviewError, InterviewSession, InterviewSessionError, Perspective, RustProfile,
 };
 
-fn make_session(profile: Profile) -> InterviewSession {
+fn make_session(profile: RustProfile) -> InterviewSession {
   InterviewSession::new(
     "test-session".to_string(),
     profile,
@@ -28,7 +28,7 @@ fn make_session(profile: Profile) -> InterviewSession {
 
 #[test]
 fn detect_gaps_handles_no_answers() {
-  let session = make_session(Profile::Api);
+  let session = make_session(RustProfile::RustWebService);
   let gaps = session.detect_gaps();
 
   assert_eq!(gaps.len(), 5);
@@ -38,7 +38,7 @@ fn detect_gaps_handles_no_answers() {
 
 #[test]
 fn detect_gaps_handles_partial_answers() {
-  let mut session = make_session(Profile::Api);
+  let mut session = make_session(RustProfile::RustWebService);
   let mut extracted = HashMap::new();
   extracted.insert(
     "base_url".to_string(),
@@ -66,7 +66,7 @@ fn detect_gaps_handles_partial_answers() {
 
 #[test]
 fn get_blocking_gaps_filters_correctly() {
-  let mut session = make_session(Profile::Api);
+  let mut session = make_session(RustProfile::RustWebService);
   session.gaps = vec![
     Gap {
       id: "gap-1".to_string(),
@@ -98,7 +98,7 @@ fn get_blocking_gaps_filters_correctly() {
 
 #[test]
 fn resolve_gap_validates_and_updates_state() {
-  let mut session = make_session(Profile::Api);
+  let mut session = make_session(RustProfile::RustWebService);
   session.gaps.push(Gap {
     id: "gap-base_url".to_string(),
     field: "base_url".to_string(),
@@ -133,7 +133,7 @@ fn resolve_gap_validates_and_updates_state() {
 
 #[test]
 fn can_proceed_blocks_on_unresolved_blocking_gap() {
-  let mut session = make_session(Profile::Api);
+  let mut session = make_session(RustProfile::RustWebService);
   session.gaps.push(Gap {
     id: "gap-1".to_string(),
     field: "test".to_string(),

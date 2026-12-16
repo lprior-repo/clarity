@@ -229,7 +229,21 @@ fn get_string_field(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp, clippy::needless_collect, clippy::unnecessary_debug_formatting, clippy::match_same_arms, clippy::option_if_let_else, clippy::suspicious_else_formatting, clippy::manual_let_else, clippy::match_wild_err_arm, clippy::match_like_matches_macro, clippy::needless_pass_by_value)]
+#[allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::float_cmp,
+  clippy::needless_collect,
+  clippy::unnecessary_debug_formatting,
+  clippy::match_same_arms,
+  clippy::option_if_let_else,
+  clippy::suspicious_else_formatting,
+  clippy::manual_let_else,
+  clippy::match_wild_err_arm,
+  clippy::match_like_matches_macro,
+  clippy::needless_pass_by_value
+)]
 mod tests {
   use super::*;
 
@@ -238,7 +252,7 @@ mod tests {
       "action": "ask_question",
       "session": {
         "id": "s1",
-        "profile": "api",
+        "profile": "rust-web-service",
         "created_at": "2024-01-01",
         "updated_at": "2024-01-01",
         "stage": "discovery"
@@ -325,7 +339,7 @@ mod tests {
       "action": "generate_beads",
       "session": {
         "id": "s1",
-        "profile": "api",
+        "profile": "rust-web-service",
         "created_at": "2024-01-01",
         "updated_at": "2024-01-01",
         "stage": "complete"

@@ -3,12 +3,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
   conflict_detection, Answer, Conflict, ConflictDetectionError, Gap, InterviewError,
-  InterviewSession, InterviewSessionError, InterviewStage, Profile,
+  InterviewSession, InterviewSessionError, InterviewStage, RustProfile,
 };
 
 impl InterviewSession {
   #[must_use]
-  pub fn new(id: String, profile: Profile, timestamp: String) -> Self {
+  pub fn new(id: String, profile: RustProfile, timestamp: String) -> Self {
     Self {
       id,
       profile,

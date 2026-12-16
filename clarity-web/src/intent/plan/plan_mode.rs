@@ -167,11 +167,11 @@ pub struct ExecutionPlan {
 ///
 /// ```ignore
 /// use crate::intent::plan::plan_mode::{compute_plan, ExecutionPlan};
-/// use crate::interview::types::{InterviewSession, Profile};
+/// use crate::interview::types::{InterviewSession, RustProfile};
 ///
 /// let session = InterviewSession::new(
 ///     "session-1".to_string(),
-///     Profile::Api,
+///     RustProfile::RustWebService,
 ///     "2026-02-27T00:00:00Z".to_string(),
 /// );
 ///
@@ -587,14 +587,14 @@ fn validate_bead_dependencies<'a>(
 mod tests {
   use super::*;
   use crate::intent::interview::types::{
-    Answer, Conflict, ConflictResolution, Gap, Perspective, Profile,
+    Answer, Conflict, ConflictResolution, Gap, Perspective, RustProfile,
   };
   use std::collections::HashMap;
 
   fn create_test_session() -> InterviewSession {
     InterviewSession::new(
       "test-session".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-02-27T00:00:00Z".to_string(),
     )
   }

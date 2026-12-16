@@ -1,4 +1,4 @@
-use crate::intent::interview::types::{Answer, InterviewSession, Profile};
+use crate::intent::interview::types::{Answer, InterviewSession, RustProfile};
 
 use super::domain::{BeadError, BeadTemplate};
 mod profiles;
@@ -27,12 +27,12 @@ pub fn generate_beads_from_session(
 pub fn generate_profile_beads(session: &InterviewSession) -> Result<Vec<BeadTemplate>, BeadError> {
   let profile_type = session.profile.as_str().to_string();
   let core = match session.profile {
-    Profile::Api => profiles::api_beads(&profile_type),
-    Profile::Cli => profiles::cli_beads(&profile_type),
-    Profile::Event => profiles::event_beads(&profile_type),
-    Profile::Data => profiles::data_beads(&profile_type),
-    Profile::Workflow => profiles::workflow_beads(&profile_type),
-    Profile::Ui => profiles::ui_beads(&profile_type),
+    RustProfile::RustWebService => profiles::api_beads(&profile_type),
+    RustProfile::RustCli => profiles::cli_beads(&profile_type),
+    RustProfile::RustAsyncService => profiles::event_beads(&profile_type),
+    RustProfile::RustStorage => profiles::data_beads(&profile_type),
+    RustProfile::RustRefactor => profiles::workflow_beads(&profile_type),
+    RustProfile::RustUi => profiles::ui_beads(&profile_type),
   };
   let config = config_beads(&profile_type, session, exclusion_keys(session.profile));
   Ok(core.into_iter().chain(config).collect())
@@ -84,11 +84,14 @@ fn determine_issue_type(response: &str) -> String {
   }
 }
 
-const fn exclusion_keys(profile: Profile) -> &'static [&'static str] {
+const fn exclusion_keys(profile: RustProfile) -> &'static [&'static str] {
   match profile {
-    Profile::Api => &["base_url", "auth_method"],
-    Profile::Cli => &["command_name", "exit_codes"],
-    Profile::Event | Profile::Data | Profile::Workflow | Profile::Ui => &[],
+    RustProfile::RustWebService => &["base_url", "auth_method"],
+    RustProfile::RustCli => &["command_name", "exit_codes"],
+    RustProfile::RustAsyncService
+    | RustProfile::RustStorage
+    | RustProfile::RustRefactor
+    | RustProfile::RustUi => &[],
   }
 }
 

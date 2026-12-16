@@ -1,4 +1,17 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp, clippy::needless_collect, clippy::unnecessary_debug_formatting, clippy::match_same_arms, clippy::option_if_let_else, clippy::suspicious_else_formatting, clippy::manual_let_else, clippy::match_wild_err_arm, clippy::match_like_matches_macro)]
+#![allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::float_cmp,
+  clippy::needless_collect,
+  clippy::unnecessary_debug_formatting,
+  clippy::match_same_arms,
+  clippy::option_if_let_else,
+  clippy::suspicious_else_formatting,
+  clippy::manual_let_else,
+  clippy::match_wild_err_arm,
+  clippy::match_like_matches_macro
+)]
 //! Red Queen Adversarial Testing for Intent Module
 //!
 //! These tests attempt to break the state machine invariants through:
@@ -13,7 +26,7 @@
 
 use crate::intent::interview::types::models::{ConflictState, ConflictStateError, GapState};
 use crate::intent::interview::types::{
-  Conflict, ConflictResolution, Gap, InterviewSession, Profile,
+  Conflict, ConflictResolution, Gap, InterviewSession, RustProfile,
 };
 use crate::intent::validation::rule::Rule;
 
@@ -315,7 +328,7 @@ mod edge_cases {
   fn session_very_long_gap_id() {
     let mut session = InterviewSession::new(
       "test".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-01-01T00:00:00Z".to_string(),
     );
 
@@ -350,10 +363,10 @@ mod edge_cases {
   /// Test Profile parsing with unicode and case normalization.
   #[test]
   fn profile_unicode_and_case_handling() {
-    use crate::intent::interview::types::Profile;
+    use crate::intent::interview::types::RustProfile;
 
     // Case is normalized to lowercase, so "API" becomes "api" and is accepted
-    let result = Profile::parse("API");
+    let result = RustProfile::parse("API");
     assert!(
       result.is_ok(),
       "Profile normalizes case, so 'API' -> 'api' is accepted"
@@ -362,7 +375,7 @@ mod edge_cases {
     // Unicode inputs should be rejected
     let unicode_inputs = vec!["äpi", "cli\u{0301}", "事件"];
     for input in unicode_inputs {
-      let result = Profile::parse(input);
+      let result = RustProfile::parse(input);
       assert!(
         result.is_err(),
         "Should reject unicode/unknown profile: {input:?}"
@@ -605,7 +618,7 @@ mod integration_attacks {
     // Construct a session with a gap that has empty resolution (via serde)
     let json = r#"{
       "id": "test",
-      "profile": "api",
+      "profile": "rust-web-service",
       "created_at": "2026-01-01",
       "updated_at": "2026-01-01",
       "stage": "discovery",
@@ -641,7 +654,7 @@ mod integration_attacks {
   fn session_handles_serde_constructed_negative_index() {
     let json = r#"{
       "id": "test",
-      "profile": "api",
+      "profile": "rust-web-service",
       "created_at": "2026-01-01",
       "updated_at": "2026-01-01",
       "stage": "discovery",
@@ -693,12 +706,12 @@ mod integration_attacks {
   /// Test Profile enum serde attacks.
   #[test]
   fn profile_serde_attacks() {
-    use crate::intent::interview::types::Profile;
+    use crate::intent::interview::types::RustProfile;
 
     // Valid profiles
     for valid in &["api", "cli", "event", "data", "workflow", "ui"] {
       let json = format!("\"{valid}\"");
-      let result: Result<Profile, _> = serde_json::from_str(&json);
+      let result: Result<RustProfile, _> = serde_json::from_str(&json);
       assert!(result.is_ok());
     }
 
@@ -707,7 +720,7 @@ mod integration_attacks {
       "API", "Api", "api ", " api", "api\n", "invalid", "", "api-cli",
     ] {
       let json = format!("\"{invalid}\"");
-      let result: Result<Profile, _> = serde_json::from_str(&json);
+      let result: Result<RustProfile, _> = serde_json::from_str(&json);
       assert!(result.is_err(), "Should reject profile: {invalid:?}");
     }
   }

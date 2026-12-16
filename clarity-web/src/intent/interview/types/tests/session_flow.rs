@@ -15,13 +15,13 @@
 use std::collections::HashMap;
 
 use crate::intent::interview::types::{
-  Answer, InterviewSession, InterviewSessionError, InterviewStage, Perspective, Profile,
+  Answer, InterviewSession, InterviewSessionError, InterviewStage, Perspective, RustProfile,
 };
 
 fn make_session() -> InterviewSession {
   InterviewSession::new(
     "test".to_string(),
-    Profile::Api,
+    RustProfile::RustWebService,
     "2026-02-27T00:00:00Z".to_string(),
   )
 }

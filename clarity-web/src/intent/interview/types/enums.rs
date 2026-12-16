@@ -3,64 +3,80 @@ use std::str::FromStr;
 
 use super::ProfileParseError;
 
-/// Profile type - determines which questions to ask and required fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Canonical Rust profile (spec §7 / §17A.2). Determines which questions to ask and required fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
 #[derive(Default)]
-pub enum Profile {
+pub enum RustProfile {
+  RustCli,
+  RustLibrary,
   #[default]
-  Api,
-  Cli,
-  Event,
-  Data,
-  Workflow,
-  Ui,
+  RustWebService,
+  RustAsyncService,
+  RustStorage,
+  RustUi,
+  RustRefactor,
 }
 
-impl Profile {
+impl RustProfile {
+  /// Every canonical profile, in master-doc §17A.2 order.
+  pub const ALL: [Self; 7] = [
+    Self::RustCli,
+    Self::RustLibrary,
+    Self::RustWebService,
+    Self::RustAsyncService,
+    Self::RustStorage,
+    Self::RustUi,
+    Self::RustRefactor,
+  ];
+
   #[must_use]
   pub const fn as_str(&self) -> &'static str {
     match self {
-      Self::Api => "api",
-      Self::Cli => "cli",
-      Self::Event => "event",
-      Self::Data => "data",
-      Self::Workflow => "workflow",
-      Self::Ui => "ui",
+      Self::RustCli => "rust-cli",
+      Self::RustLibrary => "rust-library",
+      Self::RustWebService => "rust-web-service",
+      Self::RustAsyncService => "rust-async-service",
+      Self::RustStorage => "rust-storage",
+      Self::RustUi => "rust-ui",
+      Self::RustRefactor => "rust-refactor",
     }
   }
 
   #[must_use]
   pub const fn required_fields(&self) -> &'static [&'static str] {
     match self {
-      Self::Api => &[
+      Self::RustCli => &["command_name", "happy_path", "help_text", "exit_codes"],
+      Self::RustLibrary => &["public_api", "type_contracts", "semver_policy", "examples"],
+      Self::RustWebService => &[
         "base_url",
         "auth_method",
         "happy_path",
         "error_cases",
         "response_format",
       ],
-      Self::Cli => &["command_name", "happy_path", "help_text", "exit_codes"],
-      Self::Event => &["event_type", "payload_schema", "trigger"],
-      Self::Data => &["data_model", "access_patterns", "retention"],
-      Self::Workflow => &["steps", "happy_path", "error_recovery"],
-      Self::Ui => &["user_flows", "happy_path", "states"],
+      Self::RustAsyncService => &["event_type", "payload_schema", "trigger"],
+      Self::RustStorage => &["data_model", "access_patterns", "retention"],
+      Self::RustUi => &["user_flows", "happy_path", "states"],
+      Self::RustRefactor => &["steps", "happy_path", "error_recovery"],
     }
   }
 }
 
-impl FromStr for Profile {
+impl FromStr for RustProfile {
   type Err = ProfileParseError;
 
   fn from_str(s: &str) -> Result<Self, Self::Err> {
     let normalized = s.trim().to_ascii_lowercase();
     match normalized.as_str() {
-      "api" => Ok(Self::Api),
-      "cli" => Ok(Self::Cli),
-      "event" => Ok(Self::Event),
-      "data" => Ok(Self::Data),
-      "workflow" => Ok(Self::Workflow),
-      "ui" => Ok(Self::Ui),
+      "rust-cli" => Ok(Self::RustCli),
+      "rust-library" => Ok(Self::RustLibrary),
+      "rust-web-service" => Ok(Self::RustWebService),
+      "rust-async-service" => Ok(Self::RustAsyncService),
+      "rust-storage" => Ok(Self::RustStorage),
+      "rust-ui" => Ok(Self::RustUi),
+      "rust-refactor" => Ok(Self::RustRefactor),
       _ => Err(ProfileParseError::UnknownProfile {
         input: s.to_string(),
       }),

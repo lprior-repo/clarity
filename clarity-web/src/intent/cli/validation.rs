@@ -22,6 +22,9 @@
 
 use thiserror::Error;
 
+use crate::intent::interview::types::RustProfile;
+use std::str::FromStr;
+
 /// Errors from CLI validation
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ValidationError {
@@ -47,8 +50,10 @@ pub enum ValidationError {
   MissingRequiredFlag(String),
 }
 
-/// Valid profile options for CLI validation
-const VALID_PROFILES: [&str; 6] = ["api", "cli", "event", "data", "workflow", "ui"];
+/// Comma-separated canonical profile names for error messages
+fn valid_profiles_list() -> String {
+  RustProfile::ALL.map(|p| p.as_str()).join(", ")
+}
 
 /// Valid format options for CLI validation
 const VALID_FORMATS: [&str; 3] = ["json", "jsonl", "markdown"];
@@ -103,31 +108,30 @@ fn format_options(options: &[&str]) -> String {
 ///
 /// # Errors
 /// - Returns `Err` if the profile is empty
-/// - Returns `Err` if the profile is not one of: api, cli, event, data, workflow, ui
+/// - Returns `Err` if the profile is not a canonical Rust profile (master-doc §7)
 ///
 /// # Normalization
-/// Profile is normalized to lowercase before validation.
+/// Profile is trimmed and normalized to lowercase before validation.
 ///
 /// # Examples
 /// ```
 /// use clarity_web::intent::cli::validation::{validate_profile, ValidationError};
-/// assert_eq!(validate_profile("API"), Ok("api".to_string()));
+/// assert_eq!(validate_profile("RUST-CLI"), Ok("rust-cli".to_string()));
 /// assert!(matches!(validate_profile(""), Err(ValidationError::ProfileRequired(_))));
 /// ```
 pub fn validate_profile(profile: &str) -> Result<String, ValidationError> {
   let normalized = profile.trim().to_lowercase();
 
   if normalized.is_empty() {
-    return Err(ValidationError::ProfileRequired(VALID_PROFILES.join(", ")));
+    return Err(ValidationError::ProfileRequired(valid_profiles_list()));
   }
 
-  if VALID_PROFILES.contains(&normalized.as_str()) {
-    Ok(normalized)
-  } else {
-    Err(ValidationError::InvalidProfile(
+  match RustProfile::from_str(&normalized) {
+    Ok(p) => Ok(p.as_str().to_string()),
+    Err(_) => Err(ValidationError::InvalidProfile(
       profile.to_string(),
-      VALID_PROFILES.join(", "),
-    ))
+      valid_profiles_list(),
+    )),
   }
 }
 
@@ -295,7 +299,15 @@ mod tests {
 
   #[test]
   fn test_validate_profile_valid_lowercase() {
-    let profiles = vec!["api", "cli", "event", "data", "workflow", "ui"];
+    let profiles = vec![
+      "rust-cli",
+      "rust-library",
+      "rust-web-service",
+      "rust-async-service",
+      "rust-storage",
+      "rust-ui",
+      "rust-refactor",
+    ];
     for profile in profiles {
       let result = validate_profile(profile);
       assert!(result.is_ok(), "Profile '{}' should be valid", profile);
@@ -305,23 +317,23 @@ mod tests {
 
   #[test]
   fn test_validate_profile_valid_uppercase() {
-    let result = validate_profile("API");
+    let result = validate_profile("RUST-WEB-SERVICE");
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), "api");
+    assert_eq!(result.unwrap(), "rust-web-service");
   }
 
   #[test]
   fn test_validate_profile_valid_mixed_case() {
-    let result = validate_profile("Cli");
+    let result = validate_profile("Rust-Cli");
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), "cli");
+    assert_eq!(result.unwrap(), "rust-cli");
   }
 
   #[test]
   fn test_validate_profile_trims_whitespace() {
-    let result = validate_profile("  api  ");
+    let result = validate_profile("  rust-cli  ");
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), "api");
+    assert_eq!(result.unwrap(), "rust-cli");
   }
 
   #[test]
@@ -331,7 +343,9 @@ mod tests {
     let error = result.unwrap_err();
     let error_str = error.to_string();
     assert!(error_str.contains("Profile is required"));
-    assert!(error_str.contains("api, cli, event, data, workflow, ui"));
+    assert!(error_str.contains(
+      "rust-cli, rust-library, rust-web-service, rust-async-service, rust-storage, rust-ui, rust-refactor"
+    ));
   }
 
   #[test]
@@ -351,7 +365,9 @@ mod tests {
     let error_str = error.to_string();
     assert!(error_str.contains("Invalid profile"));
     assert!(error_str.contains("invalid"));
-    assert!(error_str.contains("api, cli, event, data, workflow, ui"));
+    assert!(error_str.contains(
+      "rust-cli, rust-library, rust-web-service, rust-async-service, rust-storage, rust-ui, rust-refactor"
+    ));
   }
 
   // ============================================================
@@ -609,7 +625,7 @@ mod tests {
   #[test]
   fn test_all_valid_profiles_are_accepted() {
     // Verify all documented profiles work
-    for profile in &["api", "cli", "event", "data", "workflow", "ui"] {
+    for profile in &RustProfile::ALL.map(|p| p.as_str()) {
       let result = validate_profile(profile);
       assert!(result.is_ok(), "Profile {} should be valid", profile);
     }
@@ -637,7 +653,7 @@ mod tests {
     let profile_error = validate_profile("invalid").unwrap_err();
     let profile_error_str = profile_error.to_string();
     assert!(profile_error_str.contains("Invalid profile"));
-    assert!(profile_error_str.contains("api"));
+    assert!(profile_error_str.contains("rust-cli"));
 
     // Format error should list valid options
     let format_error = validate_format("xml").unwrap_err();

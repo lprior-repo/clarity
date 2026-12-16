@@ -1,10 +1,10 @@
-use crate::intent::interview::types::Profile;
+use crate::intent::interview::types::RustProfile;
 use crate::intent::plan::types::PlanBead;
 
 #[must_use]
-pub fn generate_profile_beads(profile: Profile, phase: u32) -> Vec<PlanBead> {
+pub fn generate_profile_beads(profile: RustProfile, phase: u32) -> Vec<PlanBead> {
   match profile {
-    Profile::Api => tagged_tasks(
+    RustProfile::RustWebService => tagged_tasks(
       "api",
       phase,
       &[
@@ -15,7 +15,7 @@ pub fn generate_profile_beads(profile: Profile, phase: u32) -> Vec<PlanBead> {
         ("api-docs", "Generate API documentation", 1),
       ],
     ),
-    Profile::Cli => tagged_tasks(
+    RustProfile::RustCli => tagged_tasks(
       "cli",
       phase,
       &[
@@ -25,7 +25,7 @@ pub fn generate_profile_beads(profile: Profile, phase: u32) -> Vec<PlanBead> {
         ("cli-errors", "Handle errors gracefully", 2),
       ],
     ),
-    Profile::Event => tagged_tasks(
+    RustProfile::RustAsyncService => tagged_tasks(
       "event",
       phase,
       &[
@@ -35,7 +35,7 @@ pub fn generate_profile_beads(profile: Profile, phase: u32) -> Vec<PlanBead> {
         ("event-error", "Handle event errors", 2),
       ],
     ),
-    Profile::Data => tagged_tasks(
+    RustProfile::RustStorage => tagged_tasks(
       "data",
       phase,
       &[
@@ -45,7 +45,7 @@ pub fn generate_profile_beads(profile: Profile, phase: u32) -> Vec<PlanBead> {
         ("data-validation", "Add data validation", 2),
       ],
     ),
-    Profile::Workflow => tagged_tasks(
+    RustProfile::RustRefactor => tagged_tasks(
       "workflow",
       phase,
       &[
@@ -55,7 +55,7 @@ pub fn generate_profile_beads(profile: Profile, phase: u32) -> Vec<PlanBead> {
         ("workflow-monitor", "Add workflow monitoring", 2),
       ],
     ),
-    Profile::Ui => tagged_tasks(
+    RustProfile::RustUi => tagged_tasks(
       "ui",
       phase,
       &[
