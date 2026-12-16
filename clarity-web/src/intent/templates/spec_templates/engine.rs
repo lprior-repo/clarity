@@ -1,7 +1,7 @@
 use itertools::Itertools;
 use std::collections::HashMap;
 
-use crate::intent::interview::types::{InterviewSession, Profile};
+use crate::intent::interview::types::{InterviewSession, RustProfile};
 
 use super::errors::SpecTemplateError;
 use super::profile_templates::template_for_profile;
@@ -14,7 +14,7 @@ const TEMPLATE_NAME: &str = "spec_template";
 ///
 /// # Errors
 /// Returns `SpecTemplateError::EmptyTemplate` when the selected profile template is blank.
-pub fn generate_spec_template(profile: Profile) -> Result<String, SpecTemplateError> {
+pub fn generate_spec_template(profile: RustProfile) -> Result<String, SpecTemplateError> {
   let template = template_for_profile(profile);
   if template.trim().is_empty() {
     Err(SpecTemplateError::empty_template(format!("{profile:?}")))

@@ -1,12 +1,12 @@
 use super::*;
-use crate::intent::interview::types::{Answer, Gap, InterviewStage, Profile};
+use crate::intent::interview::types::{Answer, Gap, InterviewStage, RustProfile};
 use std::collections::HashMap;
 use tempfile::NamedTempFile;
 
 fn create_test_session(id: &str) -> crate::intent::interview::types::InterviewSession {
   crate::intent::interview::types::InterviewSession::new(
     id.to_string(),
-    Profile::Api,
+    RustProfile::RustWebService,
     "2026-02-27T00:00:00Z".to_string(),
   )
 }

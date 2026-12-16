@@ -14,11 +14,12 @@
 #![warn(clippy::nursery)]
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use super::types::{Perspective, Question, QuestionCategory, QuestionPriority};
+use super::types::{Perspective, Question, QuestionCategory, QuestionPriority, RustProfile};
 use crate::intent::interview::question_types::{
   QuestionCategoryType, QuestionPerspective, QuestionPriorityType,
 };
@@ -75,13 +76,15 @@ pub enum QuestionLoadError {
 /// Loaded questions database
 #[derive(Debug, Clone, Default)]
 pub struct QuestionsDatabase {
-  pub api: ProfileQuestions,
-  pub cli: ProfileQuestions,
-  pub event: ProfileQuestions,
-  pub data: ProfileQuestions,
-  pub workflow: ProfileQuestions,
-  pub ui: ProfileQuestions,
+  pub profiles: HashMap<RustProfile, ProfileQuestions>,
   pub common: CommonQuestions,
+}
+
+impl QuestionsDatabase {
+  /// Mutable access to one profile's questions, inserting an empty entry if absent
+  pub fn profile_mut(&mut self, profile: RustProfile) -> &mut ProfileQuestions {
+    self.profiles.entry(profile).or_default()
+  }
 }
 
 /// Questions for a specific profile by round
@@ -102,12 +105,7 @@ pub struct CommonQuestions {
 /// Custom questions - optional overrides/additions
 #[derive(Debug, Clone, Default)]
 pub struct CustomQuestions {
-  pub api: Option<CustomProfileQuestions>,
-  pub cli: Option<CustomProfileQuestions>,
-  pub event: Option<CustomProfileQuestions>,
-  pub data: Option<CustomProfileQuestions>,
-  pub workflow: Option<CustomProfileQuestions>,
-  pub ui: Option<CustomProfileQuestions>,
+  pub profiles: HashMap<RustProfile, CustomProfileQuestions>,
   pub common: Option<CustomCommonQuestions>,
 }
 
@@ -196,13 +194,15 @@ fn parse_database(value: &serde_json::Value) -> Result<QuestionsDatabase, Questi
       message: "Root must be an object".to_string(),
     })?;
 
+  let profiles = RustProfile::ALL
+    .into_iter()
+    .map(|profile| {
+      parse_profile_questions(obj.get(profile.as_str())).map(|questions| (profile, questions))
+    })
+    .collect::<Result<HashMap<_, _>, _>>()?;
+
   Ok(QuestionsDatabase {
-    api: parse_profile_questions(obj.get("api"))?,
-    cli: parse_profile_questions(obj.get("cli"))?,
-    event: parse_profile_questions(obj.get("event"))?,
-    data: parse_profile_questions(obj.get("data"))?,
-    workflow: parse_profile_questions(obj.get("workflow"))?,
-    ui: parse_profile_questions(obj.get("ui"))?,
+    profiles,
     common: parse_common_questions(obj.get("common"))?,
   })
 }
@@ -397,15 +397,18 @@ fn parse_custom_database(value: &serde_json::Value) -> Result<CustomQuestions, Q
   let obj = value.as_object();
 
   match obj {
-    Some(obj) => Ok(CustomQuestions {
-      api: parse_custom_profile_questions(obj.get("api"))?,
-      cli: parse_custom_profile_questions(obj.get("cli"))?,
-      event: parse_custom_profile_questions(obj.get("event"))?,
-      data: parse_custom_profile_questions(obj.get("data"))?,
-      workflow: parse_custom_profile_questions(obj.get("workflow"))?,
-      ui: parse_custom_profile_questions(obj.get("ui"))?,
-      common: parse_custom_common_questions(obj.get("common"))?,
-    }),
+    Some(obj) => {
+      let mut profiles = HashMap::new();
+      for profile in RustProfile::ALL {
+        if let Some(questions) = parse_custom_profile_questions(obj.get(profile.as_str()))? {
+          profiles.insert(profile, questions);
+        }
+      }
+      Ok(CustomQuestions {
+        profiles,
+        common: parse_custom_common_questions(obj.get("common"))?,
+      })
+    }
     None => Ok(CustomQuestions::default()),
   }
 }
@@ -456,13 +459,15 @@ fn parse_custom_common_questions(
 /// Merge custom questions with built-in questions
 /// Custom questions with same ID override built-ins; new IDs are added
 fn merge_custom_questions(db: &QuestionsDatabase, custom: &CustomQuestions) -> QuestionsDatabase {
+  let profiles = RustProfile::ALL
+    .into_iter()
+    .map(|profile| {
+      let base = db.profiles.get(&profile).cloned().unwrap_or_default();
+      (profile, merge_profile(&base, custom.profiles.get(&profile)))
+    })
+    .collect();
   QuestionsDatabase {
-    api: merge_profile(&db.api, custom.api.as_ref()),
-    cli: merge_profile(&db.cli, custom.cli.as_ref()),
-    event: merge_profile(&db.event, custom.event.as_ref()),
-    data: merge_profile(&db.data, custom.data.as_ref()),
-    workflow: merge_profile(&db.workflow, custom.workflow.as_ref()),
-    ui: merge_profile(&db.ui, custom.ui.as_ref()),
+    profiles,
     common: merge_common(&db.common, custom.common.as_ref()),
   }
 }
@@ -514,23 +519,14 @@ fn merge_question_list(base: &[Question], custom: Option<&[Question]>) -> Vec<Qu
 
 /// Get questions for a specific profile and round from a loaded database
 #[must_use]
-pub fn get_questions(db: &QuestionsDatabase, profile: &str, round: u32) -> Vec<Question> {
-  match (profile, round) {
-    ("api", 1) => db.api.round_1.clone(),
-    ("api", 2) => db.api.round_2.clone(),
-    ("cli", 1) => db.cli.round_1.clone(),
-    ("cli", 2) => db.cli.round_2.clone(),
-    ("event", 1) => db.event.round_1.clone(),
-    ("event", 2) => db.event.round_2.clone(),
-    ("data", 1) => db.data.round_1.clone(),
-    ("data", 2) => db.data.round_2.clone(),
-    ("workflow", 1) => db.workflow.round_1.clone(),
-    ("workflow", 2) => db.workflow.round_2.clone(),
-    ("ui", 1) => db.ui.round_1.clone(),
-    ("ui", 2) => db.ui.round_2.clone(),
-    (_, 3) => db.common.round_3.clone(),
-    (_, 4) => db.common.round_4.clone(),
-    (_, 5) => db.common.round_5.clone(),
+pub fn get_questions(db: &QuestionsDatabase, profile: RustProfile, round: u32) -> Vec<Question> {
+  let profile_questions = db.profiles.get(&profile);
+  match round {
+    1 => profile_questions.map_or_else(Vec::new, |p| p.round_1.clone()),
+    2 => profile_questions.map_or_else(Vec::new, |p| p.round_2.clone()),
+    3 => db.common.round_3.clone(),
+    4 => db.common.round_4.clone(),
+    5 => db.common.round_5.clone(),
     _ => Vec::new(),
   }
 }
@@ -573,14 +569,14 @@ mod tests {
   fn test_parse_questions_json_empty() {
     let json = r"{}";
     let db = parse_questions_json(json).unwrap();
-    assert!(db.api.round_1.is_empty());
+    assert!(get_questions(&db, RustProfile::RustWebService, 1).is_empty());
     assert!(db.common.round_3.is_empty());
   }
 
   #[test]
   fn test_parse_questions_json_with_questions() {
     let json = r#"{
-      "api": {
+      "rust-web-service": {
         "round_1": [
           {
             "id": "q1",
@@ -596,31 +592,28 @@ mod tests {
       }
     }"#;
     let db = parse_questions_json(json).unwrap();
-    assert_eq!(db.api.round_1.len(), 1);
-    assert_eq!(db.api.round_1[0].id, "q1");
-  }
-
-  #[test]
-  fn test_get_questions_api_round_1() {
-    let db = QuestionsDatabase {
-      api: ProfileQuestions {
-        round_1: vec![Question {
-          id: "test".to_string(),
-          ..Question::default()
-        }],
-        round_2: Vec::new(),
-      },
-      ..QuestionsDatabase::default()
-    };
-    let questions = get_questions(&db, "api", 1);
+    let questions = get_questions(&db, RustProfile::RustWebService, 1);
     assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].id, "q1");
   }
 
   #[test]
-  fn test_get_questions_unknown_profile() {
-    let db = QuestionsDatabase::default();
-    let questions = get_questions(&db, "unknown", 1);
-    assert!(questions.is_empty());
+  fn test_parse_questions_json_legacy_profile_key_is_not_loaded() {
+    let json = r#"{ "api": { "round_1": [ { "id": "q1" } ] } }"#;
+    let db = parse_questions_json(json).unwrap();
+    assert!(get_questions(&db, RustProfile::RustWebService, 1).is_empty());
+  }
+
+  #[test]
+  fn test_get_questions_web_service_round_1() {
+    let mut db = QuestionsDatabase::default();
+    db.profile_mut(RustProfile::RustWebService).round_1 = vec![Question {
+      id: "test".to_string(),
+      ..Question::default()
+    }];
+    let questions = get_questions(&db, RustProfile::RustWebService, 1);
+    assert_eq!(questions.len(), 1);
+    assert!(get_questions(&db, RustProfile::RustCli, 1).is_empty());
   }
 
   #[test]
@@ -635,7 +628,7 @@ mod tests {
       },
       ..QuestionsDatabase::default()
     };
-    let questions = get_questions(&db, "api", 3);
+    let questions = get_questions(&db, RustProfile::RustWebService, 3);
     assert_eq!(questions.len(), 1);
   }
 
@@ -721,7 +714,7 @@ mod tests {
   #[test]
   fn test_default_questions_database() {
     let db = QuestionsDatabase::default();
-    assert!(db.api.round_1.is_empty());
+    assert!(get_questions(&db, RustProfile::RustWebService, 1).is_empty());
     assert!(db.common.round_3.is_empty());
   }
 

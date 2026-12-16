@@ -13,30 +13,30 @@
   clippy::match_like_matches_macro
 )]
 use crate::intent::interview::types::{
-  InterviewSession, InterviewSessionError, InterviewStage, Profile, ProfileParseError,
+  InterviewSession, InterviewSessionError, InterviewStage, ProfileParseError, RustProfile,
 };
 use std::str::FromStr;
 
 #[test]
 fn profile_roundtrip() {
   let profiles = [
-    Profile::Api,
-    Profile::Cli,
-    Profile::Event,
-    Profile::Data,
-    Profile::Workflow,
-    Profile::Ui,
+    RustProfile::RustWebService,
+    RustProfile::RustCli,
+    RustProfile::RustAsyncService,
+    RustProfile::RustStorage,
+    RustProfile::RustRefactor,
+    RustProfile::RustUi,
   ];
 
   for profile in profiles {
-    let parsed = profile.as_str().parse::<Profile>();
+    let parsed = profile.as_str().parse::<RustProfile>();
     assert_eq!(parsed, Ok(profile));
   }
 }
 
 #[test]
 fn profile_parse_error_is_typed() {
-  let parsed = Profile::from_str("unknown");
+  let parsed = RustProfile::from_str("unknown");
   assert!(matches!(
       parsed,
       Err(ProfileParseError::UnknownProfile { input }) if input == "unknown"
@@ -45,24 +45,24 @@ fn profile_parse_error_is_typed() {
 
 #[test]
 fn required_fields_exist_for_all_profiles() {
-  assert_eq!(Profile::Api.required_fields().len(), 5);
-  assert_eq!(Profile::Cli.required_fields().len(), 4);
-  assert_eq!(Profile::Event.required_fields().len(), 3);
-  assert_eq!(Profile::Data.required_fields().len(), 3);
-  assert_eq!(Profile::Workflow.required_fields().len(), 3);
-  assert_eq!(Profile::Ui.required_fields().len(), 3);
+  assert_eq!(RustProfile::RustWebService.required_fields().len(), 5);
+  assert_eq!(RustProfile::RustCli.required_fields().len(), 4);
+  assert_eq!(RustProfile::RustAsyncService.required_fields().len(), 3);
+  assert_eq!(RustProfile::RustStorage.required_fields().len(), 3);
+  assert_eq!(RustProfile::RustRefactor.required_fields().len(), 3);
+  assert_eq!(RustProfile::RustUi.required_fields().len(), 3);
 }
 
 #[test]
 fn interview_session_new_sets_defaults() {
   let session = InterviewSession::new(
     "test-session".to_string(),
-    Profile::Api,
+    RustProfile::RustWebService,
     "2026-02-27T00:00:00Z".to_string(),
   );
 
   assert_eq!(session.id, "test-session");
-  assert_eq!(session.profile, Profile::Api);
+  assert_eq!(session.profile, RustProfile::RustWebService);
   assert_eq!(session.stage.as_str(), "discovery");
   assert_eq!(session.get_current_round(), 1);
   assert!(session.answers.is_empty());
@@ -74,7 +74,7 @@ fn interview_session_new_sets_defaults() {
 fn interview_session_serde_roundtrip() {
   let session = InterviewSession::new(
     "serde-test".to_string(),
-    Profile::Cli,
+    RustProfile::RustCli,
     "2026-02-27T00:00:00Z".to_string(),
   );
 

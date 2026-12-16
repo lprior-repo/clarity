@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use super::{InterviewStage, Perspective, Profile, QuestionCategory, QuestionPriority};
+use super::{InterviewStage, Perspective, QuestionCategory, QuestionPriority, RustProfile};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
@@ -117,7 +117,7 @@ impl Default for Question {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterviewSession {
   pub id: String,
-  pub profile: Profile,
+  pub profile: RustProfile,
   pub created_at: String,
   pub updated_at: String,
   pub completed_at: Option<String>,
@@ -135,7 +135,7 @@ impl Default for InterviewSession {
   fn default() -> Self {
     Self {
       id: String::new(),
-      profile: Profile::default(),
+      profile: RustProfile::default(),
       created_at: String::new(),
       updated_at: String::new(),
       completed_at: None,

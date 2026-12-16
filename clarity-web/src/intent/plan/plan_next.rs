@@ -424,12 +424,12 @@ pub fn can_proceed(session: &InterviewSession) -> bool {
 )]
 mod tests {
   use super::*;
-  use crate::intent::interview::types::{Conflict, ConflictResolution, Gap, Profile};
+  use crate::intent::interview::types::{Conflict, ConflictResolution, Gap, RustProfile};
 
   fn create_test_session() -> InterviewSession {
     InterviewSession::new(
       "test-session".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-02-27T00:00:00Z".to_string(),
     )
   }

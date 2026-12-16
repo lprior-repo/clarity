@@ -13,6 +13,8 @@
 
 use thiserror::Error;
 
+use crate::intent::interview::types::RustProfile;
+
 /// Configuration file path
 const CONFIG_FILE_PATH: &str = ".intentrc.yaml";
 
@@ -29,7 +31,7 @@ pub struct Config {
 impl Default for Config {
   fn default() -> Self {
     Self {
-      default_profile: "api".to_string(),
+      default_profile: "rust-web-service".to_string(),
       default_output_format: "json".to_string(),
       default_strategy: "page_rank".to_string(),
       watch_debounce_ms: 500,
@@ -139,7 +141,7 @@ fn parse_yaml_key_value(line: &str) -> Option<(String, String)> {
 
 /// Validate configuration values
 fn validate_config(config: &Config) -> Result<(), ConfigError> {
-  let valid_profiles = ["api", "cli", "event", "data", "workflow", "ui"];
+  let valid_profiles = RustProfile::ALL.map(|p| p.as_str());
   if !valid_profiles.contains(&config.default_profile.as_str()) {
     return Err(ConfigError::InvalidProfile {
       input: config.default_profile.clone(),
@@ -248,7 +250,7 @@ mod tests {
   #[test]
   fn test_default_config() {
     let config = Config::default();
-    assert_eq!(config.default_profile, "api");
+    assert_eq!(config.default_profile, "rust-web-service");
     assert_eq!(config.default_output_format, "json");
     assert_eq!(config.default_strategy, "page_rank");
     assert_eq!(config.watch_debounce_ms, 500);
@@ -257,9 +259,9 @@ mod tests {
 
   #[test]
   fn test_parse_yaml_key_value() {
-    let (key, value) = parse_yaml_key_value("default_profile: cli").unwrap();
+    let (key, value) = parse_yaml_key_value("default_profile: rust-cli").unwrap();
     assert_eq!(key, "default_profile");
-    assert_eq!(value, "cli");
+    assert_eq!(value, "rust-cli");
   }
 
   #[test]
@@ -277,11 +279,11 @@ mod tests {
   #[test]
   fn test_parse_yaml_config_simple() {
     let yaml = r"
-default_profile: cli
+default_profile: rust-cli
 default_output_format: markdown
 ";
     let config = parse_yaml_config(yaml).unwrap();
-    assert_eq!(config.default_profile, "cli");
+    assert_eq!(config.default_profile, "rust-cli");
     assert_eq!(config.default_output_format, "markdown");
   }
 
@@ -289,10 +291,10 @@ default_output_format: markdown
   fn test_parse_yaml_config_with_comments() {
     let yaml = r"
 # This is a comment
-default_profile: cli
+default_profile: rust-cli
 ";
     let config = parse_yaml_config(yaml).unwrap();
-    assert_eq!(config.default_profile, "cli");
+    assert_eq!(config.default_profile, "rust-cli");
   }
 
   #[test]
@@ -377,16 +379,16 @@ watch_debounce_ms: nope
   #[test]
   fn test_get_profile_uses_cli_arg() {
     let config = Config::default();
-    assert_eq!(get_profile(&config, "cli"), "cli");
+    assert_eq!(get_profile(&config, "rust-cli"), "rust-cli");
   }
 
   #[test]
   fn test_get_profile_uses_config_when_empty() {
     let config = Config {
-      default_profile: "workflow".to_string(),
+      default_profile: "rust-refactor".to_string(),
       ..Config::default()
     };
-    assert_eq!(get_profile(&config, ""), "workflow");
+    assert_eq!(get_profile(&config, ""), "rust-refactor");
   }
 
   #[test]

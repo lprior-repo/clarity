@@ -29,12 +29,13 @@ package intent
 // Only include the profiles and rounds you want to customize
 #CustomQuestions: {
 	// Optional: Add or override questions for specific profiles
-	api?:      #ProfileCustom
-	cli?:      #ProfileCustom
-	event?:    #ProfileCustom
-	data?:     #ProfileCustom
-	workflow?: #ProfileCustom
-	ui?:       #ProfileCustom
+	"rust-cli"?:           #ProfileCustom
+	"rust-library"?:       #ProfileCustom
+	"rust-web-service"?:   #ProfileCustom
+	"rust-async-service"?: #ProfileCustom
+	"rust-storage"?:       #ProfileCustom
+	"rust-ui"?:            #ProfileCustom
+	"rust-refactor"?:      #ProfileCustom
 
 	// Optional: Add or override common questions (rounds 3-5)
 	common?: #CommonCustom

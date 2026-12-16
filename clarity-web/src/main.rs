@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod interview;
+use clarity_web::intent::interview::types::RustProfile;
 use clarity_web::storage::fjall_event_store::FjallStoreError;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -136,37 +137,6 @@ enum SessionsCommand {
     #[arg(long)]
     after: Option<String>,
   },
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-#[clap(rename_all = "kebab-case")]
-// The `Rust` prefix is intentional: it groups Rust-domain profiles with
-// future non-Rust profiles that may share CLI argument parsing. Removing the
-// prefix would change the public `clap` value names (e.g. `rust-cli` ->
-// `cli`) and break callers.
-#[allow(clippy::enum_variant_names)]
-enum RustProfile {
-  RustCli,
-  RustLibrary,
-  RustWebService,
-  RustAsyncService,
-  RustStorage,
-  RustUi,
-  RustRefactor,
-}
-
-impl RustProfile {
-  const fn as_str(self) -> &'static str {
-    match self {
-      Self::RustCli => "rust-cli",
-      Self::RustLibrary => "rust-library",
-      Self::RustWebService => "rust-web-service",
-      Self::RustAsyncService => "rust-async-service",
-      Self::RustStorage => "rust-storage",
-      Self::RustUi => "rust-ui",
-      Self::RustRefactor => "rust-refactor",
-    }
-  }
 }
 
 struct CliOutput {

@@ -30,7 +30,7 @@ use itertools::Itertools;
 use std::collections::HashMap;
 use thiserror::Error;
 
-use crate::intent::interview::types::{InterviewSession, Profile};
+use crate::intent::interview::types::{InterviewSession, RustProfile};
 
 /// Error type for spec template operations
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -78,20 +78,21 @@ const PLACEHOLDER_END: &str = "}}";
 ///
 /// ```ignore
 /// use clarity_web::intent::templates::spec_templates::{generate_spec_template, SpecTemplateError};
-/// use clarity_web::intent::Profile;
+/// use clarity_web::intent::RustProfile;
 ///
-/// let template = generate_spec_template(Profile::Api)?;
+/// let template = generate_spec_template(RustProfile::RustWebService)?;
 /// assert!(template.contains("base_url"));
 /// assert!(template.contains("auth_method"));
 /// ```
-pub fn generate_spec_template(profile: Profile) -> Result<String, SpecTemplateError> {
+pub fn generate_spec_template(profile: RustProfile) -> Result<String, SpecTemplateError> {
   let template = match profile {
-    Profile::Api => generate_api_template(),
-    Profile::Cli => generate_cli_template(),
-    Profile::Event => generate_event_template(),
-    Profile::Data => generate_data_template(),
-    Profile::Workflow => generate_workflow_template(),
-    Profile::Ui => generate_ui_template(),
+    RustProfile::RustWebService => generate_api_template(),
+    RustProfile::RustCli => generate_cli_template(),
+    RustProfile::RustAsyncService => generate_event_template(),
+    RustProfile::RustStorage => generate_data_template(),
+    RustProfile::RustRefactor => generate_workflow_template(),
+    RustProfile::RustUi => generate_ui_template(),
+    RustProfile::RustLibrary => generate_library_template(),
   };
 
   if template.trim().is_empty() {
@@ -219,7 +220,7 @@ fn generate_api_template() -> String {
   r#"{
   "name": "{{spec_name}}",
   "description": "{{description}}",
-  "profile": "api",
+  "profile": "rust-web-service",
   "features": [
     {
       "name": "authentication",
@@ -299,12 +300,56 @@ fn generate_api_template() -> String {
   .to_string()
 }
 
+/// Generate Rust library profile template.
+fn generate_library_template() -> String {
+  r#"{
+  "name": "{{spec_name}}",
+  "description": "{{description}}",
+  "profile": "rust-library",
+  "features": [
+    {
+      "name": "public_api",
+      "description": "Intentionally exported items",
+      "behaviors": [
+        {
+          "name": "export_surface",
+          "description": "Only documented public items are exported",
+          "verification": {
+            "verification_type": "unit_test",
+            "description": "Compile a consumer example against the public API",
+            "example": "cargo test --doc"
+          }
+        }
+      ]
+    }
+  ],
+  "library_spec": {
+    "public_api": "{{public_api}}",
+    "type_contracts": "{{type_contracts}}",
+    "semver_policy": "{{semver_policy}}",
+    "feature_flags": "{{feature_flags}}"
+  },
+  "examples": [
+    {
+      "name": "{{example_name}}",
+      "code": "{{example_code}}"
+    }
+  ],
+  "error_cases": [],
+  "happy_path": "{{happy_path}}",
+  "invariants": [],
+  "ai_hints": {}
+}
+"#
+  .to_string()
+}
+
 /// Generate CLI profile template.
 fn generate_cli_template() -> String {
   r#"{
   "name": "{{spec_name}}",
   "description": "{{description}}",
-  "profile": "cli",
+  "profile": "rust-cli",
   "features": [
     {
       "name": "command_parsing",
@@ -380,7 +425,7 @@ fn generate_event_template() -> String {
   r#"{
   "name": "{{spec_name}}",
   "description": "{{description}}",
-  "profile": "event",
+  "profile": "rust-async-service",
   "features": [
     {
       "name": "event_production",
@@ -452,7 +497,7 @@ fn generate_data_template() -> String {
   r#"{
   "name": "{{spec_name}}",
   "description": "{{description}}",
-  "profile": "data",
+  "profile": "rust-storage",
   "features": [
     {
       "name": "data_access",
@@ -527,7 +572,7 @@ fn generate_workflow_template() -> String {
   r#"{
   "name": "{{spec_name}}",
   "description": "{{description}}",
-  "profile": "workflow",
+  "profile": "rust-refactor",
   "features": [
     {
       "name": "workflow_execution",
@@ -614,7 +659,7 @@ fn generate_ui_template() -> String {
   r#"{
   "name": "{{spec_name}}",
   "description": "{{description}}",
-  "profile": "ui",
+  "profile": "rust-ui",
   "features": [
     {
       "name": "user_interaction",
@@ -712,7 +757,7 @@ mod tests {
   fn create_test_session() -> InterviewSession {
     InterviewSession::new(
       "test-session-123".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-02-27T00:00:00Z".to_string(),
     )
   }
@@ -773,11 +818,11 @@ mod tests {
 
   #[test]
   fn test_generate_spec_template_api() {
-    let result = generate_spec_template(Profile::Api);
+    let result = generate_spec_template(RustProfile::RustWebService);
     assert!(result.is_ok());
 
     let template = result.expect("template");
-    assert!(template.contains("\"profile\": \"api\""));
+    assert!(template.contains("\"profile\": \"rust-web-service\""));
     assert!(template.contains("base_url"));
     assert!(template.contains("auth_method"));
     assert!(template.contains("endpoints"));
@@ -787,11 +832,11 @@ mod tests {
 
   #[test]
   fn test_generate_spec_template_cli() {
-    let result = generate_spec_template(Profile::Cli);
+    let result = generate_spec_template(RustProfile::RustCli);
     assert!(result.is_ok());
 
     let template = result.expect("template");
-    assert!(template.contains("\"profile\": \"cli\""));
+    assert!(template.contains("\"profile\": \"rust-cli\""));
     assert!(template.contains("command_name"));
     assert!(template.contains("help_text"));
     assert!(template.contains("exit_codes"));
@@ -800,11 +845,11 @@ mod tests {
 
   #[test]
   fn test_generate_spec_template_event() {
-    let result = generate_spec_template(Profile::Event);
+    let result = generate_spec_template(RustProfile::RustAsyncService);
     assert!(result.is_ok());
 
     let template = result.expect("template");
-    assert!(template.contains("\"profile\": \"event\""));
+    assert!(template.contains("\"profile\": \"rust-async-service\""));
     assert!(template.contains("event_type"));
     assert!(template.contains("payload_schema"));
     assert!(template.contains("trigger"));
@@ -813,11 +858,11 @@ mod tests {
 
   #[test]
   fn test_generate_spec_template_data() {
-    let result = generate_spec_template(Profile::Data);
+    let result = generate_spec_template(RustProfile::RustStorage);
     assert!(result.is_ok());
 
     let template = result.expect("template");
-    assert!(template.contains("\"profile\": \"data\""));
+    assert!(template.contains("\"profile\": \"rust-storage\""));
     assert!(template.contains("data_model"));
     assert!(template.contains("access_patterns"));
     assert!(template.contains("retention"));
@@ -827,11 +872,11 @@ mod tests {
 
   #[test]
   fn test_generate_spec_template_workflow() {
-    let result = generate_spec_template(Profile::Workflow);
+    let result = generate_spec_template(RustProfile::RustRefactor);
     assert!(result.is_ok());
 
     let template = result.expect("template");
-    assert!(template.contains("\"profile\": \"workflow\""));
+    assert!(template.contains("\"profile\": \"rust-refactor\""));
     assert!(template.contains("steps"));
     assert!(template.contains("transitions"));
     assert!(template.contains("error_recovery"));
@@ -840,11 +885,11 @@ mod tests {
 
   #[test]
   fn test_generate_spec_template_ui() {
-    let result = generate_spec_template(Profile::Ui);
+    let result = generate_spec_template(RustProfile::RustUi);
     assert!(result.is_ok());
 
     let template = result.expect("template");
-    assert!(template.contains("\"profile\": \"ui\""));
+    assert!(template.contains("\"profile\": \"rust-ui\""));
     assert!(template.contains("user_flows"));
     assert!(template.contains("components"));
     assert!(template.contains("screens"));
@@ -854,12 +899,12 @@ mod tests {
   #[test]
   fn test_generate_spec_template_all_profiles() {
     let profiles = [
-      Profile::Api,
-      Profile::Cli,
-      Profile::Event,
-      Profile::Data,
-      Profile::Workflow,
-      Profile::Ui,
+      RustProfile::RustWebService,
+      RustProfile::RustCli,
+      RustProfile::RustAsyncService,
+      RustProfile::RustStorage,
+      RustProfile::RustRefactor,
+      RustProfile::RustUi,
     ];
 
     for profile in profiles {
@@ -1019,7 +1064,7 @@ mod tests {
       values.get("session_id"),
       Some(&"test-session-123".to_string())
     );
-    assert_eq!(values.get("profile"), Some(&"api".to_string()));
+    assert_eq!(values.get("profile"), Some(&"rust-web-service".to_string()));
   }
 
   #[test]
@@ -1042,7 +1087,7 @@ mod tests {
   #[test]
   fn test_full_workflow_api() {
     // Generate template
-    let template = generate_spec_template(Profile::Api).expect("template");
+    let template = generate_spec_template(RustProfile::RustWebService).expect("template");
 
     // Create session with all required fields
     let mut session = create_test_session();
@@ -1091,11 +1136,11 @@ mod tests {
 
   #[test]
   fn test_full_workflow_cli() {
-    let template = generate_spec_template(Profile::Cli).expect("template");
+    let template = generate_spec_template(RustProfile::RustCli).expect("template");
 
     let mut session = InterviewSession::new(
       "cli-session".to_string(),
-      Profile::Cli,
+      RustProfile::RustCli,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1138,11 +1183,11 @@ mod tests {
 
   #[test]
   fn test_full_workflow_event() {
-    let template = generate_spec_template(Profile::Event).expect("template");
+    let template = generate_spec_template(RustProfile::RustAsyncService).expect("template");
 
     let mut session = InterviewSession::new(
       "event-session".to_string(),
-      Profile::Event,
+      RustProfile::RustAsyncService,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1182,11 +1227,11 @@ mod tests {
 
   #[test]
   fn test_full_workflow_data() {
-    let template = generate_spec_template(Profile::Data).expect("template");
+    let template = generate_spec_template(RustProfile::RustStorage).expect("template");
 
     let mut session = InterviewSession::new(
       "data-session".to_string(),
-      Profile::Data,
+      RustProfile::RustStorage,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1226,11 +1271,11 @@ mod tests {
 
   #[test]
   fn test_full_workflow_workflow() {
-    let template = generate_spec_template(Profile::Workflow).expect("template");
+    let template = generate_spec_template(RustProfile::RustRefactor).expect("template");
 
     let mut session = InterviewSession::new(
       "workflow-session".to_string(),
-      Profile::Workflow,
+      RustProfile::RustRefactor,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1271,11 +1316,11 @@ mod tests {
 
   #[test]
   fn test_full_workflow_ui() {
-    let template = generate_spec_template(Profile::Ui).expect("template");
+    let template = generate_spec_template(RustProfile::RustUi).expect("template");
 
     let mut session = InterviewSession::new(
       "ui-session".to_string(),
-      Profile::Ui,
+      RustProfile::RustUi,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1323,12 +1368,12 @@ mod tests {
   fn test_template_structure_consistency() {
     // All templates should have consistent structure
     let profiles = [
-      Profile::Api,
-      Profile::Cli,
-      Profile::Event,
-      Profile::Data,
-      Profile::Workflow,
-      Profile::Ui,
+      RustProfile::RustWebService,
+      RustProfile::RustCli,
+      RustProfile::RustAsyncService,
+      RustProfile::RustStorage,
+      RustProfile::RustRefactor,
+      RustProfile::RustUi,
     ];
 
     for profile in profiles {

@@ -13,13 +13,13 @@
 #![forbid(unsafe_code)]
 
 use super::question_loader::{get_questions, load_default_questions, QuestionsDatabase};
-use super::types::{Perspective, Question, QuestionCategory, QuestionPriority};
+use super::types::{Perspective, Question, QuestionCategory, QuestionPriority, RustProfile};
 
 /// Get all questions for a specific profile and round
 /// Loads questions from CUE file on each call - for repeated calls,
 /// use `get_questions_for_round_with_db` with a cached database
 #[must_use]
-pub fn get_questions_for_round(profile: &str, round: u32) -> Vec<Question> {
+pub fn get_questions_for_round(profile: RustProfile, round: u32) -> Vec<Question> {
   load_default_questions().map_or_else(
     |_| fallback_questions(profile, round),
     |db| get_questions(&db, profile, round),
@@ -29,7 +29,7 @@ pub fn get_questions_for_round(profile: &str, round: u32) -> Vec<Question> {
 /// Get questions with explicit database (for testing or to avoid reloading)
 #[must_use]
 pub fn get_questions_for_round_with_db(
-  profile: &str,
+  profile: RustProfile,
   round: u32,
   db: &QuestionsDatabase,
 ) -> Vec<Question> {
@@ -38,7 +38,11 @@ pub fn get_questions_for_round_with_db(
 
 /// Get the next unasked question in the current round
 #[must_use]
-pub fn get_next_question(profile: &str, round: u32, answered_ids: &[String]) -> Option<Question> {
+pub fn get_next_question(
+  profile: RustProfile,
+  round: u32,
+  answered_ids: &[String],
+) -> Option<Question> {
   let questions = get_questions_for_round(profile, round);
   find_first_unanswered(&questions, answered_ids)
 }
@@ -52,7 +56,7 @@ fn find_first_unanswered(questions: &[Question], answered: &[String]) -> Option<
 }
 
 /// Fallback questions if CUE loading fails
-fn fallback_questions(profile: &str, round: u32) -> Vec<Question> {
+fn fallback_questions(profile: RustProfile, round: u32) -> Vec<Question> {
   match round {
     1 => vec![Question {
       id: "fallback-1".to_string(),
@@ -60,7 +64,7 @@ fn fallback_questions(profile: &str, round: u32) -> Vec<Question> {
       perspective: Perspective::User,
       category: QuestionCategory::HappyPath,
       priority: QuestionPriority::Critical,
-      question: format!("In one sentence, what should this {profile} do?"),
+      question: format!("In one sentence, what should this {} do?", profile.as_str()),
       context: "Questions could not be loaded from CUE. Using fallback.".to_string(),
       example: "Describe the core purpose".to_string(),
       expected_type: "text".to_string(),
@@ -93,18 +97,18 @@ mod tests {
 
   #[test]
   fn test_fallback_questions_round_1() {
-    let questions = fallback_questions("api", 1);
+    let questions = fallback_questions(RustProfile::RustWebService, 1);
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].id, "fallback-1");
-    assert!(questions[0].question.contains("api"));
+    assert!(questions[0].question.contains("rust-web-service"));
   }
 
   #[test]
   fn test_fallback_questions_other_rounds() {
-    let questions = fallback_questions("api", 2);
+    let questions = fallback_questions(RustProfile::RustWebService, 2);
     assert!(questions.is_empty());
 
-    let questions = fallback_questions("cli", 5);
+    let questions = fallback_questions(RustProfile::RustCli, 5);
     assert!(questions.is_empty());
   }
 
@@ -147,12 +151,12 @@ mod tests {
   #[test]
   fn test_get_questions_for_round_with_db() {
     let mut db = QuestionsDatabase::default();
-    db.api.round_1 = vec![Question {
+    db.profile_mut(RustProfile::RustWebService).round_1 = vec![Question {
       id: "test-q".to_string(),
       ..Question::default()
     }];
 
-    let questions = get_questions_for_round_with_db("api", 1, &db);
+    let questions = get_questions_for_round_with_db(RustProfile::RustWebService, 1, &db);
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].id, "test-q");
   }
@@ -160,19 +164,19 @@ mod tests {
   #[test]
   fn test_get_next_question_returns_none_when_all_answered() {
     let mut db = QuestionsDatabase::default();
-    db.api.round_1 = vec![Question {
+    db.profile_mut(RustProfile::RustWebService).round_1 = vec![Question {
       id: "q1".to_string(),
       ..Question::default()
     }];
 
     let answered = vec!["q1".to_string()];
-    let result = get_next_question_with_db_test("api", 1, &answered, &db);
+    let result = get_next_question_with_db_test(RustProfile::RustWebService, 1, &answered, &db);
     assert!(result.is_none());
   }
 
   // Helper to test with explicit db
   fn get_next_question_with_db_test(
-    profile: &str,
+    profile: RustProfile,
     round: u32,
     answered_ids: &[String],
     db: &QuestionsDatabase,

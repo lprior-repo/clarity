@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use thiserror::Error;
 
-use crate::intent::interview::types::{Answer, InterviewSession, Profile};
+use crate::intent::interview::types::{Answer, InterviewSession, RustProfile};
 
 /// Error type for bead template operations
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -301,15 +301,62 @@ pub fn generate_profile_beads(session: &InterviewSession) -> Result<Vec<BeadTemp
   let profile_str = session.profile.as_str();
 
   let beads = match session.profile {
-    Profile::Api => generate_api_profile_beads(profile_str, session),
-    Profile::Cli => generate_cli_profile_beads(profile_str, session),
-    Profile::Event => generate_event_profile_beads(profile_str, session),
-    Profile::Data => generate_data_profile_beads(profile_str, session),
-    Profile::Workflow => generate_workflow_profile_beads(profile_str, session),
-    Profile::Ui => generate_ui_profile_beads(profile_str, session),
+    RustProfile::RustWebService => generate_api_profile_beads(profile_str, session),
+    RustProfile::RustCli => generate_cli_profile_beads(profile_str, session),
+    RustProfile::RustAsyncService => generate_event_profile_beads(profile_str, session),
+    RustProfile::RustStorage => generate_data_profile_beads(profile_str, session),
+    RustProfile::RustRefactor => generate_workflow_profile_beads(profile_str, session),
+    RustProfile::RustUi => generate_ui_profile_beads(profile_str, session),
+    RustProfile::RustLibrary => generate_library_profile_beads(profile_str),
   };
 
   Ok(beads)
+}
+
+/// Generate Rust library profile beads.
+fn generate_library_profile_beads(profile_type: &str) -> Vec<BeadTemplate> {
+  [
+    (
+      "Define public API surface",
+      "Export only the intentionally public items and document each one.",
+      "feature",
+      "public-api",
+    ),
+    (
+      "Define type contracts",
+      "Encode invariants in types, constructors, and error enums.",
+      "feature",
+      "type-contracts",
+    ),
+    (
+      "Establish semver policy",
+      "Document the breaking-change policy and check it in CI.",
+      "task",
+      "semver",
+    ),
+    (
+      "Add property tests",
+      "Cover public functions with property-based tests of their contracts.",
+      "task",
+      "property-tests",
+    ),
+  ]
+  .into_iter()
+  .filter_map(|(title, description, issue_type, label)| {
+    BeadTemplate::new(
+      title.to_string(),
+      description.to_string(),
+      profile_type.to_string(),
+      2,
+    )
+    .map(|bead| {
+      bead
+        .with_issue_type(issue_type.to_string())
+        .with_label(label.to_string())
+    })
+    .ok()
+  })
+  .collect()
 }
 
 /// Generate API profile beads.
@@ -970,7 +1017,7 @@ mod tests {
   fn create_test_session() -> InterviewSession {
     let mut session = InterviewSession::new(
       "test-session".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-02-27T00:00:00Z".to_string(),
     );
     session.stage = InterviewStage::Refinement;
@@ -1025,7 +1072,7 @@ mod tests {
     let bead = BeadTemplate::new(
       "Test Bead".to_string(),
       "Test description".to_string(),
-      "api".to_string(),
+      "rust-web-service".to_string(),
       3,
     );
 
@@ -1033,7 +1080,7 @@ mod tests {
     let bead = bead.expect("valid bead");
     assert_eq!(bead.title, "Test Bead");
     assert_eq!(bead.description, "Test description");
-    assert_eq!(bead.profile_type, "api");
+    assert_eq!(bead.profile_type, "rust-web-service");
     assert_eq!(bead.priority, 3);
     assert_eq!(bead.issue_type, "task");
     assert!(bead.labels.is_empty());
@@ -1044,7 +1091,7 @@ mod tests {
     let result = BeadTemplate::new(
       String::new(),
       "Test description".to_string(),
-      "api".to_string(),
+      "rust-web-service".to_string(),
       3,
     );
     assert!(matches!(result, Err(BeadError::EmptyTitle)));
@@ -1179,7 +1226,7 @@ mod tests {
       BeadTemplate {
         title: "Bead 1".to_string(),
         description: "Desc 1".to_string(),
-        profile_type: "api".to_string(),
+        profile_type: "rust-web-service".to_string(),
         priority: 1,
         issue_type: "feature".to_string(),
         labels: vec!["api".to_string()],
@@ -1190,7 +1237,7 @@ mod tests {
       BeadTemplate {
         title: "Bead 2".to_string(),
         description: "Desc 2".to_string(),
-        profile_type: "api".to_string(),
+        profile_type: "rust-web-service".to_string(),
         priority: 1,
         issue_type: "bug".to_string(),
         labels: vec!["api".to_string()],
@@ -1201,7 +1248,7 @@ mod tests {
       BeadTemplate {
         title: "Bead 3".to_string(),
         description: "Desc 3".to_string(),
-        profile_type: "cli".to_string(),
+        profile_type: "rust-cli".to_string(),
         priority: 3,
         issue_type: "feature".to_string(),
         labels: vec!["cli".to_string()],
@@ -1218,8 +1265,8 @@ mod tests {
     assert_eq!(*stats.by_priority.get(&3).unwrap_or(&0), 1);
     assert_eq!(*stats.by_type.get("feature").unwrap_or(&0), 2);
     assert_eq!(*stats.by_type.get("bug").unwrap_or(&0), 1);
-    assert_eq!(*stats.by_profile.get("api").unwrap_or(&0), 2);
-    assert_eq!(*stats.by_profile.get("cli").unwrap_or(&0), 1);
+    assert_eq!(*stats.by_profile.get("rust-web-service").unwrap_or(&0), 2);
+    assert_eq!(*stats.by_profile.get("rust-cli").unwrap_or(&0), 1);
   }
 
   #[test]
@@ -1280,7 +1327,7 @@ mod tests {
   fn test_generate_profile_beads_api() {
     let session = InterviewSession::new(
       "test".to_string(),
-      Profile::Api,
+      RustProfile::RustWebService,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1302,7 +1349,7 @@ mod tests {
   fn test_generate_profile_beads_cli() {
     let session = InterviewSession::new(
       "test".to_string(),
-      Profile::Cli,
+      RustProfile::RustCli,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1321,7 +1368,7 @@ mod tests {
   fn test_generate_profile_beads_event() {
     let session = InterviewSession::new(
       "test".to_string(),
-      Profile::Event,
+      RustProfile::RustAsyncService,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1339,7 +1386,7 @@ mod tests {
   fn test_generate_profile_beads_data() {
     let session = InterviewSession::new(
       "test".to_string(),
-      Profile::Data,
+      RustProfile::RustStorage,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1357,7 +1404,7 @@ mod tests {
   fn test_generate_profile_beads_workflow() {
     let session = InterviewSession::new(
       "test".to_string(),
-      Profile::Workflow,
+      RustProfile::RustRefactor,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1375,7 +1422,7 @@ mod tests {
   fn test_generate_profile_beads_ui() {
     let session = InterviewSession::new(
       "test".to_string(),
-      Profile::Ui,
+      RustProfile::RustUi,
       "2026-02-27T00:00:00Z".to_string(),
     );
 
@@ -1403,7 +1450,7 @@ mod tests {
     let beads = vec![BeadTemplate {
       title: "Test Bead".to_string(),
       description: "Test description".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 3,
       issue_type: "task".to_string(),
       labels: vec!["api".to_string()],
@@ -1427,7 +1474,7 @@ mod tests {
       BeadTemplate {
         title: "Bead 1".to_string(),
         description: "Desc 1".to_string(),
-        profile_type: "api".to_string(),
+        profile_type: "rust-web-service".to_string(),
         priority: 1,
         issue_type: "feature".to_string(),
         labels: vec![],
@@ -1438,7 +1485,7 @@ mod tests {
       BeadTemplate {
         title: "Bead 2".to_string(),
         description: "Desc 2".to_string(),
-        profile_type: "cli".to_string(),
+        profile_type: "rust-cli".to_string(),
         priority: 2,
         issue_type: "bug".to_string(),
         labels: vec![],
@@ -1470,7 +1517,7 @@ mod tests {
     let beads = vec![BeadTemplate {
       title: "Test Bead".to_string(),
       description: "Test description".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 1,
       issue_type: "feature".to_string(),
       labels: vec!["api".to_string(), "auth".to_string()],
@@ -1501,7 +1548,7 @@ mod tests {
     let beads = vec![BeadTemplate {
       title: String::new(),
       description: "Test".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 3,
       issue_type: "task".to_string(),
       labels: vec![],
@@ -1519,7 +1566,7 @@ mod tests {
     let beads = vec![BeadTemplate {
       title: "Test \"quoted\" bead".to_string(),
       description: "Line 1\nLine 2".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 3,
       issue_type: "task".to_string(),
       labels: vec!["test\\label".to_string()],
@@ -1553,7 +1600,7 @@ mod tests {
     let bead = BeadTemplate {
       title: "Test".to_string(),
       description: "Test".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 1,
       issue_type: "task".to_string(),
       labels: vec![],
@@ -1570,7 +1617,7 @@ mod tests {
     let bead = BeadTemplate {
       title: "Test".to_string(),
       description: "Test".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 2,
       issue_type: "task".to_string(),
       labels: vec![],
@@ -1587,7 +1634,7 @@ mod tests {
     let bead = BeadTemplate {
       title: "Test".to_string(),
       description: "Test".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 5,
       issue_type: "task".to_string(),
       labels: vec![],
@@ -1604,7 +1651,7 @@ mod tests {
     let bead = BeadTemplate {
       title: "Test Bead".to_string(),
       description: "Test description".to_string(),
-      profile_type: "api".to_string(),
+      profile_type: "rust-web-service".to_string(),
       priority: 2,
       issue_type: "feature".to_string(),
       labels: vec!["api".to_string(), "auth".to_string()],
@@ -1627,7 +1674,7 @@ mod tests {
     stats.by_priority.insert(2, 7);
     stats.by_type.insert("feature".to_string(), 6);
     stats.by_type.insert("bug".to_string(), 4);
-    stats.by_profile.insert("api".to_string(), 10);
+    stats.by_profile.insert("rust-web-service".to_string(), 10);
 
     let json = serde_json::to_string(&stats).expect("should serialize");
     let parsed: BeadTemplateStats = serde_json::from_str(&json).expect("should deserialize");
@@ -1668,12 +1715,12 @@ mod tests {
   #[test]
   fn test_generate_all_profile_beads() {
     let profiles = [
-      Profile::Api,
-      Profile::Cli,
-      Profile::Event,
-      Profile::Data,
-      Profile::Workflow,
-      Profile::Ui,
+      RustProfile::RustWebService,
+      RustProfile::RustCli,
+      RustProfile::RustAsyncService,
+      RustProfile::RustStorage,
+      RustProfile::RustRefactor,
+      RustProfile::RustUi,
     ];
 
     for profile in profiles {
