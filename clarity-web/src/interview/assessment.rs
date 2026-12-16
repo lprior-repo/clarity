@@ -1,6 +1,6 @@
 //! Advisory text heuristics. Scores do not establish that a claim is true.
 use super::EventEnvelope;
-use clarity_web::domain::assessment::{FailureCategory, VorpScore};
+use clarity_web::domain::assessment::{round_score, FailureCategory, VorpScore};
 use clarity_web::server::{
   calculate_specificity, validate_o_dimension, validate_p_dimension, validate_r_dimension,
   validate_v_dimension,
@@ -125,8 +125,8 @@ impl Assessment {
   }
   pub fn risks_pass(&self) -> bool {
     self.risks.as_ref().is_some_and(|points| {
-      points.iter().all(|r| r.specificity >= 0.30)
-        && points.iter().map(|r| r.specificity).sum::<f64>() / 3.0 >= 0.60
+      points.iter().all(|r| round_score(r.specificity) >= 0.30)
+        && round_score(points.iter().map(|r| r.specificity).sum::<f64>() / 3.0) >= 0.60
     })
   }
   pub fn vorp_pass(&self) -> bool {
@@ -137,6 +137,28 @@ impl Assessment {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn borderline_risk_scores_do_not_spuriously_fail_the_gate() {
+    // One ULP below the intended 0.30 floor: binary arithmetic (0.1 + 0.2)
+    // lands on 0.29999999999999993 instead of 0.30. Unrounded it fails the
+    // `>= 0.30` gate; after round_score it is exactly 0.30 and passes.
+    let ulp_below_floor = 0.29999999999999993_f64;
+    assert!(ulp_below_floor < 0.30, "raw ULP value sits below the gate");
+    assert_eq!(round_score(ulp_below_floor), 0.30);
+
+    let passes = |scores: [f64; 3]| {
+      let mut result = Assessment::from_events(&[]);
+      result.risks = Some(scores.map(|specificity| Risk {
+        category: FailureCategory::NoAdoption,
+        specificity,
+      }));
+      result.risks_pass()
+    };
+    assert!(passes([ulp_below_floor, 1.0, 1.0]));
+    // A genuinely-below value still fails after rounding.
+    assert!(!passes([0.29, 1.0, 1.0]));
+  }
 
   #[test]
   fn risk_thresholds_require_both_minimum_and_mean() {

@@ -52,6 +52,23 @@ impl FailureCategory {
   }
 }
 
+/// Scale used to clean heuristic scores to a fixed decimal precision.
+const SCORE_SCALE: f64 = 1_000_000.0;
+
+/// Round a heuristic score to six decimal places.
+///
+/// Scores built from word counts and keyword boosts are simple fractions,
+/// but binary arithmetic can leave a value one ULP away from the intended
+/// score (for example `0.29999999999999993` where `0.3` is meant, or
+/// `0.30000000000000004` from `0.1 + 0.2`). Rounding before emission keeps
+/// serialized scores free of raw f64 artifacts, and rounding before gate
+/// comparison keeps borderline values from spuriously failing `>=` gates.
+/// Rounding an already-rounded value is a no-op.
+#[must_use]
+pub fn round_score(value: f64) -> f64 {
+  (value * SCORE_SCALE).round() / SCORE_SCALE
+}
+
 /// VORP (Value Over Replacement Product) score.
 ///
 /// Measures how much better your product is compared to the next best alternative.
@@ -80,11 +97,11 @@ impl VorpScore {
     let score = (value_score + obvious_score + real_score + possible_score) / 4.0;
 
     Self {
-      score: score.clamp(0.0, 1.0),
-      value_score: value_score.clamp(0.0, 1.0),
-      obvious_score: obvious_score.clamp(0.0, 1.0),
-      real_score: real_score.clamp(0.0, 1.0),
-      possible_score: possible_score.clamp(0.0, 1.0),
+      score: round_score(score.clamp(0.0, 1.0)),
+      value_score: round_score(value_score.clamp(0.0, 1.0)),
+      obvious_score: round_score(obvious_score.clamp(0.0, 1.0)),
+      real_score: round_score(real_score.clamp(0.0, 1.0)),
+      possible_score: round_score(possible_score.clamp(0.0, 1.0)),
       replacement_comparison: String::new(),
       justification: String::new(),
     }
@@ -105,9 +122,12 @@ impl VorpScore {
   }
 
   /// Require at least 0.70 in each dimension and a 0.75 mean.
+  ///
+  /// Comparisons use [`round_score`] so a value one ULP below a floor does
+  /// not spuriously fail the gate (cl-klw).
   #[must_use]
   pub fn passes(&self) -> bool {
-    self.score >= 0.75 && self.weakest_dimension().1 >= 0.70
+    round_score(self.score) >= 0.75 && round_score(self.weakest_dimension().1) >= 0.70
   }
 
   /// Get the weakest dimension.
