@@ -236,7 +236,7 @@ The system shall not proceed to `SpecComplete` from degraded recovery unless mis
 
 `Enhanced bead`: Task-level implementation packet conforming to `schemas/enhanced-bead.cue`.
 
-`PME`: Product/Planning/Mental-model Engine modules currently orphaned under `clarity-web/src/pme/`; these become first-class domain inputs.
+`PME`: Product/Planning/Mental-model Engine modules under `clarity-web/src/pme/`. No crate root declares them (neither `lib.rs` nor `main.rs` has a `mod pme`), so they are not compiled; they become first-class domain inputs.
 
 `AI effect`: A provider call that may be retried, repaired, failed, or marked ambiguous.
 
@@ -358,31 +358,41 @@ The initial storage, locking, and recovery model assumes one local machine and m
 
 ## 6. CLI Command Surface
 
+The commands below are the current `clarity` CLI surface. Sections 6A, 8, and 8A define the target contracts the implementation partially fulfils (Control Plane: implementation status `incomplete`).
+
 ### Primary Commands
 
-`clarity interview start --profile <profile>` starts a new session.
+`clarity interview start --profile <profile>` starts a new session and appends `InterviewStarted`.
 
-`clarity interview resume <session_id>` resumes an existing session.
+`clarity interview answer <session_id> --expected-seq <seq>` reads one answer line from stdin and appends `AnswerRecorded`. A missing `--expected-seq` fails with `ExpectedSequenceRequired` (exit 2); a session head past `seq` fails with `StaleQuestion` (exit 3).
 
-`clarity interview status <session_id>` prints state, gates, question counts, lock status, and artifact status.
+`clarity interview revise <session_id> --question <index> --expected-seq <seq>` reads one replacement answer from stdin and creates a new session replaying the answered prefix with that answer replaced; `revision_of` records the source session, which remains replayable.
 
-`clarity interview export <session_id>` exports sanitized JSONL and artifacts.
+`clarity interview resume <session_id>` prints the current question and next required action.
 
-`clarity interview export <session_id> --raw` exports raw transcript only after explicit consent event.
+`clarity interview status <session_id>` prints session state, draft gate results, question counts, and next action.
+
+`clarity interview export <session_id>` exports sanitized JSONL: event metadata with payloads removed.
+
+`clarity interview export <session_id> --raw` fails closed with `RawExportRequiresExplicitConsent` (exit 9); raw export requires a recorded privacy-consent event that is not yet implemented.
 
 `clarity interview abort <session_id>` transitions the session to `Aborted`.
 
-`clarity gates run <session_id>` re-runs deterministic gates from canonical state.
+`clarity gates run <session_id>` requires a complete answer log; full scoring and independent review are pending, so it currently fails with `GateScoreBelowThreshold` (exit 4) and directs the user to `--draft`.
 
-`clarity spec compile <session_id>` compiles or re-compiles `KirkContract16` and CUE spec.
+`clarity gates run <session_id> --draft` checks interview coverage, scenario gaps, and requirement patterns (draft gates `interview-coverage`, `hole-punching`, `ears`, plus `antithesis` and `vorp` when assessed). It never certifies release readiness.
 
-`clarity beads generate <session_id>` generates enhanced beads locally.
+`clarity spec compile <session_id>` compiles a private draft `KirkContract16` and CUE spec JSON from the answer log; review and release gates remain pending.
 
-`clarity beads emit <session_id>` emits generated beads to `bd`.
+`clarity beads generate <session_id>` generates one enhanced bead packet locally from the interview's EARS scenario.
 
-`clarity sessions list` lists sessions.
+`clarity beads emit <session_id>` emits generated beads to `bd`. It currently fails closed (exit 9): bd emission requires validated local beads and explicit privacy consent, which is pending.
 
-### Escape Commands During Interview
+`clarity sessions list [--limit <n>] [--after <cursor>]` lists sessions; limit is 1..=1000 (default 100) and `--after` accepts a cursor from a previous listing.
+
+### Escape Commands During Interview (Planned, Not Implemented)
+
+The current CLI has no in-interview slash commands; interview interaction happens through `interview answer` and `interview revise`. The escape commands below are design targets for the planned interactive interview (reducer contract in §8A, question budget in §9). They are not implemented and no current command accepts them.
 
 `/done` requests immediate gate evaluation. If gates fail, the tool explains missing evidence and continues.
 
@@ -497,13 +507,16 @@ Unknown fields may be added only in minor-compatible schema versions. Required f
 | `clarity interview start --profile <profile>` | Session id, profile, first question | `session_id`, `profile`, `state`, `question`, `lock_expires_at` | validation/lock/schema error + remediation | 0,2,5,6,7,9 |
 | `clarity interview resume <session_id>` | Current question or next required action | `state`, `next_action`, `gate_summary`, `lock_expires_at` | state/lock/recovery error | 0,3,6,7,11 |
 | `clarity interview status <session_id>` | State, gates, counts, artifacts, projection | `state`, `question_counts`, `gates`, `artifacts`, `projection_status`, `lock` | session/storage error | 0,7 |
+| `clarity interview answer <session_id> --expected-seq <seq>` | Next question or completion summary | `session_id`, `profile`, `state`, `question`, `question_counts`, `next_action`, `last_seq` | `ExpectedSequenceRequired`, `InvalidAnswer`, `StaleQuestion`, storage error | 0,2,3,7 |
+| `clarity interview revise <session_id> --question <index> --expected-seq <seq>` | New session id with the replaced answer | `revision_of`, `session_id`, `state`, `question_counts`, `last_seq` | `InvalidQuestion`, `InvalidAnswer`, `StaleQuestion`, storage error | 0,2,3,7 |
 | `clarity interview export <session_id>` | Export path and redaction summary | `export_path`, `raw`, `redaction_summary`, `source_seq` | privacy/path/projection error | 0,7,9,11 |
 | `clarity interview abort <session_id>` | Abort confirmation and final seq | `state`, `aborted_at`, `last_seq` | state/lock/storage error | 0,3,6,7 |
 | `clarity gates run <session_id>` | Gate pass/fail table | `gates`, `failed_gates`, `evidence_event_ids` | storage/schema error | 0,4,5,7 |
+| `clarity gates run <session_id> --draft` | Draft gate table (coverage, hole punching, EARS, antithesis/VORP when assessed) | `gates`, `assessment`, `release_ready` | gate/storage error; full scoring pending until review exists | 0,4,7 |
 | `clarity spec compile <session_id>` | Artifact ids and validation result | `kirk_artifact_id`, `cue_artifact_id`, `schema_hashes` | gate/schema/artifact error | 0,4,5,7,11 |
 | `clarity beads generate <session_id>` | Bead count and validation result | `bead_artifact_ids`, `count`, `schema_hash` | spec/schema/artifact error | 0,4,5,7,11 |
 | `clarity beads emit <session_id>` | Created/skipped/failed counts | `created`, `skipped`, `failed`, `mappings`, `partial` | consent/bd/idempotency error | 0,9,10 |
-| `clarity sessions list` | Session table | `sessions` | storage error | 0,7 |
+| `clarity sessions list [--limit <n>] [--after <cursor>]` | Session table and next cursor | `sessions`, `next_cursor` | `InvalidPage`, storage error | 0,2,7 |
 
 ### 6A.5 Stdin and Interactive Interview Rules
 
@@ -693,6 +706,8 @@ If reviewer-required questions remain after 30 repair questions and hard gates s
 
 Canonical question definitions live in `schemas/questions.cue`.
 
+`schemas/questions.cue` is the canonical CUE question bank: five rounds per profile across the seven Rust profiles, 35 profile-specific questions (`q-<profile>-problem`, `-ears`, `-failure`, `-security`, `-beads`). The shipped interview CLI does not load this file: `clarity-web/src/interview.rs` runs a hardcoded 17-question subset of the Double Diamond sequence, and no runtime path consumes `schemas/questions.cue` yet. Loading the CUE bank into the interview and enforcing the override semantics below is planned work.
+
 Project-local overrides may live in `.clarity/questions.cue`.
 
 Merge semantics are additive and strengthening only:
@@ -727,11 +742,11 @@ The five lattices evaluate the complete plan globally rather than repeating inde
 
 ## 12. PME Integration Contract
 
-PME modules become first-class domain inputs. Current orphaned modules under `clarity-web/src/pme/` must be wired through stable domain adapters rather than exposed as ad hoc internals.
+PME modules become first-class domain inputs. The modules under `clarity-web/src/pme/` are currently orphaned — no crate root declares them, so they are not compiled — and must be wired through stable domain adapters rather than exposed as ad hoc internals.
 
 ### Canonical PME Decisions
 
-PME `VorpScore` replaces current `VorpValidation` as the canonical VORP score model.
+The canonical VORP score model is already `VorpScore` from `clarity-web/src/domain/assessment.rs`, used by the interview evaluator; PME wiring must consume this type rather than introduce a competing VORP score model.
 
 PME `FailureCategory` enriches antithesis analysis. Antithesis remains exactly three user-visible points, but each point must map to one or more failure categories.
 
