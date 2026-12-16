@@ -52,6 +52,23 @@ impl FailureCategory {
   }
 }
 
+/// Scale used to clean heuristic scores to a fixed decimal precision.
+const SCORE_SCALE: f64 = 1_000_000.0;
+
+/// Round a heuristic score to six decimal places.
+///
+/// Scores built from word counts and keyword boosts are simple fractions,
+/// but binary arithmetic can leave a value one ULP away from the intended
+/// score (for example `0.29999999999999993` where `0.3` is meant, or
+/// `0.30000000000000004` from `0.1 + 0.2`). Rounding before emission keeps
+/// serialized scores free of raw f64 artifacts, and rounding before gate
+/// comparison keeps borderline values from spuriously failing `>=` gates.
+/// Rounding an already-rounded value is a no-op.
+#[must_use]
+pub fn round_score(value: f64) -> f64 {
+  (value * SCORE_SCALE).round() / SCORE_SCALE
+}
+
 /// VORP (Value Over Replacement Product) score.
 ///
 /// Measures how much better your product is compared to the next best alternative.
@@ -80,11 +97,11 @@ impl VorpScore {
     let score = (value_score + obvious_score + real_score + possible_score) / 4.0;
 
     Self {
-      score: score.clamp(0.0, 1.0),
-      value_score: value_score.clamp(0.0, 1.0),
-      obvious_score: obvious_score.clamp(0.0, 1.0),
-      real_score: real_score.clamp(0.0, 1.0),
-      possible_score: possible_score.clamp(0.0, 1.0),
+      score: round_score(score.clamp(0.0, 1.0)),
+      value_score: round_score(value_score.clamp(0.0, 1.0)),
+      obvious_score: round_score(obvious_score.clamp(0.0, 1.0)),
+      real_score: round_score(real_score.clamp(0.0, 1.0)),
+      possible_score: round_score(possible_score.clamp(0.0, 1.0)),
       replacement_comparison: String::new(),
       justification: String::new(),
     }
@@ -107,7 +124,7 @@ impl VorpScore {
   /// Require at least 0.70 in each dimension and a 0.75 mean.
   #[must_use]
   pub fn passes(&self) -> bool {
-    self.score >= 0.75 && self.weakest_dimension().1 >= 0.70
+    round_score(self.score) >= 0.75 && round_score(self.weakest_dimension().1) >= 0.70
   }
 
   /// Get the weakest dimension.
@@ -136,17 +153,17 @@ impl VorpScore {
   pub fn recommendations(&self) -> Vec<String> {
     let mut recommendations = Vec::new();
 
-    if self.value_score < 0.70 {
+    if round_score(self.value_score) < 0.70 {
       recommendations.push("Focus on demonstrating clear, measurable value to users".to_string());
     }
-    if self.obvious_score < 0.70 {
+    if round_score(self.obvious_score) < 0.70 {
       recommendations
         .push("Make the value proposition immediately apparent to new users".to_string());
     }
-    if self.real_score < 0.70 {
+    if round_score(self.real_score) < 0.70 {
       recommendations.push("Validate that users and problem are real through research".to_string());
     }
-    if self.possible_score < 0.70 {
+    if round_score(self.possible_score) < 0.70 {
       recommendations.push("Assess technical and resource feasibility more carefully".to_string());
     }
 
@@ -161,6 +178,7 @@ impl Default for VorpScore {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)]
 mod tests {
   use super::*;
 
@@ -169,5 +187,50 @@ mod tests {
     assert!(!VorpScore::new(0.70, 0.70, 0.70, 0.70).passes());
     assert!(!VorpScore::new(1.0, 0.68, 1.0, 1.0).passes());
     assert!(VorpScore::new(0.70, 0.80, 0.75, 0.75).passes());
+  }
+
+  #[test]
+  fn borderline_dimension_scores_do_not_spuriously_fail_the_gate() {
+    // One ULP below the 0.70 dimension floor: mathematically 0.70, but a
+    // raw `>= 0.70` comparison rejects it.
+    let below = f64::from_bits(0.7f64.to_bits() - 1);
+    assert!(below < 0.7);
+
+    let score = VorpScore::new(below, 0.8, 0.75, 0.75);
+    // The stored dimension is the clean value, not the artifact.
+    assert_eq!(score.value_score, 0.7);
+    // Mean 0.75 and weakest 0.70: both gates met.
+    assert!(score.passes());
+    // Genuinely below the floor: still fails.
+    assert!(!VorpScore::new(0.69, 0.8, 0.75, 0.75).passes());
+  }
+
+  #[test]
+  fn vorp_scores_emit_clean_values() {
+    // 0.1 + 0.2 leaves the 0.30000000000000004 artifact; the constructor
+    // rounds it away so serialized scores carry no raw f64 artifacts.
+    let score = VorpScore::new(0.1 + 0.2, 0.3, 0.3, 0.3);
+    assert_eq!(score.value_score, 0.3);
+    assert_eq!(score.score, 0.3);
+  }
+
+  #[test]
+  fn directly_constructed_scores_round_at_comparison() {
+    // Fields are public, so artifacts can arrive without going through new().
+    let below_floor = f64::from_bits(0.7f64.to_bits() - 1);
+    let below_mean = f64::from_bits(0.75f64.to_bits() - 1);
+    let direct = VorpScore {
+      score: below_mean,
+      value_score: below_floor,
+      obvious_score: 0.8,
+      real_score: 0.75,
+      possible_score: 0.75,
+      replacement_comparison: String::new(),
+      justification: String::new(),
+    };
+    // Raw comparisons would reject both; rounded comparisons accept.
+    assert!(below_mean < 0.75);
+    assert!(below_floor < 0.7);
+    assert!(direct.passes());
   }
 }

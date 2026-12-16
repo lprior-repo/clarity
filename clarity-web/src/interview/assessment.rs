@@ -1,6 +1,6 @@
 //! Advisory text heuristics. Scores do not establish that a claim is true.
 use super::EventEnvelope;
-use clarity_web::domain::assessment::{FailureCategory, VorpScore};
+use clarity_web::domain::assessment::{round_score, FailureCategory, VorpScore};
 use clarity_web::server::{
   calculate_specificity, validate_o_dimension, validate_p_dimension, validate_r_dimension,
   validate_v_dimension,
@@ -56,7 +56,7 @@ fn risk(part: &str) -> Option<(Risk, String)> {
   Some((
     Risk {
       category,
-      specificity: score(point, calculate_specificity),
+      specificity: round_score(score(point, calculate_specificity)),
     },
     normalized,
   ))
@@ -125,8 +125,8 @@ impl Assessment {
   }
   pub fn risks_pass(&self) -> bool {
     self.risks.as_ref().is_some_and(|points| {
-      points.iter().all(|r| r.specificity >= 0.30)
-        && points.iter().map(|r| r.specificity).sum::<f64>() / 3.0 >= 0.60
+      points.iter().all(|r| round_score(r.specificity) >= 0.30)
+        && round_score(points.iter().map(|r| r.specificity).sum::<f64>() / 3.0) >= 0.60
     })
   }
   pub fn vorp_pass(&self) -> bool {
@@ -135,6 +135,7 @@ impl Assessment {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)]
 mod tests {
   use super::*;
 
@@ -164,6 +165,58 @@ mod tests {
     assert!(passes([0.7, 0.8, 0.75, 0.75]));
     assert!(!passes([0.69, 1.0, 1.0, 1.0]));
     assert!(!passes([0.7, 0.7, 0.7, 0.7]));
+  }
+
+  #[test]
+  fn borderline_risk_scores_do_not_spuriously_fail_the_gate() {
+    // One ULP below 0.3: mathematically the threshold itself, but a raw
+    // `>= 0.3` comparison rejects it.
+    let below = f64::from_bits(0.3f64.to_bits() - 1);
+    assert!(below < 0.3);
+    // The classic 0.1 + 0.2 artifact, one ULP above 0.3.
+    let above = 0.300_000_000_000_000_04;
+    assert!(above > 0.3);
+
+    let passes = |specificity: f64| {
+      let mut result = Assessment::from_events(&[]);
+      result.risks = Some([
+        Risk {
+          category: FailureCategory::NoAdoption,
+          specificity,
+        },
+        Risk {
+          category: FailureCategory::NoAdoption,
+          specificity: 0.75,
+        },
+        Risk {
+          category: FailureCategory::NoAdoption,
+          specificity: 0.75,
+        },
+      ]);
+      result.risks_pass()
+    };
+    // At the threshold or within floating-point artifact distance: pass.
+    assert!(passes(0.3));
+    assert!(passes(below));
+    assert!(passes(above));
+    // Genuinely below the threshold: still fail.
+    assert!(!passes(0.29));
+    assert!(!passes(0.299_999));
+  }
+
+  #[test]
+  fn risk_parser_rounds_specificity_before_emission() {
+    // Eleven words including a digit: the raw heuristic leaves the
+    // 0.7000000000000001 artifact instead of 0.7.
+    let text = "one two three four five six seven eight nine ten 42";
+    let raw = calculate_specificity(text);
+    assert!(raw > 0.7);
+    assert_ne!(raw, 0.7);
+
+    let parsed = risk(&format!("technical: {text}")).map_or(f64::NAN, |(r, _)| r.specificity);
+    assert_eq!(parsed, 0.7);
+    // The emitted JSON carries the clean value, not the artifact.
+    assert_eq!(serde_json::to_string(&parsed).ok().as_deref(), Some("0.7"));
   }
 
   #[test]
