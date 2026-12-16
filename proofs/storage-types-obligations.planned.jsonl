@@ -36,7 +36,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "Confidence",
+  "target_signature": "Confidence",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V2",
@@ -76,7 +81,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "Confidence",
+  "target_signature": "Confidence",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V3",
@@ -116,7 +126,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "AnswerRecord",
+  "target_signature": "AnswerRecord",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V4",
@@ -156,7 +171,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "AnswerRecord",
+  "target_signature": "AnswerRecord",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V5",
@@ -196,7 +216,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "ExtractionCache",
+  "target_signature": "ExtractionCache",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V6",
@@ -236,7 +261,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "ProjectMetadata",
+  "target_signature": "ProjectMetadata",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V8",
@@ -276,7 +306,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "LatticeCache",
+  "target_signature": "LatticeCache",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V9",
@@ -316,7 +351,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "LatticeCache",
+  "target_signature": "LatticeCache",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V10",
@@ -356,7 +396,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "tables",
+  "target_signature": "tables",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-P1",
@@ -396,7 +441,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "Confidence",
+  "target_signature": "Confidence",
+  "expected_evidence_command": "cargo test -p clarity-web --lib storage::types::tests::proptest_confidence_roundtrip -- --nocapture",
+  "verus_mode": null
 }
 {
   "id": "PO-P2",
@@ -436,7 +486,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "AnswerRecord",
+  "target_signature": "AnswerRecord",
+  "expected_evidence_command": "cargo test -p clarity-web --lib storage::types::tests::proptest_answer_record_roundtrip -- --nocapture",
+  "verus_mode": null
 }
 {
   "id": "PO-P3",
@@ -476,7 +531,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "ExtractionCache",
+  "target_signature": "ExtractionCache",
+  "expected_evidence_command": "cargo test -p clarity-web --lib storage::types::tests::proptest_extraction_cache_roundtrip -- --nocapture",
+  "verus_mode": null
 }
 {
   "id": "PO-P4",
@@ -516,7 +576,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "ProjectMetadata",
+  "target_signature": "ProjectMetadata",
+  "expected_evidence_command": "cargo test -p clarity-web --lib storage::types::tests::proptest_project_metadata_roundtrip -- --nocapture",
+  "verus_mode": null
 }
 {
   "id": "PO-P5",
@@ -556,7 +621,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "LatticeCache",
+  "target_signature": "LatticeCache",
+  "expected_evidence_command": "cargo test -p clarity-web --lib storage::types::tests::proptest_lattice_cache_roundtrip -- --nocapture",
+  "verus_mode": null
 }
 {
   "id": "PO-K1",
@@ -596,7 +666,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "Confidence",
+  "target_signature": "Confidence",
+  "expected_evidence_command": null,
+  "verus_mode": null
 }
 {
   "id": "PO-F1",
@@ -636,7 +711,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "ProjectMetadata",
+  "target_signature": "ProjectMetadata",
+  "expected_evidence_command": null,
+  "verus_mode": null
 }
 {
   "id": "PO-L1",
@@ -676,7 +756,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": false,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "types.rs",
+  "target_signature": "types.rs",
+  "expected_evidence_command": null,
+  "verus_mode": null
 }
 {
   "id": "PO-M1",
@@ -716,7 +801,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": false,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "types.rs",
+  "target_signature": "types.rs",
+  "expected_evidence_command": null,
+  "verus_mode": null
 }
 {
   "id": "PO-T1",
@@ -756,7 +846,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": false,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "types.rs",
+  "target_signature": "types.rs",
+  "expected_evidence_command": null,
+  "verus_mode": null
 }
 {
   "id": "PO-Z1",
@@ -796,7 +891,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": false,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "types.rs",
+  "target_signature": "types.rs",
+  "expected_evidence_command": null,
+  "verus_mode": null
 }
 {
   "id": "PO-X1",
@@ -836,7 +936,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": false,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "types.rs",
+  "target_signature": "types.rs",
+  "expected_evidence_command": null,
+  "verus_mode": null
 }
 {
   "id": "PO-V7a",
@@ -876,7 +981,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "ProjectMetadata",
+  "target_signature": "ProjectMetadata",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "id": "PO-V7b",
@@ -916,7 +1026,12 @@
   "trusted_base_refs": [],
   "behavior_affecting": true,
   "reviewer_role": "proof-writer",
-  "contract_ref": "clarity-web/src/storage/storage_contract.md"
+  "contract_ref": "clarity-web/src/storage/storage_contract.md",
+  "target_module": "clarity-web/src/storage/types.rs",
+  "target_function": "ProjectMetadata",
+  "target_signature": "ProjectMetadata",
+  "expected_evidence_command": "cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib --module storage::types",
+  "verus_mode": "exec+spec"
 }
 {
   "schema_version": "proof-obligation/v1",
@@ -932,7 +1047,7 @@
     "availability"
   ],
   "target_module": "clarity-web/src/storage/redb_store.rs",
-  "target_function": "RedbStore::get_extraction_cache",
+  "target_function": "RedbStore",
   "target": "clarity-web/src/storage/redb_store.rs::RedbStore::get_extraction_cache",
   "artifact": null,
   "command": null,
@@ -957,5 +1072,6 @@
   "notes": "Behavior waiver per E_BEHAVIOR_WAIVER. debt_ref bd-5dp-debt-001. Recorded in proofs/storage-types-proof-plan.md §7.",
   "domain_claim": "[REQ-ST-W1] redb extraction-cache missing-table fallback Ok(None).",
   "contract_ref": "clarity-web/src/storage/storage_contract.md",
-  "debt_ref": "bd-5dp-debt-001"
+  "debt_ref": "bd-5dp-debt-001",
+  "target_signature": "RedbStore"
 }

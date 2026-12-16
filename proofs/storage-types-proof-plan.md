@@ -14,7 +14,7 @@
 
 ## 1. Module characterisation
 
-`storage/types.rs` is **pure data**: zero I/O, zero concurrency, zero `unsafe` (`#![forbid(unsafe_code)]` at module top, line 6). It declares five `serde::{Serialize, Deserialize}`-bearing types plus a `tables` module of string constants, and a `#[cfg(test)] mod tests` block of 10 hand-written tests (lines 188–400).
+`storage/types.rs` is **pure data**: zero I/O, zero concurrency, zero `unsafe` (`#![forbid(unsafe_code)]` at module top, line 6). It declares five `serde::{Serialize, Deserialize}`-bearing types plus a `tables` module of string constants, and a `#[cfg(test)] mod tests` block of 11 hand-written tests (lines 188–400).
 
 | Item | Lines | Kind | Risk surface |
 |---|---|---|---|
@@ -30,7 +30,7 @@
 | `LatticeCache::new` (const) | 153–159 | Total constructor | None |
 | `LatticeCache::with_current_timestamp` | 163–169 | Wraps `chrono::Utc::now().to_rfc3339()` for `timestamp` | RFC 3339 parseability |
 | `mod tables { ANSWERS, EXTRACTIONS, PROJECT_METADATA, LATTICE_CACHE }` | 174–186 | Four `&'static str` table-name constants | Non-empty, pairwise distinct |
-| `#[cfg(test)] mod tests` | 188–400 | 10 unit tests using `serde_json` round-trip on fixed inputs | Test-only; not a proof target |
+| `#[cfg(test)] mod tests` | 188–400 | 11 unit tests using `serde_json` round-trip on fixed inputs | Test-only; not a proof target |
 
 **Refinement-style properties** that are *documented* but *not enforced* by the type system:
 
@@ -147,18 +147,35 @@ If `rust-contract` decides that `step_id` / `input_hash` / `phase` / `mode_prefe
 
 The proof-writer will produce Verus specs and proptest properties. The bridge agent maps them to:
 
-| Proof claim | Rust source ref | Independent behaviour test |
-|---|---|---|
-| PO-V1, V2 | `Confidence` enum + `#[serde(rename_all = "lowercase")]` | Extend existing `test_confidence_serialization` (line 209) with property cases. |
-| PO-V3 | `AnswerRecord::from_answer` (lines 59–67) | Existing `test_answer_record_from_answer` (line 254) covers the positive case; add an `assert_eq!(r.confidence, Confidence::High)` and `assert!(!r.ai_generated)` regression. |
-| PO-V4 | `AnswerRecord::new` (lines 41–55) | Existing `test_answer_record_with_ai_generated` (line 373) covers a non-default combination. |
-| PO-V5 | `ExtractionCache::new` (lines 85–91) | Existing `test_extraction_cache_serialization` (line 268). |
-| PO-V6 | `ProjectMetadata::new` (lines 111–123) | Existing `test_project_metadata_serialization` (line 284). |
-| PO-V7 | `ProjectMetadata::with_current_timestamp` (lines 127–135) | Existing `test_project_metadata_with_current_timestamp` (line 301) parses both timestamps and checks the range. |
-| PO-V8 | `LatticeCache::new` (lines 153–159) | Existing `test_lattice_cache_serialization` (line 325). |
-| PO-V9 | `LatticeCache::with_current_timestamp` (lines 163–169) | Existing `test_lattice_cache_with_current_timestamp` (line 341). |
-| PO-V10 | `tables::*` constants (lines 174–186) | Existing `test_table_constants` (line 395). |
-| PO-P1…P5 | All five serializable types | New proptest functions in `#[cfg(test)] mod tests` (extend the existing module). |
+**`source_refs`** (production code under proof — `clarity-web/src/storage/types.rs`):
+
+- PO-V1, PO-V2: `types.rs:11-20` — `Confidence` enum with `#[serde(rename_all = "lowercase")]`.
+- PO-V3: `types.rs:59-67` — `AnswerRecord::from_answer`.
+- PO-V4: `types.rs:41-55` — `AnswerRecord::new`.
+- PO-V5: `types.rs:85-91` — `ExtractionCache::new`.
+- PO-V6: `types.rs:111-123` — `ProjectMetadata::new`.
+- PO-V7: `types.rs:127-135` — `ProjectMetadata::with_current_timestamp`.
+- PO-V8: `types.rs:153-159` — `LatticeCache::new`.
+- PO-V9: `types.rs:163-169` — `LatticeCache::with_current_timestamp`.
+- PO-V10: `types.rs:174-186` — `tables::*` constants.
+- PO-P1…P5: `types.rs:11-186` — all five `Serialize`/`Deserialize` types.
+
+**`behavior_test_refs`** (existing independent behaviour tests — `types.rs` `#[cfg(test)] mod tests`, lines 188–400):
+
+- PO-V1, PO-V2: `types.rs:209` `test_confidence_serialization` — extend with property cases.
+- PO-V3: `types.rs:254` `test_answer_record_from_answer` — add `assert_eq!(r.confidence, Confidence::High)` and `assert!(!r.ai_generated)` regression.
+- PO-V4: `types.rs:373` `test_answer_record_with_ai_generated`.
+- PO-V5: `types.rs:268` `test_extraction_cache_serialization`.
+- PO-V6: `types.rs:284` `test_project_metadata_serialization`.
+- PO-V7: `types.rs:301` `test_project_metadata_with_current_timestamp` — parses both timestamps and checks the range.
+- PO-V8: `types.rs:325` `test_lattice_cache_serialization`.
+- PO-V9: `types.rs:341` `test_lattice_cache_with_current_timestamp`.
+- PO-V10: `types.rs:395` `test_table_constants`.
+- PO-P1…P5: new proptest functions in `#[cfg(test)] mod tests` (extend the existing module).
+
+**`refinement_harness_refs`** (planned — closes E_REFINEMENT_HARNESS_MISSING):
+
+- `types_refinement_harness.rs` (planned): Verus `spec fn is_rfc3339(s: &str) -> bool` with refinement linkage to `chrono::DateTime<chrono::Utc>`. Until this harness exists, PO-V7a (faithful-copy equality) and PO-V7b (RFC 3339 parseability) cannot be honestly closed independently — see §3 open refinement decisions.
 
 The proof-writer must **not** modify any production function body. Verus `#[verifier::external_body]` is the correct tool for the serde_json / chrono calls that should not be re-verified.
 
@@ -173,7 +190,7 @@ The proof-writer must **not** modify any production function body. Verus `#[veri
 Per `verification-targets.md §8`, the following are NOT in this plan:
 
 - **Line-by-line proofs.** Refused; not cost-effective for glue/serde code.
-- **The 10 hand-written tests in `#[cfg(test)] mod tests`** (lines 188–400) are exercised behaviour, not proof targets. They are referenced by the bridge (§8) but not themselves proved.
+- **The 11 hand-written tests in `#[cfg(test)] mod tests`** (lines 188–400) are exercised behaviour, not proof targets. They are referenced by the bridge (§8) but not themselves proved.
 - **Miri, Loom, TLA+, fuzz.** All not applicable (§4). No `not_applicable` obligation rows for these will be promoted to `waived`.
 - **Production `unsafe`** — `forbid` at workspace level (`Cargo.toml` line 10) and module level (line 6); no obligation needed.
 
@@ -184,6 +201,7 @@ Per `verification-targets.md §8`, the following are NOT in this plan:
 - [ ] Verus invocation command confirmed: `cargo verus verify --crate clarity-web --module storage::types` (or whatever the project's Verus integration looks like — to be confirmed by `formal-verifier`).
 - [ ] proptest invocation confirmed: `cargo test -p clarity-web --lib storage::types::tests` extended with the new property functions.
 - [ ] `cl-2q6` clippy gate is independent of this plan (the module's `#[cfg(test)] mod tests` uses `clippy::unwrap_used` etc. under `#[allow(...)]` so it does not contribute to the lint debt).
+- [ ] `cl-2vr` panic-freedom inventory for `storage/types.rs`: production code (lines 1–187) contains **0** panic-prone sites (pure serde data — no `.expect()`, no `.unwrap()`, no indexing, no arithmetic overflow surface). Test module (lines 188–400) contains **19** `.expect()` sites (lines 211, 215, 219, 223, 227, 231, 245, 248, 275, 278, 292, 295, 314, 318, 332, 335, 356, 385, 388), all under the module-level `#[allow(...)]` block (lines 189–203), so they are clippy-exempt and do not affect the panic-freedom baseline. `cl-2vr` adds `[lints] workspace = true` to `clarity-web/Cargo.toml`; this module contributes no panic debt to the workspace baseline.
 
 ---
 
