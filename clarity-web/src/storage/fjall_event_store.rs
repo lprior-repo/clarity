@@ -26,6 +26,12 @@ use uuid::Uuid;
 
 pub(crate) const SESSION_HASH_BYTES: usize = 16;
 
+/// §18A.1 max value size per keyspace. Events are capped at 1 `MiB` and the
+/// session lock at 16 `KiB`; oversized values are rejected at write time so the
+/// committed log never carries a payload the replay verifier cannot bound.
+pub(crate) const MAX_EVENT_VALUE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_LOCK_VALUE_BYTES: usize = 16 * 1024;
+
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {
     return false;
@@ -57,6 +63,14 @@ pub enum FjallStoreError {
 
   #[error("event sequence {received} does not follow the current session head")]
   SequenceConflict { received: u64 },
+
+  #[error(
+    "event value for sequence {seq} is {size_bytes} bytes, exceeding the 1 MiB events keyspace cap"
+  )]
+  EventValueTooLarge { seq: u64, size_bytes: usize },
+
+  #[error("session lock value is {size_bytes} bytes, exceeding the 16 KiB locks keyspace cap")]
+  LockValueTooLarge { size_bytes: usize },
 
   #[error("a batch must contain 1 to 128 consecutive events from one session")]
   InvalidBatch,
@@ -272,6 +286,13 @@ impl FjallEventStore {
       let value = serde_json::to_vec(&sealed).map_err(|error| FjallStoreError::Serialization {
         message: error.to_string(),
       })?;
+      // §18A.1 events keyspace cap: reject an oversized envelope before commit.
+      if value.len() > MAX_EVENT_VALUE_BYTES {
+        return Err(FjallStoreError::EventValueTooLarge {
+          seq: sealed.seq,
+          size_bytes: value.len(),
+        });
+      }
       batch.insert(
         &self.events,
         event_key(&sealed.session_id, sealed.seq),
@@ -356,6 +377,12 @@ impl FjallEventStore {
     let value = serde_json::to_vec(&lock).map_err(|error| FjallStoreError::Serialization {
       message: error.to_string(),
     })?;
+    // §18A.1 locks keyspace cap: reject an oversized lock record.
+    if value.len() > MAX_LOCK_VALUE_BYTES {
+      return Err(FjallStoreError::LockValueTooLarge {
+        size_bytes: value.len(),
+      });
+    }
     self
       .locks
       .insert(&key, value)
@@ -576,6 +603,46 @@ mod tests {
     let expected_suffix = 42_u64.to_be_bytes();
     assert_eq!(key.len(), SESSION_HASH_BYTES + expected_suffix.len());
     assert!(key.ends_with(&expected_suffix));
+  }
+
+  #[test]
+  fn oversized_event_value_is_rejected_at_write_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let big = "x".repeat(MAX_EVENT_VALUE_BYTES + 1024);
+    let event = EventEnvelope {
+      session_id: "cap-test".into(),
+      seq: 1,
+      event_id: "cap-1".into(),
+      event_type: "InterviewStarted".into(),
+      payload: serde_json::json!({"blob": big}),
+      created_at: "2026-01-01T00:00:00Z".into(),
+      idempotency_key: "cap-start".into(),
+      schema_version: "1.0.0".into(),
+      actor: "System".into(),
+      prev_event_hash: None,
+      event_hash: None,
+    };
+    let err = store
+      .append_event_sync_all(&event)
+      .expect_err("oversized event must be rejected");
+    assert!(matches!(
+      err,
+      FjallStoreError::EventValueTooLarge { seq: 1, .. }
+    ));
+  }
+
+  #[test]
+  fn oversized_lock_value_is_rejected_at_write_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    // A hostname at the 16 KiB cap pushes the serialized lock past the limit.
+    std::env::set_var("HOSTNAME", "h".repeat(MAX_LOCK_VALUE_BYTES));
+    let err = store
+      .acquire_session_lock("lock-cap", 4242)
+      .expect_err("oversized lock must be rejected");
+    std::env::remove_var("HOSTNAME");
+    assert!(matches!(err, FjallStoreError::LockValueTooLarge { .. }));
   }
 
   #[test]
