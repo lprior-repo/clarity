@@ -54,6 +54,10 @@ const PROJECTION_STATUS_SCHEMA_VERSION: &str = "1.0.0";
 const MAX_BD_MAPPING_VALUE_BYTES: usize = 64 * 1024;
 const BD_MAPPING_SCHEMA_VERSION: &str = "1.0.0";
 
+/// §18A.1 `artifacts` keyspace cap and stored-value schema version.
+const MAX_ARTIFACT_VALUE_BYTES: usize = 4 * 1024 * 1024;
+const ARTIFACT_SCHEMA_VERSION: &str = "1.0.0";
+
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {
     return false;
@@ -104,6 +108,9 @@ pub enum FjallStoreError {
 
   #[error("bd mapping value is {size_bytes} bytes, exceeding the 64 KiB bd_mappings keyspace cap")]
   BdMappingValueTooLarge { size_bytes: usize },
+
+  #[error("artifact value is {size_bytes} bytes, exceeding the 4 MiB artifacts keyspace cap")]
+  ArtifactValueTooLarge { size_bytes: usize },
 
   #[error("a batch must contain 1 to 128 consecutive events from one session")]
   InvalidBatch,
@@ -665,13 +672,13 @@ impl FjallEventStore {
       .transpose()
   }
 
-  /// §18A.1: persist the latest projection status under the projection_status
+  /// §18A.1: persist the latest projection status under the `projection_status`
   /// keyspace, keyed by `[session_id_hash_16]`.
   ///
   /// # Errors
   ///
   /// Returns [`FjallStoreError::ProjectionStatusValueTooLarge`] when the record
-  /// exceeds the 64 KiB cap, or a storage error on serialization/write failure.
+  /// exceeds the 64 `KiB` cap, or a storage error on serialization/write failure.
   pub fn write_projection_status(
     &self,
     session_id: &str,
@@ -738,13 +745,13 @@ impl FjallEventStore {
       .transpose()
   }
 
-  /// §18A.1: persist the local-bead-to-bd mapping under the bd_mappings
+  /// §18A.1: persist the local-bead-to-bd mapping under the `bd_mappings`
   /// keyspace, keyed by `[session_id_hash_16 | local_bead_id_hash_16]`.
   ///
   /// # Errors
   ///
   /// Returns [`FjallStoreError::BdMappingValueTooLarge`] when the record exceeds
-  /// the 64 KiB cap, or a storage error on serialization/write failure.
+  /// the 64 `KiB` cap, or a storage error on serialization/write failure.
   pub fn write_bd_mapping(
     &self,
     session_id: &str,
@@ -772,7 +779,10 @@ impl FjallEventStore {
       .writer
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    self.bd_mappings.insert(&key, value).map_err(FjallStoreError::from)?;
+    self
+      .bd_mappings
+      .insert(&key, value)
+      .map_err(FjallStoreError::from)?;
     self
       .db
       .persist(fjall::PersistMode::SyncAll)
@@ -803,6 +813,81 @@ impl FjallEventStore {
           FjallStoreError::StorageCorruptionDetected {
             seq: 0,
             reason: format!("bd_mappings value is corrupt: {error}"),
+          }
+        })
+      })
+      .transpose()
+  }
+
+  /// §18A.1: persist one artifact under the artifacts keyspace, keyed by
+  /// `[session_id_hash_16 | artifact_kind_u8 | sha256(artifact_id)[..16]]`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::ArtifactValueTooLarge`] when the record exceeds
+  /// the 4 MiB cap, or a storage error on serialization/write failure.
+  pub fn write_artifact(
+    &self,
+    session_id: &str,
+    artifact_kind: u8,
+    artifact_id: &str,
+    payload_hash: &str,
+  ) -> Result<(), FjallStoreError> {
+    let stored = StoredArtifact {
+      artifact_kind,
+      artifact_id: artifact_id.to_string(),
+      payload_hash: payload_hash.to_string(),
+      schema_version: ARTIFACT_SCHEMA_VERSION.to_string(),
+      created_at: Utc::now().to_rfc3339(),
+    };
+    let value = serde_json::to_vec(&stored).map_err(|error| FjallStoreError::Serialization {
+      message: error.to_string(),
+    })?;
+    if value.len() > MAX_ARTIFACT_VALUE_BYTES {
+      return Err(FjallStoreError::ArtifactValueTooLarge {
+        size_bytes: value.len(),
+      });
+    }
+    let key = artifact_key(session_id, artifact_kind, artifact_id);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self
+      .artifacts
+      .insert(&key, value)
+      .map_err(FjallStoreError::from)?;
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
+    Ok(())
+  }
+
+  /// §18A.1: read one artifact by kind and id. A corrupt record fails with
+  /// [`FjallStoreError::StorageCorruptionDetected`] so callers recompile the
+  /// artifact instead of trusting the cache.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::StorageCorruptionDetected`] on deserialization
+  /// failure or a storage error on read failure.
+  pub fn read_artifact(
+    &self,
+    session_id: &str,
+    artifact_kind: u8,
+    artifact_id: &str,
+  ) -> Result<Option<StoredArtifact>, FjallStoreError> {
+    let key = artifact_key(session_id, artifact_kind, artifact_id);
+    self
+      .artifacts
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| -> Result<StoredArtifact, FjallStoreError> {
+        serde_json::from_slice(value.as_ref()).map_err(|error| {
+          FjallStoreError::StorageCorruptionDetected {
+            seq: 0,
+            reason: format!("artifacts value is corrupt: {error}"),
           }
         })
       })
@@ -1013,7 +1098,40 @@ pub struct BdMapping {
 fn bd_mapping_key(session_id: &str, local_bead_id: &str) -> Vec<u8> {
   let mut key = session_key_prefix(session_id);
   let hash = Sha256::digest(local_bead_id.as_bytes());
-  key.extend_from_slice(&hash.iter().take(SESSION_HASH_BYTES).copied().collect::<Vec<u8>>());
+  key.extend_from_slice(
+    &hash
+      .iter()
+      .take(SESSION_HASH_BYTES)
+      .copied()
+      .collect::<Vec<u8>>(),
+  );
+  key
+}
+
+/// §18A.1 `artifacts` value: the artifact envelope plus payload hash. Keyed by
+/// `[session_id_hash_16 | artifact_kind_u8 | sha256(artifact_id)[..16]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredArtifact {
+  pub artifact_kind: u8,
+  pub artifact_id: String,
+  pub payload_hash: String,
+  pub schema_version: String,
+  pub created_at: String,
+}
+
+/// §18A.1 `artifacts` key: `[session_id_hash_16 | artifact_kind_u8 | sha256(artifact_id)[..16]]`.
+#[must_use]
+fn artifact_key(session_id: &str, artifact_kind: u8, artifact_id: &str) -> Vec<u8> {
+  let mut key = session_key_prefix(session_id);
+  key.push(artifact_kind);
+  let hash = Sha256::digest(artifact_id.as_bytes());
+  key.extend_from_slice(
+    &hash
+      .iter()
+      .take(SESSION_HASH_BYTES)
+      .copied()
+      .collect::<Vec<u8>>(),
+  );
   key
 }
 
@@ -1501,7 +1619,10 @@ mod tests {
     assert_eq!(stored.content_hash, "sha256:abc");
     assert_eq!(stored.schema_version, BD_MAPPING_SCHEMA_VERSION);
     // A different local bead has no mapping under its own hash suffix.
-    assert!(store.read_bd_mapping("bd-sess", "bead-2").expect("read").is_none());
+    assert!(store
+      .read_bd_mapping("bd-sess", "bead-2")
+      .expect("read")
+      .is_none());
   }
 
   #[test]
@@ -1518,6 +1639,48 @@ mod tests {
     let err = store
       .read_bd_mapping("corrupt-bd", "bead-x")
       .expect_err("corrupt bd mapping must fail");
+    assert!(matches!(
+      err,
+      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+    ));
+  }
+
+  #[test]
+  fn artifacts_round_trip_per_kind_and_id_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    store
+      .write_artifact("art-sess", 3, "artifact-1", "sha256:def")
+      .expect("write artifact");
+    let stored = store
+      .read_artifact("art-sess", 3, "artifact-1")
+      .expect("read artifact")
+      .expect("artifact present");
+    assert_eq!(stored.artifact_kind, 3);
+    assert_eq!(stored.artifact_id, "artifact-1");
+    assert_eq!(stored.payload_hash, "sha256:def");
+    assert_eq!(stored.schema_version, ARTIFACT_SCHEMA_VERSION);
+    // A different kind has no artifact under its own kind byte.
+    assert!(store
+      .read_artifact("art-sess", 4, "artifact-1")
+      .expect("read")
+      .is_none());
+  }
+
+  #[test]
+  fn corrupt_artifact_fails_read_with_storage_corruption() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    // §18A.1: inject a corrupt artifacts record so the read hits the
+    // deserialization failure path; callers recompile the artifact.
+    let key = artifact_key("corrupt-art", 1, "artifact-x");
+    store
+      .artifacts
+      .insert(&key, b"not-valid-json".to_vec())
+      .expect("inject corrupt artifact");
+    let err = store
+      .read_artifact("corrupt-art", 1, "artifact-x")
+      .expect_err("corrupt artifact must fail");
     assert!(matches!(
       err,
       FjallStoreError::StorageCorruptionDetected { seq: 0, .. }

@@ -405,6 +405,18 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
     let content_hash = event.event_hash.as_deref().unwrap_or("sha256:unsealed");
     let _ = store.write_bd_mapping(session_id, local_bead_id, bd_id, content_hash);
   }
+  // §18A.1: refresh durable artifacts records from committed compile-artifact
+  // events so the artifacts keyspace carries a per-session artifact cache.
+  // Best-effort; a write failure must not block the read-only status command.
+  for event in events.iter().filter(|event| {
+    matches!(
+      event.event_type.as_str(),
+      "EnhancedBeadsGenerated" | "EnhancedBeadsValidated" | "BeadsGenerated" | "SpecCompiled"
+    )
+  }) {
+    let payload_hash = event.event_hash.as_deref().unwrap_or("sha256:unsealed");
+    let _ = store.write_artifact(session_id, 0, &event.event_id, payload_hash);
+  }
   interview::summary(command, session_id, &events)
 }
 
