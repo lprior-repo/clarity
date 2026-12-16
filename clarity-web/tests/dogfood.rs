@@ -277,6 +277,19 @@ async fn verify_gates(db: &Workspace<'_>, sid: &str) -> Result<Value> {
     report["data"]["gates"]
   );
   assert_eq!(draft, db.ok(&["spec", "compile", sid]).await?);
+  // §12: compile must commit PME evidence derived from the real interview
+  // assessment (VORP scoring + antithesis failure categories).
+  let post_compile = db.ok(&["interview", "status", sid]).await?;
+  assert_eq!(
+    post_compile["data"]["pme_evidence"]["vorp_scored"],
+    json!(true),
+    "spec compile must emit PmeVorpScored from the real VORP assessment"
+  );
+  assert_eq!(
+    post_compile["data"]["pme_evidence"]["failure_categories_mapped"],
+    json!(true),
+    "spec compile must emit PmeFailureCategoriesMapped from the real antithesis risks"
+  );
   Ok(report)
 }
 

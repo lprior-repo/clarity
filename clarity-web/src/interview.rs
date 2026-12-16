@@ -244,6 +244,13 @@ fn is_loadable_artifact(event_type: &str) -> bool {
       | "BdBeadSkippedExisting"
       | "InterviewExhausted"
       | "RecoveredDegraded"
+      // §12 PME evidence events (VORP scoring, antithesis failure categories,
+      // human limitations, CDI discovery evidence, NFR tradeoffs).
+      | "PmeVorpScored"
+      | "PmeFailureCategoriesMapped"
+      | "PmeHumanLimitationsModeled"
+      | "PmeCdiEvidenceRecorded"
+      | "PmeNfrTradeoffsRecorded"
   )
 }
 
@@ -254,6 +261,10 @@ pub fn next_seq(events: &[EventEnvelope]) -> Result<u64, CliFailure> {
     .ok_or_else(|| storage_failure("interview", None, "Invalid sequence".into()))
 }
 
+// The summary derives the full §6A.4 status contract (state, assessment, gates,
+// lock, projection, artifacts, PME evidence) from the committed log, so it is
+// inherently long.
+#[allow(clippy::too_many_lines)]
 pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output {
   // The last state-bearing event drives session state: lock acquire/release and
   // pure compile/export artifacts do not change interview state, so they are
@@ -272,6 +283,13 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
       &format!("Unknown head event type {event_type}"),
     )
   })?;
+  // §12: surface committed PME evidence so consumers can verify the VORP and
+  // antithesis failure-category events were emitted during compile. Computed
+  // from the full log before compile artifacts are stripped.
+  let pme_vorp_scored = events.iter().any(|e| e.event_type == "PmeVorpScored");
+  let pme_failure_categories_mapped = events
+    .iter()
+    .any(|e| e.event_type == "PmeFailureCategoriesMapped");
   let events = without_compile_artifacts(events);
   let head = events
     .last()
@@ -356,7 +374,8 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
       "release_ready":false,"session_id":id,"profile":profile,"state":state,
       "question":question,"next_action":action,"last_seq":head.seq,
       "event_count":events.len(),"storage":"fjall",
-      "question_counts":{"answered":count,"total":QUESTIONS.len()}
+      "question_counts":{"answered":count,"total":QUESTIONS.len()},
+      "pme_evidence":{"vorp_scored":pme_vorp_scored,"failure_categories_mapped":pme_failure_categories_mapped}
     }),
     warnings: vec![
       "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).".to_string(),
@@ -834,7 +853,11 @@ pub fn export(id: &str, raw: bool) -> Output {
   out.human = format!(
     "Saved {} events {} to {}",
     events.len(),
-    if raw { "with payloads" } else { "without payloads" },
+    if raw {
+      "with payloads"
+    } else {
+      "without payloads"
+    },
     path.display()
   );
   Ok(out)
@@ -934,6 +957,12 @@ fn state_bearing_head(events: &[EventEnvelope]) -> Option<&EventEnvelope> {
         | "SanitizedExportWritten"
         | "JsonlProjectionWritten"
         | "JsonlProjectionFailed"
+        // §12 PME evidence events are non-state-bearing artifacts.
+        | "PmeVorpScored"
+        | "PmeFailureCategoriesMapped"
+        | "PmeHumanLimitationsModeled"
+        | "PmeCdiEvidenceRecorded"
+        | "PmeNfrTradeoffsRecorded"
     )
   })
 }
@@ -1187,7 +1216,8 @@ fn compile_reducer_gate(
     .iter()
     .filter(|e| e.event_type == "RepairQuestionsRequested")
     .count();
-  let repair_budget_remaining = 30u32.saturating_sub(u32::try_from(repair_rounds).unwrap_or(u32::MAX));
+  let repair_budget_remaining =
+    30u32.saturating_sub(u32::try_from(repair_rounds).unwrap_or(u32::MAX));
   let input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
     artifacts_validated: artifacts.validated,
@@ -1299,6 +1329,61 @@ fn reducer_gate(
       .append_event_sync_all(&enriched)
       .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
     seq += 1;
+  }
+  // §12: emit PME evidence events derived from the real interview assessment so
+  // the committed log carries VORP scoring and antithesis failure-category
+  // evidence. These are non-state-bearing artifacts (excluded from the state
+  // head) and are accepted by load() as loadable vocabulary. Score the STRIPPED
+  // log so the fixed-index assessment extraction matches `compile`/`summary`
+  // (the full log carries a leading SessionLockAcquired that shifts answers).
+  // Emit only on the compile path (/done and spec compile) and dedupe so a
+  // repeated compile does not re-append: `resume`/`answer` also run through this
+  // gate and must stay seq-neutral for the stale-seq contiguous check.
+  let is_compile = matches!(
+    call.command,
+    clarity_web::reducer::Command::SpecCompile | clarity_web::reducer::Command::Done
+  );
+  let pme_already_emitted = full.iter().any(|e| e.event_type == "PmeVorpScored");
+  if is_compile && !pme_already_emitted {
+    let scores = Assessment::from_events(&without_compile_artifacts(full));
+    let answer_ids: Vec<String> = full
+      .iter()
+      .filter(|e| e.event_type == "UserAnswerRecorded")
+      .map(|e| e.event_id.clone())
+      .collect();
+    if let Some(vorp) = &scores.vorp {
+      let mut ev = session_event(call.id, seq, "PmeVorpScored", call.cmd, current.as_str());
+      ev.payload = json!({
+        "dimensions": {
+          "value": vorp.value_score,
+          "obvious": vorp.obvious_score,
+          "real": vorp.real_score,
+          "possible": vorp.possible_score,
+        },
+        "composite_score": vorp.score,
+        "threshold_passed": vorp.passes(),
+        "evidence_answer_ids": answer_ids,
+      });
+      store
+        .append_event_sync_all(&ev)
+        .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+      seq += 1;
+    }
+    if let Some(risks) = &scores.risks {
+      let mut ev = session_event(
+        call.id,
+        seq,
+        "PmeFailureCategoriesMapped",
+        call.cmd,
+        current.as_str(),
+      );
+      ev.payload =
+        serde_json::to_value(risks).unwrap_or_else(|_| json!({ "antithesis_points": [] }));
+      store
+        .append_event_sync_all(&ev)
+        .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+      seq += 1;
+    }
   }
   // Only open the reviewer panel when the reducer genuinely landed in
   // `Reviewing`. If §8A.4 readiness already reached `SpecComplete`, appending

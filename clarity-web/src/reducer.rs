@@ -1162,13 +1162,8 @@ fn cmd_export(
     ));
     seq += 1;
     d.shell_effects.push(ShellEffect::ExportWrite);
-    d.post_effect_events.push(build_event(
-      ctx,
-      seq,
-      "RawExportWritten",
-      current,
-      meta,
-    ));
+    d.post_effect_events
+      .push(build_event(ctx, seq, "RawExportWritten", current, meta));
   } else {
     d.shell_effects.push(ShellEffect::ExportWrite);
     d.post_effect_events.push(build_event(

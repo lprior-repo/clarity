@@ -280,6 +280,12 @@ and `chrono::Utc::now().to_rfc3339()`.
    `formal-verification-report.md §4`). However, the proptest functions added by
    `proof-writer` must pass `cargo clippy --workspace --all-targets -- -D warnings` once
    `cl-2q6` is closed.
+   **`cl-2vr` (CRITICAL P0) acknowledgment:** `cl-2vr` adds `[lints] workspace = true` to
+   `clarity-web/Cargo.toml`. For `domain/newtypes.rs` specifically, the module is pure
+   newtype wrappers (`String`/`u32`/`DateTime<Utc>`) with derive-only serde and no
+   hand-written parsing; it contributes **0** panic-prone sites to the workspace panic
+   baseline. The `cl-2vr` lint gate is therefore a no-op for this module beyond enforcing
+   the workspace lint profile on the proptest functions added by `proof-writer`.
 
 ---
 

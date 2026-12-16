@@ -353,8 +353,10 @@ fn gate_provider_request(
   // §22A.2 item 5: the prompt is the essential content the provider sees; refuse
   // the request rather than leak a detectable secret.
   if redaction::contains_unredactable(prompt_text) {
-    return Err(anyhow::Error::new(SecretDetectedInProviderRequest)
-      .context("essential provider prompt carries a secret (§22A.2)"));
+    return Err(
+      anyhow::Error::new(SecretDetectedInProviderRequest)
+        .context("essential provider prompt carries a secret (§22A.2)"),
+    );
   }
   // No secret: hand the provider the deterministically redacted form.
   Ok(redaction::redact(prompt_text).text)
@@ -1862,13 +1864,18 @@ mod integration_tests {
     let prompt = format!("Suggest a field given prior answer: {token}");
     let err = gate_provider_request(&prompt, &mut context).unwrap_err();
     assert!(
-      err.downcast_ref::<SecretDetectedInProviderRequest>().is_some(),
+      err
+        .downcast_ref::<SecretDetectedInProviderRequest>()
+        .is_some(),
       "expected SecretDetectedInProviderRequest, got {err:?}"
     );
     // Context leaves were redacted before the refusal.
     let redacted_extra = context.extra.to_string();
     assert!(!redacted_extra.contains(token), "context leaked raw token");
-    assert!(redacted_extra.contains("REDACTED_SECRET"), "context not redacted");
+    assert!(
+      redacted_extra.contains("REDACTED_SECRET"),
+      "context not redacted"
+    );
   }
 
   /// §22A.2: a secret-free prompt passes through with deterministic redaction
