@@ -561,3 +561,18 @@ pub proof fn lemma_calculate_quality_idempotent(
 }
 
 } // verus!
+
+
+// ===========================================================================
+// §4  Plain Rust `main` — required by Verus for standalone verification.
+//
+// Verus verifies all spec functions and proof lemmas inside `verus! { ... }`.
+// `main` is not part of the proof and exists only to make the artifact
+// compile in isolation when run via `verus proofs/lattice_quality_verus.rs`
+// (rustc E0601: `main` function not found in crate). Mirrors the pattern in
+// `proofs/fjall_event_store_verus.rs` §7.
+// ===========================================================================
+
+fn main() {
+    // Sanity no-op: the proof content lives inside `verus! { ... }`.
+}

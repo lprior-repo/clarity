@@ -178,6 +178,30 @@ proptest! {
         );
     }
 
+    // ---------- OB-LQ-P-03: DimensionScore::passes is monotone in score ----------
+
+    #[test]
+    fn prop_dimension_passes_monotone_in_score(
+        d in arb_quality_dimension(),
+        s_lo in 0u8..=100,
+        s_hi in 0u8..=100,
+        threshold in 0u8..=100,
+    ) {
+        prop_assume!(s_hi >= s_lo);
+        let lo = DimensionScore::new(d, s_lo).unwrap();
+        let hi = DimensionScore::new(d, s_hi).unwrap();
+        // `passes(t)` is `score >= t`: if lo passes the threshold, hi must
+        // pass it too (s_hi >= s_lo >= threshold). The converse is false —
+        // a higher score clears thresholds the lower score cannot.
+        if lo.passes(threshold) {
+            prop_assert!(
+                hi.passes(threshold),
+                "monotonicity violated: lo={:?} hi={:?} threshold={:?}",
+                s_lo, s_hi, threshold
+            );
+        }
+    }
+
     // ---------- OB-LQ-P-04: DimensionScore::passes is antitone in threshold ----------
 
     #[test]
@@ -217,6 +241,30 @@ proptest! {
                 matches!(r, Err(QualityError::InvalidScore(_))),
                 "expected InvalidScore, got {:?}",
                 r
+            );
+        }
+    }
+
+    // ---------- OB-LQ-P-06: QualityScore::passes is monotone in overall ----------
+
+    #[test]
+    fn prop_quality_score_passes_monotone(
+        overall_lo in 0u8..=100,
+        overall_hi in 0u8..=100,
+        threshold in 0u8..=100,
+        dims in proptest::collection::vec(arb_dimension_score(), 0..=5),
+        issues in proptest::collection::vec(arb_quality_issue(), 0..=3),
+    ) {
+        prop_assume!(overall_hi >= overall_lo);
+        let lo = QualityScore::new(overall_lo, dims.clone(), issues.clone()).unwrap();
+        let hi = QualityScore::new(overall_hi, dims, issues).unwrap();
+        // Same direction as OB-LQ-P-03: lo passing implies hi passing,
+        // since `passes(t)` is `overall >= t`.
+        if lo.passes(threshold) {
+            prop_assert!(
+                hi.passes(threshold),
+                "monotonicity violated: lo_overall={:?} hi_overall={:?} threshold={:?}",
+                overall_lo, overall_hi, threshold
             );
         }
     }
@@ -395,6 +443,152 @@ proptest! {
     #[test]
     fn prop_description_nonempty(d in arb_quality_dimension()) {
         prop_assert!(!d.description().is_empty());
+    }
+
+    // =========================================================================
+    // Boundary cases — exact-range pins the range-based properties above
+    // cannot express deterministically (off-by-one at 0/100/101, >= vs >
+    // at the threshold, and the exact overall aggregation formula).
+    // =========================================================================
+
+    // ---------- OB-LQ-P-28: DimensionScore::new exact range boundaries ----------
+
+    #[test]
+    fn prop_dimension_score_new_exact_boundaries(_dummy in 0u8..1) {
+        let d = QualityDimension::Completeness;
+        prop_assert!(DimensionScore::new(d, 0).is_ok(), "score 0 must be accepted");
+        prop_assert!(DimensionScore::new(d, 100).is_ok(), "score 100 must be accepted");
+        let r101 = DimensionScore::new(d, 101);
+        prop_assert!(r101.is_err(), "score 101 must be rejected");
+        prop_assert!(matches!(r101, Err(QualityError::InvalidScore(_))));
+        let r255 = DimensionScore::new(d, 255);
+        prop_assert!(matches!(r255, Err(QualityError::InvalidScore(_))));
+    }
+
+    // ---------- OB-LQ-P-29: passes() exact threshold boundaries (>= not >) ----------
+
+    #[test]
+    fn prop_passes_exact_threshold_boundaries(_dummy in 0u8..1) {
+        let ds = |s: u8| DimensionScore::new(QualityDimension::Clarity, s).unwrap();
+        // score == threshold passes.
+        prop_assert!(ds(100).passes(100));
+        prop_assert!(ds(0).passes(0));
+        // One below threshold fails.
+        prop_assert!(!ds(99).passes(100));
+        prop_assert!(!ds(1).passes(2));
+        // Zero score clears only threshold zero.
+        prop_assert!(!ds(0).passes(1));
+    }
+
+    // ---------- OB-LQ-P-30: QualityScore::new exact overall boundaries ----------
+
+    #[test]
+    fn prop_quality_score_new_exact_boundaries(_dummy in 0u8..1) {
+        prop_assert!(QualityScore::new(0, vec![], vec![]).is_ok());
+        prop_assert!(QualityScore::new(100, vec![], vec![]).is_ok());
+        let r = QualityScore::new(101, vec![], vec![]);
+        prop_assert!(matches!(r, Err(QualityError::InvalidScore(_))));
+        let q = QualityScore::new(70, vec![], vec![]).unwrap();
+        prop_assert!(q.passes(70), "overall == threshold must pass");
+        prop_assert!(!q.passes(71), "overall < threshold must fail");
+    }
+
+    // ---------- OB-LQ-P-31: overall equals floor(mean of the 5 dimensions) ----------
+
+    #[test]
+    fn prop_overall_is_floor_of_dimension_mean(
+        answers in proptest::collection::vec(arb_answer(), 1..=8),
+        ears in proptest::collection::vec(arb_ears_requirement_ref(), 0..=5),
+        inv in arb_inversion_control(),
+    ) {
+        let q = calculate_quality(&answers, &ears, &inv).unwrap();
+        let sum: u32 = q.dimensions.iter().map(|d| u32::from(d.score)).sum();
+        prop_assert_eq!(
+            u32::from(q.overall),
+            sum / 5,
+            "overall must be floor(sum/5): sum={:?} overall={:?}",
+            sum,
+            q.overall
+        );
+    }
+
+    // ---------- OB-LQ-P-32: blank answer values drive completeness to zero ----------
+
+    #[test]
+    fn prop_empty_values_zero_completeness(
+        step_id in proptest::sample::select(vec![
+            "noise".to_string(),
+            "x".to_string(),
+            "zzz".to_string(),
+        ]),
+        value in proptest::sample::select(vec![
+            String::new(),
+            "   ".to_string(),
+            "\t".to_string(),
+        ]),
+    ) {
+        let answers = vec![Answer {
+            step_id,
+            value,
+            timestamp: String::new(),
+        }];
+        let inv = InversionControl {
+            has_inversion_tests: false,
+            inverted_count: 0,
+        };
+        let q = calculate_quality(&answers, &[], &inv).unwrap();
+        let comp = q.get_dimension(QualityDimension::Completeness).unwrap();
+        prop_assert_eq!(comp.score, 0, "no required pattern filled => completeness 0");
+        // All five missing-pattern issues are reported, each an Error.
+        let comp_issues = q.get_issues(QualityDimension::Completeness);
+        prop_assert_eq!(comp_issues.len(), 5);
+        for issue in comp_issues {
+            prop_assert_eq!(issue.severity, IssueSeverity::Error);
+        }
+    }
+
+    // ---------- OB-LQ-P-33: fully filled required patterns drive completeness to 100 ----------
+
+    #[test]
+    fn prop_full_required_patterns_hundred_completeness(_dummy in 0u8..1) {
+        let mk = |step_id: &str, value: &str| Answer {
+            step_id: step_id.to_string(),
+            value: value.to_string(),
+            timestamp: String::new(),
+        };
+        let answers = vec![
+            mk("user_goal", "ship it"),
+            mk("actors", "admin"),
+            mk("precondition", "logged in"),
+            mk("outcome", "score computed"),
+            mk("acceptance_criteria", "gate passes"),
+        ];
+        let inv = InversionControl {
+            has_inversion_tests: false,
+            inverted_count: 0,
+        };
+        let q = calculate_quality(&answers, &[], &inv).unwrap();
+        let comp = q.get_dimension(QualityDimension::Completeness).unwrap();
+        prop_assert_eq!(comp.score, 100, "all 5 patterns filled => completeness 100");
+        prop_assert!(q.get_issues(QualityDimension::Completeness).is_empty());
+    }
+
+    // ---------- OB-LQ-P-34: single answer yields consistency 100 (no pairs) ----------
+
+    #[test]
+    fn prop_single_answer_consistency_hundred(_dummy in 0u8..1) {
+        let answers = vec![Answer {
+            step_id: "user_goal".to_string(),
+            value: "only one answer".to_string(),
+            timestamp: String::new(),
+        }];
+        let inv = InversionControl {
+            has_inversion_tests: false,
+            inverted_count: 0,
+        };
+        let q = calculate_quality(&answers, &[], &inv).unwrap();
+        let cons = q.get_dimension(QualityDimension::Consistency).unwrap();
+        prop_assert_eq!(cons.score, 100, "no answer pairs => no contradictions possible => 100");
     }
 }
 
