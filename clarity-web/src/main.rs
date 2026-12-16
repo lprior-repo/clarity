@@ -12,9 +12,9 @@
 
 mod interview;
 use clarity_web::domain::newtypes::{RustProfile as DomainRustProfile, SessionId};
-use clarity_web::domain::paths::SafeProjectPath;
 use clarity_web::intent::interview::types::RustProfile;
 use clarity_web::storage::fjall_event_store::FjallStoreError;
+use clarity_web::storage::safe_paths::project_root;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -548,7 +548,7 @@ fn open_store(
   }
   // §22A.6: canonicalize the database root and verify it is a real directory
   // before opening the event store on it.
-  let root = SafeProjectPath::new(&db_root).map_err(|error| CliFailure {
+  let root = project_root(&db_root).map_err(|error| CliFailure {
     command,
     session_id: session_id.clone(),
     state: None,

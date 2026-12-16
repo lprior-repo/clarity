@@ -24,9 +24,10 @@
 //! [`crate::domain::straw_man::validate_limitations`] over the modeled
 //! limitations, so an unrealistic persona (no modeled friction) fails closed.
 //!
-//! # Input contract (`ctx.extra`)
+//! # Input contract ([`PmeInput`])
 //!
-//! [`run`] reads PME inputs from [`ExtractionContext::extra`]. Every key is
+//! [`run`] reads PME inputs from [`PmeInput::answers`] and
+//! [`PmeInput::sections`]. Every key is
 //! optional; missing inputs produce invalid (fail-closed) evidence rather
 //! than errors:
 //!
@@ -78,7 +79,6 @@ use crate::pme::nfr_wizard::{
   create_default_gates, NfrCategory, NfrProfile, NfrSummary, NfrWizard, PersonaType, Priority,
   TradeOffChoice,
 };
-use crate::providers::ExtractionContext;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -282,14 +282,47 @@ impl PmeEvidence {
 // Entry point
 // ============================================================================
 
-/// Run the §12 PME evidence pipeline over an extraction context.
+/// Pure PME input: interview answers plus provider sections.
+///
+/// The shell observes the clock once and passes it in as `observed_at`, so the
+/// domain never reads wall-clock time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmeInput {
+  /// Interview answer strings in question order.
+  pub answers: Vec<String>,
+  /// Remaining provider sections (`cdi_entries`, `nfr`, limitations, ...).
+  pub sections: Value,
+  /// Observation time, used only for discovery entries without a date.
+  pub observed_at: DateTime<Utc>,
+}
+
+impl PmeInput {
+  /// Split a provider `extra` payload into answers and sections.
+  #[must_use]
+  pub fn from_extra(mut extra: Value, observed_at: DateTime<Utc>) -> Self {
+    let answers = match extra.get_mut("answers").map(std::mem::take) {
+      Some(Value::Array(items)) => items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect(),
+      _ => Vec::new(),
+    };
+    Self {
+      answers,
+      sections: extra,
+      observed_at,
+    }
+  }
+}
+
+/// Run the §12 PME evidence pipeline over a pure PME input.
 ///
 /// Produces a [`PmeEvidence`] bundle; never fails. Missing or malformed inputs
 /// yield invalid (fail-closed) evidence — see the module-level input contract.
 #[must_use]
-pub fn run(ctx: &ExtractionContext) -> PmeEvidence {
-  let extra = &ctx.extra;
-  let answers = string_array(extra, "answers");
+pub fn run(input: &PmeInput) -> PmeEvidence {
+  let extra = &input.sections;
+  let answers = &input.answers;
 
   // Question index 4 holds the Straw Man Validation answer; the workarounds
   // users already rely on are the de facto replacement this solution competes
@@ -317,7 +350,7 @@ pub fn run(ctx: &ExtractionContext) -> PmeEvidence {
     antithesis: parse_antithesis(answers.get(2).map(String::as_str)),
     limitations,
     limitation_severities,
-    cdi: parse_cdi_evidence(extra),
+    cdi: parse_cdi_evidence(extra, input.observed_at),
     nfr: parse_nfr_tradeoffs(extra),
     straw_man: validate_limitations(&limitations_pairs),
     brutal_truth_weights: parse_brutal_truth_weights(extra),
@@ -430,7 +463,7 @@ fn parse_limitation(item: &Value) -> Option<(HumanLimitation, f64)> {
 // CDI discovery evidence
 // ============================================================================
 
-fn parse_cdi_evidence(extra: &Value) -> CdiEvidence {
+fn parse_cdi_evidence(extra: &Value, observed_at: DateTime<Utc>) -> CdiEvidence {
   let Some(items) = extra.get("cdi_entries").and_then(Value::as_array) else {
     return CdiEvidence::missing();
   };
@@ -444,7 +477,10 @@ fn parse_cdi_evidence(extra: &Value) -> CdiEvidence {
         .map(str::to_string)
     })
     .collect();
-  let entries: Vec<CdiEntry> = items.iter().filter_map(parse_cdi_entry).collect();
+  let entries: Vec<CdiEntry> = items
+    .iter()
+    .filter_map(|item| parse_cdi_entry(item, observed_at))
+    .collect();
   CdiLogger::log_entries(entries).map_or_else(
     |_| CdiEvidence::missing(),
     |output| CdiEvidence {
@@ -455,7 +491,7 @@ fn parse_cdi_evidence(extra: &Value) -> CdiEvidence {
   )
 }
 
-fn parse_cdi_entry(item: &Value) -> Option<CdiEntry> {
+fn parse_cdi_entry(item: &Value, observed_at: DateTime<Utc>) -> Option<CdiEntry> {
   let id = item.get("id")?.as_str()?.trim();
   let participant = item.get("participant")?.as_str()?.trim();
   if id.is_empty() || participant.is_empty() {
@@ -465,7 +501,7 @@ fn parse_cdi_entry(item: &Value) -> Option<CdiEntry> {
     .get("date")
     .and_then(Value::as_str)
     .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-    .map_or_else(Utc::now, |parsed| parsed.with_timezone(&Utc));
+    .map_or(observed_at, |parsed| parsed.with_timezone(&Utc));
   let outcome = item
     .get("outcome")
     .and_then(Value::as_str)
@@ -674,20 +710,6 @@ fn parse_brutal_truth(raw: &str) -> Option<BrutalTruth> {
   }
 }
 
-fn string_array(extra: &Value, key: &str) -> Vec<String> {
-  extra
-    .get(key)
-    .and_then(Value::as_array)
-    .map(|items| {
-      items
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect()
-    })
-    .unwrap_or_default()
-}
-
 #[cfg(test)]
 #[allow(
   clippy::unwrap_used,
@@ -699,13 +721,14 @@ fn string_array(extra: &Value, key: &str) -> Vec<String> {
 mod tests {
   use super::*;
 
-  fn context(extra: Value) -> ExtractionContext {
-    ExtractionContext {
-      document_type: Some("pme_evidence".to_string()),
-      locale: Some("en_US".to_string()),
-      schema: None,
-      extra,
-    }
+  fn observed_at() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+      .expect("fixed timestamp")
+      .with_timezone(&Utc)
+  }
+
+  fn context(extra: Value) -> PmeInput {
+    PmeInput::from_extra(extra, observed_at())
   }
 
   fn full_extra() -> Value {
@@ -892,6 +915,20 @@ mod tests {
     assert_eq!(output.entries[0].signals.len(), 2);
     assert_eq!(evidence.cdi.source_answer_ids, vec!["answer-3".to_string()]);
     assert!(evidence.cdi.has_high_signal());
+  }
+
+  #[test]
+  fn cdi_entry_without_date_takes_observation_time() {
+    let extra = serde_json::json!({
+      "cdi_entries": [{"id": "cdi-1", "participant": "operator"}]
+    });
+    let evidence = run(&context(extra));
+    let output = evidence
+      .cdi
+      .output
+      .as_ref()
+      .expect("recorded CDI evidence carries logger output");
+    assert_eq!(output.entries[0].date, observed_at());
   }
 
   #[test]

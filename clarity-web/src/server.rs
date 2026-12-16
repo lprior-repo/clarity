@@ -45,8 +45,7 @@ use crate::providers::{
   OpenCodeProviderOptions, ReviewScope, ReviewerRole, SchemaField,
 };
 use crate::providers::{
-  PreparedProviderRequest, ASK_QUESTION_INSTRUCTION, REPAIR_JSON_INSTRUCTION,
-  SUMMARIZE_INSTRUCTION,
+  PreparedProviderRequest, ASK_QUESTION_INSTRUCTION, REPAIR_JSON_INSTRUCTION, SUMMARIZE_INSTRUCTION,
 };
 use crate::redaction;
 use crate::storage::{EventEnvelope, FjallEventStore, FjallStoreError};
@@ -998,7 +997,7 @@ fn ai_call_store() -> Result<Arc<FjallEventStore>, anyhow::Error> {
     let _ = std::fs::set_permissions(&db_root, std::fs::Permissions::from_mode(0o700));
   }
   // §22A.6: mirror the CLI's canonical-root validation before opening the store.
-  let root = crate::domain::paths::SafeProjectPath::new(&db_root).map_err(anyhow::Error::new)?;
+  let root = crate::storage::safe_paths::project_root(&db_root).map_err(anyhow::Error::new)?;
   Ok(Arc::new(FjallEventStore::open(root.as_path())?))
 }
 

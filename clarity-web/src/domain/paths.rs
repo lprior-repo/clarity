@@ -1,6 +1,10 @@
 //! §22A.6 Safe path newtypes: canonicalized, containment-verified roots
 //! and export targets.
 //!
+//! This module is pure. It judges facts about paths that the imperative shell
+//! ([`crate::storage::safe_paths`]) observes on the filesystem; it never touches
+//! the filesystem itself.
+//!
 //! Violations fail closed as [`ClarityError::UnsafePathRejected`]
 //! (exit code 9, §6A.2 security/privacy failure family).
 
@@ -8,39 +12,60 @@ use super::error::ClarityError;
 use std::fmt;
 use std::path::{Component, Path};
 
+/// Kind of a filesystem entry, as observed by the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+  Directory,
+  RegularFile,
+  /// FIFO, socket, device, or any other non-regular, non-directory entry.
+  Other,
+}
+
+/// Observed facts about a project-root candidate.
+#[derive(Debug, Clone, Copy)]
+pub struct RootFacts<'a> {
+  /// The path exactly as the caller supplied it (checked for `..` traversal).
+  pub raw: &'a Path,
+  /// The symlink-resolved path.
+  pub canonical: &'a Path,
+  /// Kind of the canonical entry.
+  pub kind: EntryKind,
+}
+
+/// Observed facts about an export-target candidate.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportFacts<'a> {
+  /// The path exactly as the caller supplied it (checked for `..` traversal).
+  pub raw: &'a Path,
+  /// Canonical target: the resolved existing file, or the canonical parent
+  /// joined with the file name of a not-yet-existing file.
+  pub canonical: &'a Path,
+  /// Canonical parent directory of `canonical`.
+  pub parent: &'a Path,
+  /// Kind of the target when it already exists; `None` for a file to be created.
+  pub target_kind: Option<EntryKind>,
+  /// Kind of the parent; `None` when the parent cannot be stat'ed.
+  pub parent_kind: Option<EntryKind>,
+  /// Whether the parent grants write permission to others (POSIX `0o002`).
+  pub parent_world_writable: bool,
+}
+
 /// A canonicalized, verified project-root directory.
-///
-/// Construction resolves symlinks, rejects `..` traversal, and verifies the
-/// target exists and is a real directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SafeProjectPath(String);
 
 impl SafeProjectPath {
-  /// Canonicalize `raw` and verify it names an existing directory.
+  /// Validate observed root facts.
   ///
   /// # Errors
-  /// [`ClarityError::UnsafePathRejected`] when the path contains `..`
-  /// traversal, cannot be canonicalized, or is not a directory.
-  pub fn new(raw: impl AsRef<Path>) -> Result<Self, ClarityError> {
-    let raw = raw.as_ref();
-    reject_traversal(raw)?;
-    let canonical =
-      std::fs::canonicalize(raw).map_err(|error| ClarityError::UnsafePathRejected {
-        path: raw.display().to_string(),
-        reason: format!("cannot canonicalize: {error}"),
-      })?;
-    let metadata =
-      std::fs::metadata(&canonical).map_err(|error| ClarityError::UnsafePathRejected {
-        path: canonical.display().to_string(),
-        reason: format!("cannot stat canonicalized root: {error}"),
-      })?;
-    if !metadata.is_dir() {
-      return Err(ClarityError::UnsafePathRejected {
-        path: canonical.display().to_string(),
-        reason: "project root is not a directory".to_string(),
-      });
+  /// [`ClarityError::UnsafePathRejected`] when the raw path contains `..`
+  /// traversal or the canonical entry is not a directory.
+  pub fn from_facts(facts: RootFacts<'_>) -> Result<Self, ClarityError> {
+    reject_traversal(facts.raw)?;
+    if facts.kind != EntryKind::Directory {
+      return Err(rejected(facts.canonical, "project root is not a directory"));
     }
-    Ok(Self(canonical.to_string_lossy().into_owned()))
+    Ok(Self(facts.canonical.to_string_lossy().into_owned()))
   }
 
   /// The canonicalized path string.
@@ -82,74 +107,45 @@ impl AsRef<Path> for SafeProjectPath {
 pub struct SafeExportPath(String);
 
 impl SafeExportPath {
-  /// Verify `candidate` against `root` per §22A.6.
-  ///
-  /// The candidate may name a not-yet-existing file; its parent must exist and
-  /// canonicalize inside `root`. An existing candidate must be a regular file.
+  /// Validate observed export-target facts against `root` per §22A.6.
   ///
   /// # Errors
-  /// [`ClarityError::UnsafePathRejected`] on traversal, canonicalization
-  /// failure, non-regular-file targets, containment escape, missing parent,
-  /// or world-writable parent (POSIX `0o002` bit).
-  pub fn new(root: &SafeProjectPath, candidate: impl AsRef<Path>) -> Result<Self, ClarityError> {
-    let candidate = candidate.as_ref();
-    reject_traversal(candidate)?;
-    let canonical = if candidate.exists() {
-      std::fs::canonicalize(candidate)
-        .map_err(|error| rejected(candidate, format!("cannot canonicalize: {error}")))?
-    } else {
-      let parent = candidate
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| rejected(candidate, "path has no parent directory"))?;
-      let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
-        rejected(
-          candidate,
-          format!("parent directory does not exist or cannot be canonicalized: {error}"),
-        )
-      })?;
-      let file_name = candidate
-        .file_name()
-        .ok_or_else(|| rejected(candidate, "path has no file name"))?;
-      canonical_parent.join(file_name)
-    };
+  /// [`ClarityError::UnsafePathRejected`] on traversal, non-regular-file
+  /// targets, containment escape, a parent that is missing or not a directory,
+  /// or a world-writable parent (POSIX `0o002` bit).
+  pub fn from_facts(root: &SafeProjectPath, facts: ExportFacts<'_>) -> Result<Self, ClarityError> {
+    reject_traversal(facts.raw)?;
     // §22A.6 item 4: export targets must be regular files. A not-yet-existing
-    // target has no metadata; it becomes a regular file on write.
-    if let Ok(metadata) = std::fs::metadata(&canonical) {
-      if !metadata.is_file() {
-        return Err(rejected(
-          &canonical,
-          "export target is not a regular file (directory, FIFO, socket, or device)",
-        ));
-      }
+    // target has no kind; it becomes a regular file on write.
+    if facts
+      .target_kind
+      .is_some_and(|kind| kind != EntryKind::RegularFile)
+    {
+      return Err(rejected(
+        facts.canonical,
+        "export target is not a regular file (directory, FIFO, socket, or device)",
+      ));
     }
     // §22A.6 item 1: canonical root containment (also defeats symlink escape).
-    if !canonical.starts_with(root.as_path()) {
+    if !facts.canonical.starts_with(root.as_path()) {
       return Err(rejected(
-        &canonical,
+        facts.canonical,
         "export path escapes the canonical project root",
       ));
     }
     // §22A.6 item 5: parent exists, is a directory, and is not world-writable.
-    let parent = canonical
-      .parent()
-      .ok_or_else(|| rejected(&canonical, "path has no parent directory"))?;
-    let parent_metadata = std::fs::metadata(parent)
-      .map_err(|error| rejected(parent, format!("export parent cannot be stat'ed: {error}")))?;
-    if !parent_metadata.is_dir() {
-      return Err(rejected(parent, "export parent is not a directory"));
+    match facts.parent_kind {
+      Some(EntryKind::Directory) => {}
+      Some(_) => return Err(rejected(facts.parent, "export parent is not a directory")),
+      None => return Err(rejected(facts.parent, "export parent cannot be stat'ed")),
     }
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      if parent_metadata.permissions().mode() & 0o002 != 0 {
-        return Err(rejected(
-          parent,
-          "export parent directory is world-writable",
-        ));
-      }
+    if facts.parent_world_writable {
+      return Err(rejected(
+        facts.parent,
+        "export parent directory is world-writable",
+      ));
     }
-    Ok(Self(canonical.to_string_lossy().into_owned()))
+    Ok(Self(facts.canonical.to_string_lossy().into_owned()))
   }
 
   /// The canonicalized path string.
@@ -183,7 +179,7 @@ impl AsRef<Path> for SafeExportPath {
   }
 }
 
-/// Reject any `..` component before touching the filesystem.
+/// Reject any `..` component in the caller-supplied path.
 fn reject_traversal(path: &Path) -> Result<(), ClarityError> {
   if path
     .components()
@@ -206,152 +202,128 @@ mod tests {
   #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
   use super::*;
-  use std::os::unix::fs::PermissionsExt;
 
-  fn temp_root() -> tempfile::TempDir {
-    tempfile::tempdir().expect("tempdir")
+  const ROOT: &str = "/srv/clarity";
+
+  fn root() -> SafeProjectPath {
+    SafeProjectPath::from_facts(RootFacts {
+      raw: Path::new(ROOT),
+      canonical: Path::new(ROOT),
+      kind: EntryKind::Directory,
+    })
+    .expect("directory root")
+  }
+
+  /// A new regular file directly under [`ROOT`], with a healthy parent.
+  fn base_export<'a>(canonical: &'a Path, parent: &'a Path) -> ExportFacts<'a> {
+    ExportFacts {
+      raw: canonical,
+      canonical,
+      parent,
+      target_kind: None,
+      parent_kind: Some(EntryKind::Directory),
+      parent_world_writable: false,
+    }
   }
 
   #[test]
-  fn project_root_accepts_existing_directory() {
-    let dir = temp_root();
-    let safe = SafeProjectPath::new(dir.path()).expect("existing directory");
-    assert_eq!(
-      safe.as_path(),
-      dir.path().canonicalize().expect("canonical")
-    );
+  fn root_accepts_directory_facts() {
+    assert_eq!(root().as_str(), ROOT);
   }
 
   #[test]
-  fn project_root_rejects_missing_directory() {
-    let dir = temp_root();
-    let missing = dir.path().join("missing-root");
-    let error = SafeProjectPath::new(&missing).expect_err("missing");
+  fn root_rejects_non_directory_facts() {
+    let error = SafeProjectPath::from_facts(RootFacts {
+      raw: Path::new(ROOT),
+      canonical: Path::new(ROOT),
+      kind: EntryKind::RegularFile,
+    })
+    .expect_err("file is not a root");
     assert!(matches!(error, ClarityError::UnsafePathRejected { .. }));
   }
 
   #[test]
-  fn project_root_rejects_file_target() {
-    let dir = temp_root();
-    let file = dir.path().join("not-a-root.jsonl");
-    std::fs::write(&file, b"{}").expect("write");
-    assert!(SafeProjectPath::new(&file).is_err());
+  fn root_rejects_dotdot_traversal_in_raw_path() {
+    let error = SafeProjectPath::from_facts(RootFacts {
+      raw: Path::new("/srv/clarity/sub/.."),
+      canonical: Path::new(ROOT),
+      kind: EntryKind::Directory,
+    })
+    .expect_err("traversal");
+    assert!(matches!(error, ClarityError::UnsafePathRejected { .. }));
   }
 
   #[test]
-  fn project_root_rejects_dotdot_traversal() {
-    let dir = temp_root();
-    let traversal = dir.path().join("sub").join("..");
-    assert!(SafeProjectPath::new(&traversal).is_err());
+  fn export_accepts_new_regular_file_under_root() {
+    let canonical = Path::new("/srv/clarity/export.jsonl");
+    let parent = Path::new(ROOT);
+    assert!(SafeExportPath::from_facts(&root(), base_export(canonical, parent)).is_ok());
   }
 
   #[test]
-  fn export_accepts_new_file_under_root() {
-    let dir = temp_root();
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let target = dir.path().join("export.jsonl");
-    let safe = SafeExportPath::new(&root, &target).expect("new file under root");
-    assert_eq!(
-      safe.as_path(),
-      dir
-        .path()
-        .canonicalize()
-        .expect("canonical")
-        .join("export.jsonl")
-    );
+  fn export_rejects_dotdot_traversal_in_raw_path() {
+    let canonical = Path::new("/srv/clarity/export.jsonl");
+    let parent = Path::new(ROOT);
+    let facts = ExportFacts {
+      raw: Path::new("/srv/clarity/../escape.jsonl"),
+      ..base_export(canonical, parent)
+    };
+    assert!(SafeExportPath::from_facts(&root(), facts).is_err());
   }
 
   #[test]
-  fn export_accepts_existing_regular_file_under_root() {
-    let dir = temp_root();
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let target = dir.path().join("export.jsonl");
-    std::fs::write(&target, b"[]").expect("write");
-    assert!(SafeExportPath::new(&root, &target).is_ok());
+  fn export_rejects_non_regular_target() {
+    let canonical = Path::new("/srv/clarity/export.jsonl");
+    let parent = Path::new(ROOT);
+    for kind in [EntryKind::Directory, EntryKind::Other] {
+      let facts = ExportFacts {
+        target_kind: Some(kind),
+        ..base_export(canonical, parent)
+      };
+      assert!(
+        SafeExportPath::from_facts(&root(), facts).is_err(),
+        "{kind:?}"
+      );
+    }
   }
 
   #[test]
   fn export_rejects_path_outside_root() {
-    let inside = temp_root();
-    let outside = temp_root();
-    let root = SafeProjectPath::new(inside.path()).expect("root");
-    let target = outside.path().join("escape.jsonl");
-    assert!(SafeExportPath::new(&root, &target).is_err());
+    let canonical = Path::new("/tmp/escape.jsonl");
+    let parent = Path::new("/tmp");
+    assert!(SafeExportPath::from_facts(&root(), base_export(canonical, parent)).is_err());
   }
 
   #[test]
-  fn export_rejects_symlink_escape() {
-    let dir = temp_root();
-    let outside = temp_root();
-    std::fs::create_dir_all(dir.path().join("link")).expect("mkdir");
-    std::os::unix::fs::symlink(outside.path(), dir.path().join("link").join("out"))
-      .expect("symlink");
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let target = dir.path().join("link").join("out").join("payload.jsonl");
-    let error = SafeExportPath::new(&root, &target).expect_err("symlink escape");
-    assert!(matches!(error, ClarityError::UnsafePathRejected { .. }));
+  fn export_rejects_parent_that_cannot_be_stat_ed() {
+    let canonical = Path::new("/srv/clarity/missing/export.jsonl");
+    let parent = Path::new("/srv/clarity/missing");
+    let facts = ExportFacts {
+      parent_kind: None,
+      ..base_export(canonical, parent)
+    };
+    assert!(SafeExportPath::from_facts(&root(), facts).is_err());
   }
 
   #[test]
-  fn export_rejects_fifo_target() {
-    let dir = temp_root();
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let fifo = dir.path().join("special.fifo");
-    std::process::Command::new("mkfifo")
-      .arg(&fifo)
-      .status()
-      .expect("mkfifo binary");
-    assert!(SafeExportPath::new(&root, &fifo).is_err());
-  }
-
-  #[test]
-  fn export_rejects_directory_target() {
-    let dir = temp_root();
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let subdir = dir.path().join("subdir");
-    std::fs::create_dir(&subdir).expect("mkdir");
-    assert!(SafeExportPath::new(&root, &subdir).is_err());
-  }
-
-  #[test]
-  fn export_rejects_missing_parent() {
-    let dir = temp_root();
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let target = dir.path().join("no-such-dir").join("payload.jsonl");
-    assert!(SafeExportPath::new(&root, &target).is_err());
+  fn export_rejects_parent_that_is_not_a_directory() {
+    let canonical = Path::new("/srv/clarity/file/export.jsonl");
+    let parent = Path::new("/srv/clarity/file");
+    let facts = ExportFacts {
+      parent_kind: Some(EntryKind::RegularFile),
+      ..base_export(canonical, parent)
+    };
+    assert!(SafeExportPath::from_facts(&root(), facts).is_err());
   }
 
   #[test]
   fn export_rejects_world_writable_parent() {
-    let dir = temp_root();
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let world_writable = dir.path().join("ww");
-    std::fs::create_dir(&world_writable).expect("mkdir");
-    std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o777))
-      .expect("chmod");
-    let target = world_writable.join("payload.jsonl");
-    assert!(SafeExportPath::new(&root, &target).is_err());
-  }
-
-  #[test]
-  fn export_rejects_dotdot_traversal() {
-    let dir = temp_root();
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let target = dir.path().join("..").join("escape.jsonl");
-    assert!(SafeExportPath::new(&root, &target).is_err());
-  }
-
-  #[test]
-  fn export_canonicalizes_through_symlinked_parent_inside_root() {
-    let dir = temp_root();
-    std::fs::create_dir_all(dir.path().join("real")).expect("mkdir");
-    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("alias")).expect("symlink");
-    let root = SafeProjectPath::new(dir.path()).expect("root");
-    let target = dir.path().join("alias").join("payload.jsonl");
-    let safe = SafeExportPath::new(&root, &target).expect("symlinked parent");
-    assert_eq!(
-      safe.as_path(),
-      dir.path().join("real").join("payload.jsonl")
-    );
+    let canonical = Path::new("/srv/clarity/ww/export.jsonl");
+    let parent = Path::new("/srv/clarity/ww");
+    let facts = ExportFacts {
+      parent_world_writable: true,
+      ..base_export(canonical, parent)
+    };
+    assert!(SafeExportPath::from_facts(&root(), facts).is_err());
   }
 }

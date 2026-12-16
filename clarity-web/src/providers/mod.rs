@@ -32,3 +32,9 @@ pub use r#trait::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use review::{ReviewScope, ReviewerRole, REVIEW_PREFIX};
+
+/// Shell adapter: observe the clock once and build the pure PME input.
+#[must_use]
+pub fn pme_input(ctx: ExtractionContext) -> crate::domain::pme_adapter::PmeInput {
+  crate::domain::pme_adapter::PmeInput::from_extra(ctx.extra, chrono::Utc::now())
+}

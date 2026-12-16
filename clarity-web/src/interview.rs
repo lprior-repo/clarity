@@ -7,12 +7,13 @@ use bead::validate_requirement;
 use clarity_web::domain::assessment::{self, round_score, Assessment};
 use clarity_web::domain::error::ClarityError;
 use clarity_web::domain::newtypes::SessionId;
-use clarity_web::domain::paths::{SafeExportPath, SafeProjectPath};
 use clarity_web::domain::pme_adapter::{self, PmeEvidence};
 use clarity_web::domain::HolePunchingResults;
 use clarity_web::kirk::progressive_discover::KirkContract16;
+use clarity_web::providers::pme_input;
 use clarity_web::server::Phase;
 use clarity_web::storage::canonical_sha256;
+use clarity_web::storage::safe_paths::{export_path, project_root};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 
@@ -372,7 +373,7 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   // state, projection status, artifact inventory, and gate summary from the
   // committed log so the shared summary satisfies every command's matrix row.
   let assessment = Assessment::from_events(&events);
-  let evidence = pme_adapter::run(&pme_extraction_context(id, &events));
+  let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
   let gates = draft_gates(&events, &assessment, &evidence);
   let lock_expires_at = events
     .iter()
@@ -934,14 +935,14 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
   let root_dir = super::default_db_root().map_err(|e| storage_failure(CMD, Some(id.into()), e))?;
   // §22A.6: the export root and target must be canonical and contained under
   // the root, free of `..`, symlink escapes, and special-file targets.
-  let root = SafeProjectPath::new(&root_dir).map_err(|e| unsafe_path_failure(CMD, id, &e))?;
+  let root = project_root(&root_dir).map_err(|e| unsafe_path_failure(CMD, id, &e))?;
   let root_path = PathBuf::from(root.as_str());
-  let path = SafeExportPath::new(
+  let path = export_path(
     &root,
     root_path.join(format!("clarity-export-{}.jsonl", Uuid::new_v4())),
   )
   .map_err(|e| unsafe_path_failure(CMD, id, &e))?;
-  let temp = SafeExportPath::new(
+  let temp = export_path(
     &root,
     root_path.join(format!("clarity-export-{}.jsonl.tmp", Uuid::new_v4())),
   )
@@ -1036,7 +1037,7 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
   }
   let stripped = without_compile_artifacts(&events);
   let scores = Assessment::from_events(&stripped);
-  let evidence = pme_adapter::run(&pme_extraction_context(id, &stripped));
+  let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &stripped)));
   if draft_gates(&stripped, &scores, &evidence)
     .iter()
     .any(|gate| {
@@ -1271,7 +1272,7 @@ fn draft_gates<'a>(
 /// than a single aggregate boolean.
 fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer::GateResult> {
   let scores = Assessment::from_events(events);
-  let evidence = pme_adapter::run(&pme_extraction_context("canonical", events));
+  let evidence = pme_adapter::run(&pme_input(pme_extraction_context("canonical", events)));
   let draft = draft_gates(events, &scores, &evidence);
   clarity_web::reducer::REQUIRED_GATES
     .iter()
@@ -1819,7 +1820,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
     return Err(pending);
   }
   let scores = Assessment::from_events(&events);
-  let evidence = pme_adapter::run(&pme_extraction_context(id, &events));
+  let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
   out.data = json!({
     "assessment": &scores,
     "gates": draft_gates(&events, &scores, &evidence),
@@ -2021,7 +2022,7 @@ fn reducer_gate(
     // the fixed-index extraction matches `compile`/`summary` (the full log
     // carries leading lock artifacts that shift answer slots).
     let stripped = without_compile_artifacts(full);
-    let evidence = pme_adapter::run(&pme_extraction_context(call.id, &stripped));
+    let evidence = pme_adapter::run(&pme_input(pme_extraction_context(call.id, &stripped)));
     let answer_events: Vec<&EventEnvelope> = stripped
       .iter()
       .filter(|e| e.event_type == "UserAnswerRecorded")
@@ -2256,7 +2257,7 @@ pub fn compile(id: &str) -> Output {
   let hash = canonical_sha256(&bytes);
   let profile = events.first().and_then(|e| e.payload.get("profile"));
   let scores = Assessment::from_events(&events);
-  let evidence = pme_adapter::run(&pme_extraction_context(id, &events));
+  let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
   let gates = draft_gates(&events, &scores, &evidence);
   let sections = build_kirk_sections(CMD, id, &events, last, hash.as_str(), &gates)?;
   let requirements = compile_requirements(&events);
@@ -2598,7 +2599,7 @@ mod tests {
   fn compile_emits_all_five_pme_events() {
     // The compile path runs the §12 adapter and emits every PME evidence event.
     let answers = complete_pme_answers();
-    let evidence = pme_adapter::run(&pme_extraction_context("sid", &answers));
+    let evidence = pme_adapter::run(&pme_input(pme_extraction_context("sid", &answers)));
     assert!(
       evidence.is_valid(),
       "test fixture must produce valid evidence: {:?}",

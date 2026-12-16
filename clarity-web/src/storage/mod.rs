@@ -14,6 +14,7 @@
 //! legacy UI/transcript persistence until migrated or retired.
 
 pub mod path_util;
+pub mod safe_paths;
 pub mod transcript_store;
 pub mod types;
 
