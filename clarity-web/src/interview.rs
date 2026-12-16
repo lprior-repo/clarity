@@ -216,6 +216,7 @@ fn is_loadable_artifact(event_type: &str) -> bool {
       | "BdCreateRequested"
       | "EnhancedBeadsGenerated"
       | "EnhancedBeadsValidated"
+      | "PrivacyConsentRecorded"
       | "BdEmitStarted"
       | "BdEmitCompleted"
       | "BdEmitPartial"
@@ -963,16 +964,16 @@ pub fn gates(id: &str, draft: bool) -> Output {
     gates: canonical_gate_results(&events),
     ..clarity_web::reducer::ValidatedInput::default()
   };
-    let gates_state = reducer_gate(
-      &all,
-      &ReducerCall {
-        cmd: CMD,
-        id,
-        command: clarity_web::reducer::Command::GatesRun,
-        input: gates_input,
-        artifacts: None,
-      },
-    )?;
+  let gates_state = reducer_gate(
+    &all,
+    &ReducerCall {
+      cmd: CMD,
+      id,
+      command: clarity_web::reducer::Command::GatesRun,
+      input: gates_input,
+      artifacts: None,
+    },
+  )?;
   out.state = Some(gates_state.as_str());
   if !draft {
     let mut pending = failure(
@@ -987,18 +988,23 @@ pub fn gates(id: &str, draft: bool) -> Output {
     pending.remediation = Some("Use gates run SESSION_ID --draft to inspect the draft checks.");
     return Err(pending);
   }
-  out.data = json!({"assessment":Assessment::from_events(&events),"gates":draft_gates(&events),"release_ready":false});
+  out.data = json!({
+    "assessment": Assessment::from_events(&events),
+    "gates": draft_gates(&events),
+    "release_ready": false,
+  });
   let scores = Assessment::from_events(&events);
   let label = |present, passed| match (present, passed) {
     (false, _) => "unassessed",
     (true, false) => "below threshold",
     (true, true) => "meets threshold",
   };
-  out.human=format!("Draft coverage, scenario gaps and requirement patterns passed.\nText heuristics (review pending)\nRisks: {}\nValue and feasibility: {}",
-   label(scores.risks.is_some(),scores.risks_pass()),label(scores.vorp.is_some(),scores.vorp_pass()));
-  out
-    .warnings
-    .push("Further scoring and independent review pending.".into());
+  out.human = format!(
+    "Draft coverage, scenario gaps and requirement patterns passed.\nText heuristics (review pending)\nRisks: {}\nValue and feasibility: {}",
+    label(scores.risks.is_some(), scores.risks_pass()),
+    label(scores.vorp.is_some(), scores.vorp_pass())
+  );
+  out.warnings.push("Further scoring and independent review pending.".into());
   Ok(out)
 }
 

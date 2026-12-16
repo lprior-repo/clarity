@@ -113,7 +113,13 @@ enum SpecCommand {
 #[derive(Subcommand)]
 enum BeadsCommand {
   Generate { session_id: String },
-  Emit { session_id: String },
+  /// Emit validated beads to bd. Requires explicit privacy consent (§1846),
+  /// distinct from raw export consent.
+  Emit {
+    session_id: String,
+    #[arg(long)]
+    privacy_consent: bool,
+  },
 }
 
 #[derive(Clone, Subcommand)]
@@ -327,15 +333,10 @@ fn run_spec(command: SpecCommand) -> Result<CliOutput, CliFailure> {
 fn run_beads(command: BeadsCommand) -> Result<CliOutput, CliFailure> {
   match command {
     BeadsCommand::Generate { session_id } => interview::bead::generate(&session_id),
-    BeadsCommand::Emit { session_id } => Err(foundation_pending(
-      "beads emit",
-      Some(session_id),
-      // §1846: bd emission privacy consent is distinct from raw export consent,
-      // so machine consumers can tell the two failures apart.
-      "BdPrivacyConsentRequired",
-      "bd emission requires validated local beads and explicit privacy consent",
-      9,
-    )),
+    BeadsCommand::Emit {
+      session_id,
+      privacy_consent,
+    } => interview::bead::emit(&session_id, privacy_consent),
   }
 }
 
@@ -654,27 +655,6 @@ const fn storage_failure(
     error_code: "FjallCommitFailed",
     message,
     remediation: Some("inspect the Fjall database path and retry the command"),
-    evidence_event_ids: Vec::new(),
-    warnings: Vec::new(),
-  }
-}
-
-fn foundation_pending(
-  command: &'static str,
-  session_id: Option<String>,
-  error_code: &'static str,
-  message: &'static str,
-  exit_code: u8,
-) -> CliFailure {
-  CliFailure {
-    command,
-    session_id,
-    state: None,
-    last_seq: 0,
-    exit_code,
-    error_code,
-    message: message.to_string(),
-    remediation: Some("complete the corresponding foundation bead from MASTER_DOC.md"),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   }

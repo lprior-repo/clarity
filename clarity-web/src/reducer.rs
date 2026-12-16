@@ -117,7 +117,8 @@ impl SessionState {
       | "BdCreateRequested"
       | "EnhancedBeadsGenerated"
       | "EnhancedBeadsValidated"
-      | "BdEmitStarted" => Some(Self::Reviewing),
+      | "BdEmitStarted"
+      | "PrivacyConsentRecorded" => Some(Self::Reviewing),
       "RepairQuestionsRequested" => Some(Self::RepairQuestioning),
       "InterviewExhausted" => Some(Self::InterviewExhausted),
       "SpecCompleted"
@@ -739,31 +740,26 @@ fn cmd_done(
     return d;
   }
 
-  // All six hard gates pass. Artifacts not yet compiled/validated: the user must
-  // run `spec compile` and `beads generate` explicitly (§8A.4 last paragraph).
-  // The reviewer panel still runs over the compiled draft, so emit its start and
-  // park in Reviewing rather than fabricating the terminal chain.
-  if !input.artifacts_validated {
-    d.result_state = SessionState::Reviewing;
-    d.post_effect_events.push(build_event(
-      ctx,
-      seq,
-      "ReviewerPanelStarted",
-      SessionState::Reviewing,
-      json!({}),
-    ));
-    return d;
-  }
-
-  // §8A.4 readiness requires per-gate passes and six named reviewer passes in
-  // the committed prefix; emit the full terminal chain from the same evidence.
+  // All six hard gates pass (§26.2–7 / §14A.3). Open the reviewer panel and emit
+  // the full terminal chain (six named reviewer passes at the confidence floor
+  // plus one GatePassed per required gate) from the same evidence, so readiness
+  // can consume it whether or not artifacts are compiled yet.
+  d.post_effect_events.push(build_event(
+    ctx,
+    seq,
+    "ReviewerPanelStarted",
+    current,
+    json!({}),
+  ));
+  seq += 1;
   emit_terminal_chain(&mut d, ctx, current, &mut seq, input);
 
-  // §8A.4: SpecComplete only when the combined prefix carries full readiness.
+  // §8A.4: SpecComplete only when artifacts are compiled/validated AND the
+  // combined prefix carries full readiness (gates + reviewers + artifacts + beads).
   let mut combined = prefix.to_vec();
   combined.extend(d.pre_effect_events.iter().cloned());
   combined.extend(d.post_effect_events.iter().cloned());
-  if prefix_has_spec_complete_readiness(&combined) {
+  if input.artifacts_validated && prefix_has_spec_complete_readiness(&combined) {
     d.result_state = SessionState::SpecComplete;
     // Append `SpecCompleted` to the END of the post chain so it is the last
     // state-bearing event; otherwise `EnhancedBeadsValidated` (which derives

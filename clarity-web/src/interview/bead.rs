@@ -238,6 +238,144 @@ fn hash(value: &Value) -> Result<String, CliFailure> {
     .map_err(|e| super::super::serialization_failure(e.to_string()))
 }
 
+/// The enhanced bead compiled from the interview answers, plus the identity
+/// hashes `MASTER_DOC` §23 requires for bd emission. Shared by `beads generate`
+/// and `beads emit` so both derive byte-identical content from the same prefix.
+struct BeadBundle {
+  bead: Value,
+  name: String,
+  schema_hash: String,
+  content_hash: String,
+  local_bead_id: String,
+  findings: Vec<clarity_web::redaction::Finding>,
+}
+
+fn invalid_bead(id: &str) -> CliFailure {
+  failure(
+    CMD,
+    id,
+    5,
+    "ArtifactGenerationIncomplete",
+    "Cannot derive a task from the recorded requirements.",
+  )
+}
+
+/// Compile and redact the enhanced bead deterministically from the answer prefix
+/// (§22A.4). Fails closed with `RedactionPolicyViolation` if a raw secret
+/// survives redaction.
+fn build_bead_bundle(id: &str, events: &[EventEnvelope]) -> Result<BeadBundle, CliFailure> {
+  let s = scenario(events).ok_or_else(|| invalid_bead(id))?;
+  let ids: Vec<_> = events.iter().skip(1).map(|e| e.event_id.as_str()).collect();
+  let mut bead = payload(&s, &ids).ok_or_else(|| invalid_bead(id))?;
+  let findings = clarity_web::redaction::redact_value(&mut bead);
+  let redacted_blob = serde_json::to_string(&bead).unwrap_or_default();
+  if findings.iter().any(|f| redacted_blob.contains(f.value.as_str())) {
+    return Err(failure(
+      CMD,
+      id,
+      5,
+      "RedactionPolicyViolation",
+      "A raw secret survived redaction in the emitted bead content.",
+    ));
+  }
+  let schema_hash = canonical_sha256(SCHEMA);
+  let digest = hash(&bead)?;
+  // §23: local_bead_id = sha256(session_id || canonical_task_id || schema_hash ||
+  // canonical_payload_hash).
+  let local_bead_id = canonical_sha256(format!("{id}{TASK}{schema_hash}{digest}").as_bytes());
+  let suffix = local_bead_id
+    .strip_prefix("sha256:")
+    .and_then(|s| s.get(..12))
+    .ok_or_else(|| invalid_bead(id))?;
+  let name = format!("{id}-{TASK}-{suffix}");
+  bead.as_object_mut()
+    .ok_or_else(|| invalid_bead(id))?
+    .insert("id".into(), json!(name));
+  let content_hash = hash(&json!({"bead": bead, "schema_hash": schema_hash}))?;
+  Ok(BeadBundle {
+    bead,
+    name,
+    schema_hash,
+    content_hash,
+    local_bead_id,
+    findings,
+  })
+}
+
+/// Run a `bd` subcommand and capture stdout, mapping any failure to the stable
+/// `BdUnavailable` taxonomy error (§24). Emission is the only command surface
+/// that touches `bd`; failure never rolls back prior successes (§23).
+fn run_bd(args: &[&str]) -> Result<String, CliFailure> {
+  let output = std::process::Command::new("bd").args(args).output();
+  match output {
+    Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).to_string()),
+    Ok(out) => Err(failure(
+      CMD,
+      "",
+      10,
+      "BdUnavailable",
+      &format!(
+        "bd {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+      ),
+    )),
+    Err(e) => Err(failure(
+      CMD,
+      "",
+      10,
+      "BdUnavailable",
+      &format!("bd binary unavailable: {e}"),
+    )),
+  }
+}
+
+/// Append one bd-emission event envelope with the §19A.6 payload and a
+/// seq-derived idempotency key (§19A.7).
+fn bd_event(
+  id: &str,
+  seq: u64,
+  event_type: &str,
+  state: &str,
+  payload: Value,
+) -> EventEnvelope {
+  let mut event = super::session_event(id, seq, event_type, CMD, state);
+  event.payload = payload;
+  event.actor = "Clarity".into();
+  event.idempotency_key = format!("bd:{}:{id}:{seq}", event_type.to_lowercase());
+  event
+}
+
+/// Scan bd for issues carrying the Clarity-Bead-Key (§23 step 1). Returns the
+/// matching issues as (`bd_id`, `content_hash`) pairs parsed from metadata.
+fn scan_bd_by_key(id: &str, local_bead_id: &str) -> Result<Vec<(String, String)>, CliFailure> {
+  let raw = run_bd(&[
+    "list",
+    "--json",
+    "--all",
+    "--desc-contains",
+    local_bead_id,
+  ])?;
+  let issues: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+  let mut matches = Vec::new();
+  for issue in issues {
+    let description = issue.get("description").and_then(Value::as_str).unwrap_or("");
+    if !description.contains(local_bead_id) {
+      continue;
+    }
+    let bd_id = issue.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let content_hash = issue
+      .get("metadata")
+      .and_then(|m| m.get("content_hash"))
+      .and_then(Value::as_str)
+      .unwrap_or("")
+      .to_string();
+    matches.push((bd_id, content_hash));
+  }
+  let _ = id;
+  Ok(matches)
+}
+
 pub fn generate(id: &str) -> Output {
   let all = complete_answers(CMD, id)?;
   // Exclude compile/export artifacts so `bead_evidence` cites exactly the
@@ -270,66 +408,345 @@ pub fn generate(id: &str) -> Output {
     },
   )?;
   out.state = Some(bead_state.as_str());
-  let invalid = || {
-    failure(
-      CMD,
-      id,
-      5,
-      "ArtifactGenerationIncomplete",
-      "Cannot derive a task from the recorded requirements.",
-    )
-  };
-  let s = scenario(&events).ok_or_else(invalid)?;
-  let ids: Vec<_> = events.iter().skip(1).map(|e| e.event_id.as_str()).collect();
-  let mut bead = payload(&s, &ids).ok_or_else(invalid)?;
-  // §22A.4: full enhanced bead content is redacted before emission. If a raw
-  // secret survives in the emitted bead, emission fails with
-  // RedactionPolicyViolation.
-  let redaction_findings = clarity_web::redaction::redact_value(&mut bead);
-  let redacted_blob = serde_json::to_string(&bead).unwrap_or_default();
-  if redaction_findings.iter().any(|f| redacted_blob.contains(f.value.as_str())) {
-    return Err(failure(
-      CMD,
-      id,
-      5,
-      "RedactionPolicyViolation",
-      "A raw secret survived redaction in the emitted bead content.",
-    ));
-  }
+  let bundle = build_bead_bundle(id, &events)?;
+  let bead = bundle.bead;
   let redaction_by_class: std::collections::BTreeMap<u8, usize> =
-    redaction_findings
+    bundle
+      .findings
       .iter()
       .fold(std::collections::BTreeMap::new(), |mut acc, f| {
         *acc.entry(f.class.index()).or_default() += 1;
         acc
       });
-  let schema = canonical_sha256(SCHEMA);
-  let digest = hash(&bead)?;
-  let key = canonical_sha256(format!("{id}{TASK}{schema}{digest}").as_bytes());
-  let suffix = key
-    .strip_prefix("sha256:")
-    .and_then(|s| s.get(..12))
-    .ok_or_else(invalid)?;
-  let name = format!("{id}-{TASK}-{suffix}");
-  bead
-    .as_object_mut()
-    .ok_or_else(invalid)?
-    .insert("id".into(), json!(name));
-  let content_hash = hash(&json!({"bead":bead,"schema_hash":schema}))?;
   let redact_str = |t: &str| clarity_web::redaction::redact(t).text;
-  out.data = json!({"draft":true,"count":1,"schema_hash":schema,"bead_artifact_ids":[name],
-    "local_bead_id":key,"content_hash":content_hash,"beads":[bead],
+  let s = scenario(&events).ok_or_else(|| invalid_bead(id))?;
+  out.data = json!({"draft":true,"count":1,"schema_hash":bundle.schema_hash,"bead_artifact_ids":[bundle.name],
+    "local_bead_id":bundle.local_bead_id,"content_hash":bundle.content_hash,"beads":[bead],
     "redaction":{"policy_version":clarity_web::redaction::REDACTION_POLICY_VERSION,
-      "secrets_redacted":redaction_findings.len(),
-      "by_class":redaction_by_class.into_iter().collect::<std::collections::BTreeMap<_,_>>()}});
+      "secrets_redacted":bundle.findings.len(),
+      "by_class":redaction_by_class}});
   out.human = format!(
-    "Private task draft {name}\n{}\n\nProposed change\n{}\n\nAcceptance criteria\n- {}\n- {}\n- {}\n\nReview permissions, scope and estimates before implementation. Use --json for the full task.",
-    redact_str(s.scope), redact_str(s.solution), redact_str(s.invariant), redact_str(s.event), redact_str(s.unwanted)
+    "Private task draft {}\n{}\n\nProposed change\n{}\n\nAcceptance criteria\n- {}\n- {}\n- {}\n\nReview permissions, scope and estimates before implementation. Use --json for the full task.",
+    bundle.name, redact_str(s.scope), redact_str(s.solution), redact_str(s.invariant), redact_str(s.event), redact_str(s.unwanted)
   );
   out.warnings.push(
     "Private draft. Use clarity-plan --output for CUE validation. No external issue created."
       .into(),
   );
+  Ok(out)
+}
+
+/// `clarity beads emit <session_id> --privacy-consent` (§23): emit the locally
+/// validated, redacted enhanced bead to `bd` only after explicit privacy
+/// consent. Idempotent per §23: scan bd by `Clarity-Bead-Key`, skip a
+/// content-matching existing issue, fail `BdKeyCollision` on a differing-content
+/// match, and record `BdEmitPartial` when emission is incomplete so a retry
+/// emits only the missing beads.
+/// Per-bead emission tallies for the §518 output matrix.
+struct EmitCounts {
+  created: Vec<Value>,
+  skipped: Vec<Value>,
+  failed: Vec<Value>,
+}
+
+/// Run the §8A.2 reducer gate plus the §1846 privacy-consent check and return
+/// the committed state name on success.
+fn emit_consent_gate(id: &str, all: &[EventEnvelope], consent: bool) -> Result<&'static str, CliFailure> {
+  const EMIT: &str = "beads emit";
+  let current = super::reducer_current_state(all);
+  let now = chrono::Utc::now().to_rfc3339();
+  let decision = clarity_web::reducer::reduce(
+    current,
+    clarity_web::reducer::Command::BeadsEmit,
+    &clarity_web::reducer::ValidatedInput {
+      session_id: id.to_string(),
+      ..clarity_web::reducer::ValidatedInput::default()
+    },
+    &now,
+    all,
+  );
+  if !decision.accepted {
+    let err = decision
+      .error
+      .unwrap_or(clarity_web::reducer::ReducerError::CommandNotAllowedInState);
+    let mut failure = failure(
+      EMIT,
+      id,
+      err.exit_code(),
+      err.as_str(),
+      &format!("beads emit rejected in state {}", current.as_str()),
+    );
+    failure.state = Some(current.as_str());
+    return Err(failure);
+  }
+  if !consent {
+    return Err(failure(
+      EMIT,
+      id,
+      9,
+      "RawExportRequiresExplicitConsent",
+      "beads emit requires explicit bd privacy consent; pass --privacy-consent.",
+    ));
+  }
+  Ok(current.as_str())
+}
+
+/// Shared emission context: the open store, session id, and running sequence.
+struct EmitCtx<'a> {
+  store: &'a super::super::FjallEventStore,
+  id: &'a str,
+  seq: u64,
+}
+
+impl EmitCtx<'_> {
+  /// Append one bd-emission event and advance the sequence counter, returning
+  /// the committed envelope so callers can cite its event id.
+  fn append(
+    &mut self,
+    event_type: &str,
+    state_str: &str,
+    payload: Value,
+  ) -> Result<EventEnvelope, CliFailure> {
+    let event = bd_event(self.id, self.seq, event_type, state_str, payload);
+    self.store
+      .append_event_sync_all(&event)
+      .map_err(|e| super::super::write_failure("beads emit", self.id, &e))?;
+    self.seq += 1;
+    Ok(event)
+  }
+}
+
+/// §23 steps 5-7: no existing bd issue for the key, so request then create.
+fn bd_create_branch(
+  ctx: &mut EmitCtx<'_>,
+  state_str: &str,
+  bundle: &BeadBundle,
+  consent_event_id: &str,
+) -> Result<EmitCounts, CliFailure> {
+  let requested = ctx.append(
+    "BdCreateRequested",
+    state_str,
+    json!({
+      "kind": "bd_create",
+      "local_bead_id": bundle.local_bead_id,
+      "canonical_task_id": TASK,
+      "content_hash": bundle.content_hash,
+      "schema_hash": bundle.schema_hash,
+      "privacy_consent_event_id": consent_event_id,
+      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+    }),
+  )?;
+  let title = bundle
+    .bead
+    .get("title")
+    .and_then(Value::as_str)
+    .unwrap_or("Clarity scenario");
+  let description = format!(
+    "Clarity-Bead-Key: {}\n\n{}",
+    bundle.local_bead_id,
+    serde_json::to_string_pretty(&bundle.bead).unwrap_or_default()
+  );
+  let metadata = format!(
+    r#"{{"content_hash":"{}","local_bead_id":"{}"}}"#,
+    bundle.content_hash, bundle.local_bead_id
+  );
+  let mut counts = EmitCounts {
+    created: Vec::new(),
+    skipped: Vec::new(),
+    failed: Vec::new(),
+  };
+  match run_bd(&[
+    "create",
+    title,
+    "--type",
+    "task",
+    "--priority",
+    "2",
+    "--description",
+    &description,
+    "--metadata",
+    &metadata,
+  ]) {
+    Ok(raw) => {
+      let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
+      let bd_id = parsed
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+      ctx.append(
+        "BdBeadCreated",
+        state_str,
+        json!({
+          "kind": "bd_bead",
+          "bd_create_requested_event_id": requested.event_id,
+          "bd_id": bd_id,
+          "local_bead_id": bundle.local_bead_id,
+          "content_hash": bundle.content_hash,
+        }),
+      )?;
+      counts
+        .created
+        .push(json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id}));
+    }
+    Err(e) => {
+      counts
+        .failed
+        .push(json!({"error": e.error_code, "local_bead_id": bundle.local_bead_id}));
+    }
+  }
+  Ok(counts)
+}
+
+/// §23 steps 2-4: an existing bd issue matches the key. Skip on an exact
+/// content match, fail `BdKeyCollision` on differing content, and fail
+/// `BdExistingIssueAmbiguous` when multiple issues share the key.
+fn bd_existing_branch(
+  ctx: &mut EmitCtx<'_>,
+  state_str: &str,
+  bundle: &BeadBundle,
+  matches: &[(String, String)],
+) -> Result<EmitCounts, CliFailure> {
+  if matches.len() > 1 {
+    return Err(failure(
+      "beads emit",
+      ctx.id,
+      10,
+      "BdExistingIssueAmbiguous",
+      &format!(
+        "bd has {} issues carrying Clarity-Bead-Key {}",
+        matches.len(),
+        bundle.local_bead_id
+      ),
+    ));
+  }
+  let (bd_id, content_hash) = &matches[0];
+  if content_hash != &bundle.content_hash {
+    return Err(failure(
+      "beads emit",
+      ctx.id,
+      10,
+      "BdKeyCollision",
+      &format!(
+        "bd issue {bd_id} carries Clarity-Bead-Key {} with different content",
+        bundle.local_bead_id
+      ),
+    ));
+  }
+  ctx.append(
+    "BdBeadSkippedExisting",
+    state_str,
+    json!({
+      "kind": "bd_bead",
+      "bd_id": bd_id,
+      "local_bead_id": bundle.local_bead_id,
+      "content_hash": content_hash,
+      "scan_evidence": "bd list --desc-contains key; metadata content_hash match",
+    }),
+  )?;
+  Ok(EmitCounts {
+    created: Vec::new(),
+    skipped: vec![json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id})],
+    failed: Vec::new(),
+  })
+}
+
+/// Build the §8A.2 terminal event and the §518 output payload.
+fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) -> Value {
+  let partial = !counts.failed.is_empty();
+  let terminal_type = if partial { "BdEmitPartial" } else { "BdEmitCompleted" };
+  let terminal_payload = if partial {
+    json!({
+      "kind": "bd_emit",
+      "created": counts.created.len(),
+      "skipped": counts.skipped.len(),
+      "failed": counts.failed.len(),
+      "pending_local_bead_ids": counts.failed.iter().filter_map(|f| f.get("local_bead_id").and_then(Value::as_str)).collect::<Vec<_>>(),
+    })
+  } else {
+    json!({
+      "kind": "bd_emit",
+      "created": counts.created.len(),
+      "skipped": counts.skipped.len(),
+      "failed": 0,
+    })
+  };
+  let _ = ctx.append(terminal_type, state_str, terminal_payload);
+  json!({
+    "draft": false,
+    "created": counts.created.len(),
+    "skipped": counts.skipped.len(),
+    "failed": counts.failed.len(),
+    "mappings": counts.created,
+    "skipped_mappings": counts.skipped,
+    "failed_mappings": counts.failed,
+    "partial": partial,
+  })
+}
+
+/// `clarity beads emit <session_id> --privacy-consent` (§23): emit the locally
+/// validated, redacted enhanced bead to `bd` only after explicit privacy
+/// consent. Idempotent per §23: scan bd by `Clarity-Bead-Key`, skip a
+/// content-matching existing issue, fail `BdKeyCollision` on a differing-content
+/// match, and record `BdEmitPartial` when emission is incomplete so a retry
+/// emits only the missing beads.
+pub fn emit(id: &str, consent: bool) -> Output {
+  const EMIT: &str = "beads emit";
+  let all = complete_answers(EMIT, id)?;
+  let events = without_compile_artifacts(&all);
+  let mut out = summary(EMIT, id, &events)?;
+  let state_str = emit_consent_gate(id, &all, consent)?;
+  let bundle = build_bead_bundle(id, &events)?;
+  let store = super::open_store(EMIT, Some(id.to_string()))?;
+  store
+    .acquire_session_lock(id, std::process::id())
+    .map_err(|e| super::super::write_failure(EMIT, id, &e))?;
+  let mut ctx = EmitCtx {
+    store: &store,
+    id,
+    seq: super::next_seq(&all)?,
+  };
+  // §1856: PrivacyConsentRecorded precedes BdEmitStarted.
+  let consent_event = ctx.append(
+    "PrivacyConsentRecorded",
+    state_str,
+    json!({"kind": "privacy", "consent_kind": "bd_privacy", "granted": true}),
+  )?;
+  ctx.append(
+    "BdEmitStarted",
+    state_str,
+    json!({"kind": "bd_emit", "local_bead_id": bundle.local_bead_id}),
+  )?;
+  // §23 steps 1-4: scan by key, then create, skip, or fail.
+  let matches = scan_bd_by_key(id, &bundle.local_bead_id)?;
+  let counts = if matches.is_empty() {
+    bd_create_branch(&mut ctx, state_str, &bundle, &consent_event.event_id)?
+  } else {
+    bd_existing_branch(&mut ctx, state_str, &bundle, &matches)?
+  };
+  let mut data = emit_terminal(&mut ctx, state_str, &counts);
+  let _ = store.release_session_lock(id);
+  if let Some(m) = data.as_object_mut() {
+    m.insert("local_bead_id".into(), json!(bundle.local_bead_id));
+    m.insert("content_hash".into(), json!(bundle.content_hash));
+  }
+  out.state = Some(state_str);
+  out.data = data;
+  out.human = if !counts.failed.is_empty() {
+    format!(
+      "Partial bd emission: {} created, {} skipped, {} failed. Retry to emit only the missing beads.",
+      counts.created.len(),
+      counts.skipped.len(),
+      counts.failed.len()
+    )
+  } else if !counts.skipped.is_empty() {
+    format!(
+      "bd issue already present (content match); skipped create. local_bead_id {}",
+      bundle.local_bead_id
+    )
+  } else {
+    format!("Created bd issue for local_bead_id {}", bundle.local_bead_id)
+  };
   Ok(out)
 }
 
