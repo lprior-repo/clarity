@@ -905,7 +905,7 @@ fn cmd_done(
     json!({}),
   ));
   seq += 1;
-  emit_terminal_chain(&mut d, ctx, current, &mut seq, input);
+  emit_terminal_chain(&mut d, ctx, current, &mut seq, input, prefix);
 
   // §8A.4: SpecComplete only when artifacts are compiled/validated AND the
   // combined prefix carries full readiness (gates + reviewers + artifacts + beads).
@@ -933,12 +933,14 @@ fn cmd_done(
 /// Emit six named reviewer passes (each with §14A.3 confidence), one
 /// `GatePassed` per required gate id with its proving evidence, and the
 /// artifact/bead terminal chain onto `d.post_effect_events`, advancing `seq`.
+#[allow(clippy::too_many_arguments)] // §14A.3 terminal chain needs state, ctx, seq, input, and committed prefix together.
 fn emit_terminal_chain(
   d: &mut ReducerDecision,
   ctx: &BuildCtx,
   current: SessionState,
   seq: &mut u64,
   input: &ValidatedInput,
+  prefix: &[EventEnvelope],
 ) {
   // §14A.3: six distinct named reviewers, confidence derived from the gate each
   // owns; readiness only accepts passes at or above the 0.75 floor.
@@ -950,7 +952,7 @@ fn emit_terminal_chain(
       current,
       json!({
         "reviewer": reviewer,
-        "confidence": input.reviewer_confidence(reviewer),
+        "confidence": input.reviewer_confidence(reviewer, prefix),
         "gate_id": gate_id,
       }),
     ));
