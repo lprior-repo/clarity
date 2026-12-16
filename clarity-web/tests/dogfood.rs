@@ -217,9 +217,22 @@ async fn verify_gates(db: &Workspace<'_>, sid: &str) -> Result<Value> {
     .is_some_and(|s| s >= 0.75));
   assert_eq!(array(&report, "/data/assessment/risks")?.len(), 3);
   assert!(!report.to_string().contains("conflicting answers"));
-  assert_eq!(
-    db.ok(&["interview", "status", sid]).await?["data"]["gates"],
-    report["data"]["gates"]
+  let status = db.ok(&["interview", "status", sid]).await?;
+  assert_eq!(status["data"]["gates"], report["data"]["gates"]);
+  let vorp = &status["data"]["assessment"]["vorp"];
+  let justification = vorp["justification"]
+    .as_str()
+    .context("interview status must expose vorp.justification")?;
+  assert!(
+    justification.contains("simultaneous submissions"),
+    "vorp.justification must carry the VORP answer evidence: {justification}"
+  );
+  let comparison = vorp["replacement_comparison"]
+    .as_str()
+    .context("interview status must expose vorp.replacement_comparison")?;
+  assert!(
+    comparison.contains("Private example for planning"),
+    "vorp.replacement_comparison must carry the straw man workaround evidence: {comparison}"
   );
   let draft = db.ok(&["spec", "compile", sid]).await?;
   assert_ne!(draft["state"], "SpecComplete");

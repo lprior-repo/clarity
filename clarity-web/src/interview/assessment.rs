@@ -79,12 +79,15 @@ fn vorp(text: &str) -> Option<VorpScore> {
   if parts.next().is_some() || [v, o, r, p].contains(&"") {
     return None;
   }
-  Some(VorpScore::new(
-    score(v, validate_v_dimension),
-    score(o, validate_o_dimension),
-    score(r, validate_r_dimension),
-    score(p, validate_p_dimension),
-  ))
+  Some(
+    VorpScore::new(
+      score(v, validate_v_dimension),
+      score(o, validate_o_dimension),
+      score(r, validate_r_dimension),
+      score(p, validate_p_dimension),
+    )
+    .with_justification(text.trim().to_string()),
+  )
 }
 
 pub fn validate(index: usize, text: &str) -> Result<(), &'static str> {
@@ -117,9 +120,16 @@ impl Assessment {
         .and_then(|e| e.payload.get("answer"))
         .and_then(serde_json::Value::as_str)
     };
+    // Event index 5 holds the Straw Man Validation answer; the workarounds users
+    // already rely on are the de facto replacement this solution competes with.
+    let replacement = answer(5)
+      .map(|workaround| format!("Current workarounds users rely on instead: {workaround}"));
     Self {
       risks: answer(3).and_then(risks),
-      vorp: answer(7).and_then(vorp),
+      vorp: answer(7).and_then(vorp).map(|score| match replacement {
+        Some(comparison) => score.with_replacement(comparison),
+        None => score,
+      }),
       method: "Text heuristics only. Null indicates missing or unstructured evidence.",
     }
   }
@@ -135,6 +145,7 @@ impl Assessment {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
   use super::*;
 
@@ -210,6 +221,57 @@ mod tests {
     ));
     assert!(!result.vorp_pass());
     assert!(!result.risks_pass());
+  }
+
+  #[test]
+  fn status_vorp_carries_justification_and_replacement_evidence() {
+    let answer_event = |seq: u64, text: &str| EventEnvelope {
+      session_id: "session".to_string(),
+      seq,
+      event_id: format!("event-{seq}"),
+      event_type: "AnswerRecorded".to_string(),
+      payload: serde_json::json!({"answer": text}),
+      created_at: String::new(),
+      idempotency_key: String::new(),
+      schema_version: "1.0.0".to_string(),
+      actor: "test".to_string(),
+      prev_event_hash: None,
+      event_hash: None,
+    };
+    let mut events = vec![EventEnvelope {
+      session_id: "session".to_string(),
+      seq: 0,
+      event_id: "event-start".to_string(),
+      event_type: "InterviewStarted".to_string(),
+      payload: serde_json::json!({"profile": "test"}),
+      created_at: String::new(),
+      idempotency_key: String::new(),
+      schema_version: "1.0.0".to_string(),
+      actor: "test".to_string(),
+      prev_event_hash: None,
+      event_hash: None,
+    }];
+    for seq in 1..=7u64 {
+      events.push(answer_event(seq, &format!("answer for question {seq}")));
+    }
+    // Question index 4 (Straw Man) is event index 5; question index 6 (VORP) is event index 7.
+    events[5].payload["answer"] = serde_json::json!("Operators export JSON by hand today");
+    events[7].payload["answer"] = serde_json::json!(
+      "Saves 2 hours daily | visible immediately | reproduced with 2 terminals | buildable with existing checks"
+    );
+
+    let assessment = Assessment::from_events(&events);
+    let vorp = assessment
+      .vorp
+      .expect("structured VORP answer must produce a score");
+    assert_eq!(
+      vorp.justification,
+      "Saves 2 hours daily | visible immediately | reproduced with 2 terminals | buildable with existing checks"
+    );
+    assert_eq!(
+      vorp.replacement_comparison,
+      "Current workarounds users rely on instead: Operators export JSON by hand today"
+    );
   }
 
   #[test]
