@@ -342,7 +342,7 @@ Advancement to `proof-to-implementation` bridge is **blocked** until F1 (remove 
   $ verus proofs/lattice_quality_verus.rs
   verification results:: 15 verified, 0 errors
   ```
-- **F2 (spec/production disconnect):** `proofs/lattice-quality-trusted-base.jsonl` row TB-LQ-1 now documents that `spec_calculate_quality(answers_len, overall)` is a *deliberate simplification* of production `calculate_quality(answers, ears, inversion)` (quality.rs:223-251), not a faithful mirror. The OB-LQ-P-* proptest lane exercises production `calculate_quality` end-to-end on arb dimension inputs, covering the computed-overall path the spec lane cannot prove.
+- **F2 (spec/production disconnect):** `proofs/lattice_quality-trusted-base.jsonl` row TB-LQ-8 now documents that `spec_calculate_quality(answers_len, overall)` is a *deliberate simplification* of production `calculate_quality(answers, ears, inversion)` (quality.rs:223-251), not a faithful mirror. The OB-LQ-P-* proptest lane exercises production `calculate_quality` end-to-end on arb dimension inputs, covering the computed-overall path the spec lane cannot prove.
 - **F3 (no upstream ratification):** contract ratified — `clarity-web/src/lattice/quality_contract.md` (cl-m9o) exists and all 48 rows of `lattice_quality-obligations.planned.jsonl` carry `contract_ref` pointing to it. OB-LQ-* IDs retained as the module-local formal ID convention.
 
 **Artifacts completed:** `lattice_quality-plan-findings.jsonl` (3 findings resolved), `lattice_quality-verifier-lane-review.jsonl` (2 reviewer dispositions), 48 lane decisions appended to `verifier-lane-decisions.jsonl`, TB-LQ-1 added to trusted-base.
