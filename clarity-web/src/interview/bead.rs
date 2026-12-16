@@ -392,7 +392,8 @@ pub fn generate(id: &str) -> Output {
   // can keep the terminal `SpecComplete` state when `beads generate` runs after
   // `spec compile`. Without this, the empty default gate set fails readiness and
   // the trailing `EnhancedBeadsValidated` event regresses the state head.
-  let bead_gates = super::canonical_gate_results(&events);
+  let bead_gates =
+    super::canonical_gate_results(&events, &super::ArtifactGates::from_committed(&all));
   let bead_input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
     artifacts_validated: true,

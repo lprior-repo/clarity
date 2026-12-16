@@ -1265,16 +1265,69 @@ fn draft_gates<'a>(
   gates
 }
 
+/// Outcome of one artifact-validation gate (§14A.7): pass/fail plus the committed
+/// validation events that prove it.
+#[derive(Debug, Clone, Default)]
+struct ArtifactGate {
+  passed: bool,
+  evidence_event_ids: Vec<String>,
+}
+
+impl ArtifactGate {
+  /// Pass when the committed log carries a `validated: true` event of this type —
+  /// the same readiness shape §8A.3 checks.
+  fn committed(all: &[EventEnvelope], event_type: &str) -> Self {
+    let evidence_event_ids: Vec<String> = all
+      .iter()
+      .filter(|e| {
+        e.event_type == event_type
+          && e.payload.get("validated").and_then(Value::as_bool) == Some(true)
+      })
+      .map(|e| e.event_id.clone())
+      .collect();
+    Self {
+      passed: !evidence_event_ids.is_empty(),
+      evidence_event_ids,
+    }
+  }
+}
+
+/// Artifact-validation gate outcomes for the §15 `cue-spec` and `enhanced-bead`
+/// gates. Interview answers cannot establish these, so callers supply them: from
+/// the committed log, or from a `cue vet` they just ran.
+#[derive(Debug, Clone, Default)]
+struct ArtifactGates {
+  /// `cue vet` of the compiled KIRK and CUE spec artifacts (§26.9).
+  cue_spec: ArtifactGate,
+  /// `cue vet` of the generated enhanced beads (§26.10).
+  enhanced_bead: ArtifactGate,
+}
+
+impl ArtifactGates {
+  fn from_committed(all: &[EventEnvelope]) -> Self {
+    Self {
+      cue_spec: ArtifactGate::committed(all, "CueSpecValidated"),
+      enhanced_bead: ArtifactGate::committed(all, "EnhancedBeadsValidated"),
+    }
+  }
+}
+
 /// Map the draft gate results onto the six canonical §26.2–7 gate ids and ensure
 /// every required gate is present — `interview-coverage` is the draft name for
 /// `required-fields`, and `antithesis`/`vorp` fail explicitly when no score was
 /// parsed — so the reducer's readiness consumes complete per-gate evidence rather
-/// than a single aggregate boolean.
-fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer::GateResult> {
+/// than a single aggregate boolean. The §15 artifact gates `cue-spec` and
+/// `enhanced-bead` follow them. They sit outside `REQUIRED_GATES`, so readiness
+/// enforces them through the artifact branch (`artifacts_validated`,
+/// `EnhancedBeadsValidated`) instead of as required gate ids.
+fn canonical_gate_results(
+  events: &[EventEnvelope],
+  artifacts: &ArtifactGates,
+) -> Vec<clarity_web::reducer::GateResult> {
   let scores = Assessment::from_events(events);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context("canonical", events)));
   let draft = draft_gates(events, &scores, &evidence);
-  clarity_web::reducer::REQUIRED_GATES
+  let mut results: Vec<clarity_web::reducer::GateResult> = clarity_web::reducer::REQUIRED_GATES
     .iter()
     .map(|gid| {
       // `required-fields` and `kirk16` are both satisfied by a complete answer
@@ -1299,7 +1352,18 @@ fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer:
           .unwrap_or_default(),
       }
     })
-    .collect()
+    .collect();
+  results.push(artifact_gate_result("cue-spec", &artifacts.cue_spec));
+  results.push(artifact_gate_result("enhanced-bead", &artifacts.enhanced_bead));
+  results
+}
+
+fn artifact_gate_result(gate_id: &str, gate: &ArtifactGate) -> clarity_web::reducer::GateResult {
+  clarity_web::reducer::GateResult {
+    gate_id: gate_id.to_string(),
+    passed: gate.passed,
+    evidence_event_ids: gate.evidence_event_ids.clone(),
+  }
 }
 
 fn pme_extraction_context(
@@ -1792,7 +1856,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
   // terminal/degraded state); the reducer owns state derivation.
   let gates_input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
-    gates: canonical_gate_results(&events),
+    gates: canonical_gate_results(&events, &ArtifactGates::from_committed(&all)),
     ..clarity_web::reducer::ValidatedInput::default()
   };
   let gates_state = reducer_gate(
@@ -1872,7 +1936,15 @@ fn compile_reducer_gate(
   artifacts: &CompiledArtifacts<'_>,
 ) -> Result<clarity_web::reducer::SessionState, CliFailure> {
   let events = without_compile_artifacts(all);
-  let gate_results = canonical_gate_results(&events);
+  let artifact_gates = ArtifactGates {
+    // This compile's own `cue vet` result; the committed log only holds earlier runs.
+    cue_spec: ArtifactGate {
+      passed: artifacts.validated,
+      evidence_event_ids: Vec::new(),
+    },
+    enhanced_bead: ArtifactGate::committed(all, "EnhancedBeadsValidated"),
+  };
+  let gate_results = canonical_gate_results(&events, &artifact_gates);
   // Derive the entry state from the FULL committed log (§8A.1/§8A.2): a session
   // already at a terminal state must not re-run `/done` and re-fabricate a second
   // terminal chain. `spec compile` from SpecComplete is the idempotent re-compile
@@ -2558,12 +2630,12 @@ mod tests {
       .iter()
       .find(|g| g.gate_id == gate_id)
       .cloned()
-      .expect("gate present in REQUIRED_GATES")
+      .expect("gate present in canonical gate results")
   }
 
   #[test]
   fn pme_gate_passes_on_complete_evidence() {
-    let results = canonical_gate_results(&complete_pme_answers());
+    let results = canonical_gate_results(&complete_pme_answers(), &ArtifactGates::default());
     let pme = gate_by_id(&results, "pme");
     assert!(
       pme.passed,
@@ -2588,11 +2660,73 @@ mod tests {
         )
       })
       .collect();
-    let results = canonical_gate_results(&answers);
+    let results = canonical_gate_results(&answers, &ArtifactGates::default());
     assert!(
       !gate_by_id(&results, "pme").passed,
       "pme gate must fail closed when PME evidence is invalid"
     );
+  }
+
+  #[test]
+  fn artifact_gates_surface_alongside_required_gates() {
+    let results = canonical_gate_results(&complete_pme_answers(), &ArtifactGates::default());
+    for gid in clarity_web::reducer::REQUIRED_GATES {
+      assert!(
+        results.iter().any(|g| g.gate_id == gid),
+        "required gate {gid} must stay in canonical results"
+      );
+    }
+    // Nothing validated: both artifact gates surface and fail closed.
+    assert!(!gate_by_id(&results, "cue-spec").passed);
+    assert!(!gate_by_id(&results, "enhanced-bead").passed);
+
+    let validated = ArtifactGates {
+      cue_spec: ArtifactGate {
+        passed: true,
+        evidence_event_ids: vec!["cue-validated-ev".to_string()],
+      },
+      ..ArtifactGates::default()
+    };
+    let results = canonical_gate_results(&complete_pme_answers(), &validated);
+    let cue = gate_by_id(&results, "cue-spec");
+    assert!(cue.passed, "cue-spec passes when its validation passed");
+    assert_eq!(cue.evidence_event_ids, vec!["cue-validated-ev".to_string()]);
+  }
+
+  fn validation_event(seq: u64, event_type: &str, validated: bool) -> EventEnvelope {
+    EventEnvelope {
+      session_id: "sid".to_string(),
+      seq,
+      event_id: format!("validation-ev-{seq}"),
+      event_type: event_type.to_string(),
+      payload: json!({ "validated": validated }),
+      created_at: "2026-01-01T00:00:00Z".to_string(),
+      idempotency_key: format!("validation-key-{seq}"),
+      schema_version: "1".to_string(),
+      actor: "System".to_string(),
+      prev_event_hash: None,
+      event_hash: None,
+    }
+  }
+
+  #[test]
+  fn enhanced_bead_gate_passes_only_on_validated_event() {
+    let unvalidated = validation_event(1, "EnhancedBeadsValidated", false);
+    let validated = validation_event(2, "EnhancedBeadsValidated", true);
+
+    let results = canonical_gate_results(
+      &complete_pme_answers(),
+      &ArtifactGates::from_committed(std::slice::from_ref(&unvalidated)),
+    );
+    assert!(!gate_by_id(&results, "enhanced-bead").passed);
+
+    let results = canonical_gate_results(
+      &complete_pme_answers(),
+      &ArtifactGates::from_committed(std::slice::from_ref(&validated)),
+    );
+    let gate = gate_by_id(&results, "enhanced-bead");
+    assert!(gate.passed, "enhanced-bead passes on a validated event");
+    assert_eq!(gate.evidence_event_ids, vec![validated.event_id.clone()]);
   }
 
   #[test]
