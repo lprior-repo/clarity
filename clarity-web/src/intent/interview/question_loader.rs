@@ -1,7 +1,9 @@
 //! Question Loader
 //!
-//! Loads interview questions from CUE files at runtime.
-//! Supports custom questions from .intent/custom-questions.cue
+//! Loads interview questions from CUE files in the repository-root
+//! `schemas/` directory. Both the built-in question bank and the custom
+//! question overrides are resolved against the workspace root, so loading
+//! does not depend on the process working directory.
 //!
 //! Ported from intent-cli/src/intent/question_loader.gleam
 
@@ -12,6 +14,8 @@
 #![warn(clippy::nursery)]
 #![forbid(unsafe_code)]
 
+use std::path::{Path, PathBuf};
+
 use thiserror::Error;
 
 use super::types::{Perspective, Question, QuestionCategory, QuestionPriority};
@@ -19,8 +23,35 @@ use crate::intent::interview::question_types::{
   QuestionCategoryType, QuestionPerspective, QuestionPriorityType,
 };
 
-/// Default path for custom questions
-const CUSTOM_QUESTIONS_PATH: &str = ".intent/custom-questions.cue";
+/// Workspace-root-relative path to the built-in question bank schema.
+const QUESTIONS_SCHEMA_PATH: &str = "schemas/questions.cue";
+
+/// Workspace-root-relative path to the custom question overrides schema.
+const CUSTOM_QUESTIONS_SCHEMA_PATH: &str = "schemas/custom-questions.cue";
+
+/// Resolve a workspace-root-relative path (e.g. `schemas/questions.cue`)
+/// against the workspace root.
+///
+/// The workspace root is derived from `CARGO_MANIFEST_DIR` (the directory of
+/// the `clarity-web` crate) at compile time, so resolution is deterministic
+/// and independent of the process working directory.
+///
+/// # Examples
+///
+/// ```
+/// use clarity_web::intent::interview::question_loader::resolve_schema_path;
+///
+/// let path = resolve_schema_path("schemas/questions.cue");
+/// assert!(path.ends_with("schemas/questions.cue"));
+/// ```
+#[must_use]
+pub fn resolve_schema_path(relative: &str) -> PathBuf {
+  let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+  let workspace_root = manifest_dir
+    .parent()
+    .map_or_else(|| manifest_dir.to_path_buf(), Path::to_path_buf);
+  workspace_root.join(relative)
+}
 
 /// Errors for question loading
 #[derive(Debug, Clone, Error)]
@@ -119,10 +150,11 @@ pub fn load_questions(path: &str) -> Result<QuestionsDatabase, QuestionLoadError
 /// Returns `QuestionLoadError` if questions cannot be loaded.
 pub fn load_default_questions() -> Result<QuestionsDatabase, QuestionLoadError> {
   // Load built-in questions first
-  let db = load_questions("schema/questions.cue")?;
+  let db = load_questions(&resolve_schema_path(QUESTIONS_SCHEMA_PATH).to_string_lossy())?;
 
   // Try to load custom questions and merge them
-  match load_custom_questions(CUSTOM_QUESTIONS_PATH) {
+  match load_custom_questions(&resolve_schema_path(CUSTOM_QUESTIONS_SCHEMA_PATH).to_string_lossy())
+  {
     Ok(custom) => Ok(merge_custom_questions(&db, &custom)),
     Err(_) => Ok(db), // No custom questions or error loading - use defaults
   }
@@ -260,7 +292,7 @@ fn parse_question(value: &serde_json::Value) -> Result<Question, QuestionLoadErr
     context,
     example,
     expected_type: get_optional_string_field(obj, "expected_type")
-      .map_or_else(|| "text".to_string(), |v| v),
+      .unwrap_or_else(|| "text".to_string()),
     extract_into: get_optional_string_list(obj, "extract_into").unwrap_or_default(),
     depends_on: get_optional_string_list(obj, "depends_on").unwrap_or_default(),
     blocks: get_optional_string_list(obj, "blocks").unwrap_or_default(),
@@ -691,5 +723,37 @@ mod tests {
     let db = QuestionsDatabase::default();
     assert!(db.api.round_1.is_empty());
     assert!(db.common.round_3.is_empty());
+  }
+
+  #[test]
+  fn test_resolve_schema_path_questions_cue_exists() {
+    let path = resolve_schema_path(QUESTIONS_SCHEMA_PATH);
+    assert!(path.ends_with("schemas/questions.cue"));
+    assert!(
+      path.is_file(),
+      "questions schema not found at {}",
+      path.display()
+    );
+  }
+
+  #[test]
+  fn test_resolve_schema_path_custom_questions_cue_exists() {
+    let path = resolve_schema_path(CUSTOM_QUESTIONS_SCHEMA_PATH);
+    assert!(path.ends_with("schemas/custom-questions.cue"));
+    assert!(
+      path.is_file(),
+      "custom questions schema not found at {}",
+      path.display()
+    );
+  }
+
+  #[test]
+  fn test_resolve_schema_path_is_absolute_and_under_schemas_dir() {
+    // Absolute resolution must not depend on the process working directory:
+    // a cwd-relative resolution would land under clarity-web/, which has no
+    // schemas/ directory, and the file-existence tests above would fail.
+    let path = resolve_schema_path(QUESTIONS_SCHEMA_PATH);
+    assert!(path.is_absolute());
+    assert!(path.parent().is_some_and(|dir| dir.ends_with("schemas")));
   }
 }
