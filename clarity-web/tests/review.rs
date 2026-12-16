@@ -62,7 +62,14 @@ impl Interview {
     let bundle = root.path().join("saved plan");
     let source = root.path().join("review.json");
     let mut answers = tempfile::tempfile()?;
-    for _ in 0..14 {
+    for _ in 0..4 {
+      writeln!(answers, "{PRIVATE}")?;
+    }
+    writeln!(
+      answers,
+      "Users are lazy and abandon the CLI after 2 failed runs because there is no clear error message."
+    )?;
+    for _ in 0..9 {
       writeln!(answers, "{PRIVATE}")?;
     }
     writeln!(answers, "The CLI shall preserve local drafts.")?;

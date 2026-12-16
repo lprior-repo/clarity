@@ -151,6 +151,7 @@ struct CliOutput {
   human: String,
 }
 
+#[derive(Debug)]
 struct CliFailure {
   command: &'static str,
   session_id: Option<String>,

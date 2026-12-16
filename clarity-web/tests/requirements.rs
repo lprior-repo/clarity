@@ -61,6 +61,7 @@ async fn draft(root: &Path) -> Result<Value> {
     .context("missing session ID")?;
   for seq in 1..=17 {
     let answer = match seq {
+      5 => "Users are lazy and abandon the CLI after 2 failed runs because there is no clear error message.",
       9 => "The user starts a terminal.",
       13 => "Disk full. Retry after freeing space.",
       15 => "The service shall require authentication for every request.",

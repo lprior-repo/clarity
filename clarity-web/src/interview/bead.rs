@@ -385,9 +385,25 @@ pub fn generate(id: &str) -> Output {
   // `spec compile` ran first.
   let events = without_compile_artifacts(&all);
   let mut out = summary(CMD, id, &events)?;
-  // §8A.0: gate `beads generate` through the pure reducer. Bead generation is
-  // itself the artifact-producing step, so artifacts are treated as validated;
-  // the reducer rejects only terminal/degraded states.
+  // §23/§26.10: validate the enhanced bead against `schemas/enhanced-bead.cue`
+  // with a real `cue vet` before any bead event is committed (the §8A.3 mirror
+  // of `spec compile`). Fail closed with exit 5 on rejection so an unvalidated
+  // bead never reaches readiness or bd.
+  let bundle = build_bead_bundle(id, &events)?;
+  let bead_validation = super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead");
+  if let Err(detail) = &bead_validation {
+    return Err(failure(
+      CMD,
+      id,
+      5,
+      "SchemaValidationFailed",
+      &format!("enhanced bead failed CUE validation: {detail}"),
+    ));
+  }
+  // §26.10: derive readiness evidence from the real cue vet result.
+  let artifacts_validated = bead_validation.is_ok();
+  // §8A.0: gate `beads generate` through the pure reducer; it rejects only
+  // terminal/degraded states.
   // Carry the canonical per-gate results into the reducer so §8A.4 readiness
   // can keep the terminal `SpecComplete` state when `beads generate` runs after
   // `spec compile`. Without this, the empty default gate set fails readiness and
@@ -395,7 +411,7 @@ pub fn generate(id: &str) -> Output {
   let bead_gates = super::canonical_gate_results(&events);
   let bead_input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
-    artifacts_validated: true,
+    artifacts_validated,
     gates: bead_gates,
     ..clarity_web::reducer::ValidatedInput::default()
   };
@@ -410,7 +426,6 @@ pub fn generate(id: &str) -> Output {
     },
   )?;
   out.state = Some(bead_state.as_str());
-  let bundle = build_bead_bundle(id, &events)?;
   let bead = bundle.bead;
   let redaction_by_class: std::collections::BTreeMap<u8, usize> =
     bundle
@@ -708,6 +723,17 @@ pub fn emit(id: &str, consent: bool) -> Output {
   let mut out = summary(EMIT, id, &events)?;
   let state_str = emit_consent_gate(id, &all, consent)?;
   let bundle = build_bead_bundle(id, &events)?;
+  // §23: emit only locally validated beads. Run the same §8A.3 CUE validation
+  // and fail closed with exit 5 before any bd side effect.
+  if let Err(detail) = super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead") {
+    return Err(failure(
+      EMIT,
+      id,
+      5,
+      "SchemaValidationFailed",
+      &format!("enhanced bead failed CUE validation: {detail}"),
+    ));
+  }
   let store = super::open_store(EMIT, Some(id.to_string()))?;
   store
     .acquire_session_lock(id, std::process::id())
@@ -861,5 +887,37 @@ mod tests {
     assert_eq!(s.unwanted, VALID_ANSWERS[16]);
     assert!(Requirements::parse(&s).is_some(), "EARS answers must parse");
     assert!(payload(&s, &["event-15"]).is_some(), "payload must build");
+  }
+
+  /// §23/§26.10: the enhanced bead produced from valid answers must pass the
+  /// real `cue vet` against `#DraftBead`, which is what `generate` now relies on
+  /// to derive `artifacts_validated` instead of hardcoding it.
+  #[test]
+  fn generated_bead_passes_draft_bead_cue_validation() {
+    // Production session ids are `clarity-{uuid}` (interview start), which is
+    // the shape `#DraftBead`'s id pattern requires.
+    let events = envelopes(&VALID_ANSWERS);
+    let bundle =
+      build_bead_bundle("clarity-550e8400-e29b-41d4-a716-446655440000", &events)
+        .expect("bundle must build");
+    super::super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead")
+      .expect("generated bead must validate against schemas/enhanced-bead.cue");
+  }
+
+  /// §23 fail-closed: a bead whose id violates the schema pattern must be
+  /// rejected by the real `cue vet`, which is the rejection path `generate`
+  /// surfaces as exit 5 `SchemaValidationFailed`.
+  #[test]
+  fn malformed_bead_is_rejected_by_cue_validation() {
+    let events = envelopes(&VALID_ANSWERS);
+    let mut bundle = build_bead_bundle("session-a", &events).expect("bundle must build");
+    // Replace the schema-valid id with one that breaks the id pattern.
+    bundle
+      .bead
+      .as_object_mut()
+      .expect("bead must be a JSON object")
+      .insert("id".into(), json!("NotAValidClarityId"));
+    super::super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead")
+      .expect_err("a malformed bead id must fail CUE validation");
   }
 }
