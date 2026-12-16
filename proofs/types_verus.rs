@@ -320,6 +320,24 @@ proof fn lemma_confidence_to_index_codomain()
     assert(confidence_to_index(ConfidenceSpec::Uncertain) == 2);
 }
 
+/// PO-V14 boundary pin: the three Confidence serde names are pairwise distinct.
+/// A collision would silently corrupt serde round-trips (two variants mapping
+/// to one JSON tag). Non-vacuous: distinct literals "high"/"inferred"/"uncertain".
+proof fn lemma_serde_names_distinct()
+    ensures
+        confidence_serde_name(ConfidenceSpec::High) != confidence_serde_name(ConfidenceSpec::Inferred),
+        confidence_serde_name(ConfidenceSpec::Inferred) != confidence_serde_name(ConfidenceSpec::Uncertain),
+        confidence_serde_name(ConfidenceSpec::High) != confidence_serde_name(ConfidenceSpec::Uncertain),
+        confidence_to_index(ConfidenceSpec::High) != confidence_to_index(ConfidenceSpec::Inferred),
+        confidence_to_index(ConfidenceSpec::Inferred) != confidence_to_index(ConfidenceSpec::Uncertain),
+{
+    assert(confidence_serde_name(ConfidenceSpec::High) != confidence_serde_name(ConfidenceSpec::Inferred));
+    assert(confidence_serde_name(ConfidenceSpec::Inferred) != confidence_serde_name(ConfidenceSpec::Uncertain));
+    assert(confidence_serde_name(ConfidenceSpec::High) != confidence_serde_name(ConfidenceSpec::Uncertain));
+    assert(confidence_to_index(ConfidenceSpec::High) != confidence_to_index(ConfidenceSpec::Inferred));
+    assert(confidence_to_index(ConfidenceSpec::Inferred) != confidence_to_index(ConfidenceSpec::Uncertain));
+}
+
 } // verus!
 
 // ===========================================================================

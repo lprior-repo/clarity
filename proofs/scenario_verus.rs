@@ -249,6 +249,19 @@ impl HolePunchingResults {
     /// Note: body stores Some(explanation) verbatim. The actual normalize_explanation
     /// semantics (whitespace → None) is verified in proptest lane.
     pub fn address(self, hole_type: HoleType, explanation: String) -> (r: HolePunchingResults)
+        ensures
+            r.discovery_hole =~= match hole_type {
+                HoleType::DiscoveryHole => Some(explanation),
+                _ => self.discovery_hole,
+            },
+            r.edge_case_hole =~= match hole_type {
+                HoleType::EdgeCaseHole => Some(explanation),
+                _ => self.edge_case_hole,
+            },
+            r.motivation_dropoff =~= match hole_type {
+                HoleType::MotivationDropOff => Some(explanation),
+                _ => self.motivation_dropoff,
+            },
     {
         match hole_type {
             HoleType::DiscoveryHole => HolePunchingResults {
@@ -362,6 +375,63 @@ pub proof fn lemma_address_right_most_wins(
 /// For any r, ht, e: r.address(ht, e).address(ht, e) == r.address(ht, e).
 /// Verified in proptest lane (PO-SC-P-06).
 pub proof fn lemma_address_idempotent(r: HolePunchingResults, ht: HoleType, e: String) {}
+
+/// PO-SC-V-26 boundary pin: default results (all holes None) have
+/// spec_addressed_count == 0. Non-vacuous: closed spec over concrete None
+/// fields evaluates to 0+0+0.
+pub fn lemma_addressed_count_zero_boundary() -> (r: ())
+    ensures
+        spec_addressed_count(HolePunchingResults {
+            discovery_hole: None::<String>,
+            edge_case_hole: None::<String>,
+            motivation_dropoff: None::<String>,
+        }) == 0nat,
+{
+    let r = HolePunchingResults::new();
+    proof {
+        assert(r.discovery_hole =~= None::<String>);
+        assert(r.edge_case_hole =~= None::<String>);
+        assert(r.motivation_dropoff =~= None::<String>);
+        assert(spec_addressed_count(r) == 0nat);
+    }
+}
+
+/// PO-SC-V-27 boundary pin: fully-addressed results (all three Some) have
+/// spec_addressed_count == 3. Non-vacuous: closed spec evaluates 1+1+1.
+pub proof fn lemma_addressed_count_full_boundary(d: String, e: String, m: String)
+    ensures
+        spec_addressed_count(HolePunchingResults {
+            discovery_hole: Some(d),
+            edge_case_hole: Some(e),
+            motivation_dropoff: Some(m),
+        }) == 3nat,
+{
+    let r = HolePunchingResults {
+        discovery_hole: Some(d),
+        edge_case_hole: Some(e),
+        motivation_dropoff: Some(m),
+    };
+    assert(spec_addressed_count(r) == 3nat);
+}
+
+/// PO-SC-V-28 boundary pin: addressing exactly one axis yields count 1.
+/// Non-vacuous: address() sets one field to Some, leaves the others None.
+pub fn lemma_address_single_axis_count(e: String) -> (r: ())
+    ensures
+        spec_addressed_count(HolePunchingResults {
+            discovery_hole: Some(e),
+            edge_case_hole: None::<String>,
+            motivation_dropoff: None::<String>,
+        }) == 1nat,
+{
+    let r = HolePunchingResults::new().address(HoleType::DiscoveryHole, e);
+    proof {
+        assert(r.discovery_hole.is_some());
+        assert(r.edge_case_hole.is_none());
+        assert(r.motivation_dropoff.is_none());
+        assert(spec_addressed_count(r) == 1nat);
+    }
+}
 // =============================================================================
 // §6  ScenarioField — PO-SC-V-21, V-22, V-23, V-24, V-25
 // =============================================================================
