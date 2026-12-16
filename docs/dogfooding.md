@@ -23,13 +23,16 @@ All profiles currently share the same 17 prompts. A profile labels the draft. It
 | 5 | Schema or artifact validation failure (`SchemaValidationFailed`, `ArtifactGenerationIncomplete`) |
 | 6 | Lock/concurrency failure: database already open (`DatabaseAlreadyOpen`), session lock held, mismatched or expired |
 | 7 | Storage/projection failure: session not found (`SessionNotFound`), Fjall commit failed (`FjallCommitFailed`), idempotency-key collision (`IdempotencyKeyCollision`), storage corruption detected (`StorageCorruptionDetected`), unknown commit outcome (`CommitOutcomeUnknown`), projection out of sync (`ProjectionOutOfSync`), or CUE review setup failure (`ReviewUnavailable`) |
+| 8 | AI/provider failure: provider unavailable or an invalid AI response after retries. The current CLI drives the local deterministic `clarity-local` provider, so this code is reserved for real provider integrations |
 | 9 | Privacy/security failure: raw export or `beads emit` without a recorded consent event (`RawExportRequiresExplicitConsent`) |
 | 10 | `bd` emission failure: key collision (`BdKeyCollision`) or `bd` unavailable (`BdUnavailable`) |
+| 11 | Recovery/degraded-state block: the session is in `RecoveredDegraded` and cannot complete the command (`RecoveredDegraded`) |
+| 12 | Interview exhausted: the repair budget is depleted and the session reached the terminal `InterviewExhausted` state (`InterviewExhausted`) |
 | 130 | Ctrl-C interrupted the run |
 
 ## During the interview
 
-Each answer is one line of up to 8 KiB. The runner saves it before asking the next question. Enter `/pause` to stop. Find a session ID and continue with the following commands.
+Each answer is one line of up to 64 KiB (spec §6A.5). The runner saves it before asking the next question. Enter `/pause` to stop. Find a session ID and continue with the following commands.
 
 ```sh
 target/debug/clarity-web sessions list

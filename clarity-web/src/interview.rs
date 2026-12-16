@@ -1230,13 +1230,18 @@ fn reducer_gate(
     let err = decision
       .error
       .unwrap_or(clarity_web::reducer::ReducerError::CommandNotAllowedInState);
-    // §6A.2: map the reducer rejection to its stable exit code (not a blanket 3)
-    // and surface the known state per §6A.1.
+    // §6A.2 row 11: a command blocked by the recovery/degraded state exits 11
+    // (RecoveredDegraded cannot complete), not the generic state-rejection 3.
+    let (exit_code, code) = if current == clarity_web::reducer::SessionState::RecoveredDegraded {
+      (11, "RecoveredDegraded")
+    } else {
+      (err.exit_code(), err.as_str())
+    };
     let mut failure = failure(
       call.cmd,
       call.id,
-      err.exit_code(),
-      err.as_str(),
+      exit_code,
+      code,
       &format!(
         "{} rejected in state {}",
         call.command.as_str(),
@@ -1657,4 +1662,34 @@ fn verify_schema_manifest(cmd: &'static str, id: &str) -> Result<(), CliFailure>
     }
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn recovered_degraded_block_exits_11_not_3() {
+    // §6A.2 row 11: a session whose committed log ends in a RecoveredDegraded
+    // event is degraded; a command the reducer blocks in that state exits 11
+    // (recovery/degraded block), not the generic state-rejection 3.
+    let events = vec![session_event(
+      "sid",
+      1,
+      "RecoveredDegraded",
+      "spec compile",
+      "RecoveredDegraded",
+    )];
+    let call = ReducerCall {
+      cmd: "spec compile",
+      id: "sid",
+      command: clarity_web::reducer::Command::SpecCompile,
+      input: clarity_web::reducer::ValidatedInput::default(),
+      artifacts: None,
+    };
+    let err = reducer_gate(&events, &call).unwrap_err();
+    assert_eq!(err.exit_code, 11);
+    assert_eq!(err.error_code, "RecoveredDegraded");
+    assert_eq!(err.state.as_deref(), Some("RecoveredDegraded"));
+  }
 }
