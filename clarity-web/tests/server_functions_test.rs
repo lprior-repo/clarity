@@ -14,10 +14,9 @@
 )]
 // Integration tests for server functions
 //
-// These tests verify that:
-// 1. Server functions are properly registered with Dioxus
-// 2. Type serialization works correctly
-// 3. Rate limiting functions as expected
+// Server functions are plain `pub fn` / `async fn` entry points, registered
+// with no web framework. These tests verify that the server function types
+// survive serde roundtrips.
 
 use serde_json::json;
 

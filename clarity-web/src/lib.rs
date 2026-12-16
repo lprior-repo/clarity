@@ -5,6 +5,29 @@
 // Library crate - public items may not be used internally but are part of the public API
 #![allow(dead_code)]
 
+//! # clarity-web
+//!
+//! Requirements engineering library for the Clarity Planner: spec parsing and
+//! validation, AI-assisted field extraction, quality scoring, and
+//! planning-bead generation.
+//!
+//! ## Modules
+//!
+//! - [`config`] — AI provider configuration loading
+//!   (`~/.config/clarity/ai.toml`)
+//! - [`domain`] — canonical, side-effect-free planning types and error taxonomy
+//! - [`intent`] — spec parsing, interview sessions, execution planning, and
+//!   bead generation
+//! - [`kirk`] — KIRK (Keep Invariants Regular and Known) contract types and
+//!   type registry
+//! - [`lattice`] — requirements pattern recognition (EARS, quality algebra,
+//!   conflicts and gaps)
+//! - [`providers`] — AI extraction provider trait and implementations
+//! - [`server`] — plain server-side AI and planning entry points
+//! - [`storage`] — XDG-compliant paths and event-sourced storage (fjall)
+//! - [`types`] — shared phase and tab definitions, answer types, and prompt
+//!   templates
+
 pub mod config;
 pub mod domain;
 pub mod intent;

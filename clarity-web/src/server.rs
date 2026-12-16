@@ -9,8 +9,9 @@
 
 //! Server functions for the Clarity Planner backend
 //!
-//! These functions run on the server and can be called from the client
-//! using Dioxus fullstack server functions.
+//! These are plain `pub fn` / `async fn` server-side entry points: there is no
+//! web framework, no client RPC layer, and no Dioxus dependency. Callers
+//! invoke them directly.
 //!
 //! ## Architecture
 //!
