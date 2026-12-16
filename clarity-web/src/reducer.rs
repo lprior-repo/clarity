@@ -198,6 +198,9 @@ pub enum ReducerError {
   SchemaValidationFailed,
   InputTooLarge,
   GateScoreBelowThreshold,
+  /// §26.2–7: a gate's evidence cites event ids that are not in the committed
+  /// prefix, so the gate cannot be proven. Fails closed with this variant.
+  GateEvidenceInvalid,
   ReviewerFailed,
   SkipLimitExceeded,
   ArtifactGenerationIncomplete,
@@ -228,6 +231,7 @@ impl ReducerError {
       Self::SchemaValidationFailed => "SchemaValidationFailed",
       Self::InputTooLarge => "InputTooLarge",
       Self::GateScoreBelowThreshold => "GateScoreBelowThreshold",
+      Self::GateEvidenceInvalid => "GateEvidenceInvalid",
       Self::ReviewerFailed => "ReviewerFailed",
       Self::SkipLimitExceeded => "SkipLimitExceeded",
       Self::ArtifactGenerationIncomplete => "ArtifactGenerationIncomplete",
@@ -257,7 +261,10 @@ impl ReducerError {
       | Self::ArtifactGenerationIncomplete
       | Self::ReviewerEvidenceInvalid => 5,
       // §6A.2 row 4 — hard gate failure (gate threshold, reviewer panel, missing evidence).
-      Self::GateScoreBelowThreshold | Self::ReviewerFailed | Self::ReviewerPanelIncomplete => 4,
+      Self::GateScoreBelowThreshold
+      | Self::ReviewerFailed
+      | Self::ReviewerPanelIncomplete
+      | Self::GateEvidenceInvalid => 4,
       // §6A.2 row 6 — lock / concurrency failure.
       Self::SessionLockAlreadyHeld
       | Self::SessionLockOwnerMismatch
@@ -351,6 +358,36 @@ pub struct GateResult {
   pub gate_id: String,
   pub passed: bool,
   pub evidence_event_ids: Vec<String>,
+}
+
+/// §14A.7 gate evidence matrix: a passing gate may only cite evidence the
+/// committed log carries. A dangling citation fails closed as
+/// [`ReducerError::GateEvidenceInvalid`].
+///
+/// Failed gates are not validated here: a failure emits no pass claim, and §12
+/// lets a failing PME gate cite reviewer question section names as its
+/// remediation target instead of event ids.
+///
+/// # Errors
+///
+/// [`ReducerError::GateEvidenceInvalid`] when a passing gate cites an event id
+/// absent from `prefix`.
+pub fn validate_gate_evidence(
+  prefix: &[EventEnvelope],
+  gates: &[GateResult],
+) -> Result<(), ReducerError> {
+  let committed: std::collections::HashSet<&str> =
+    prefix.iter().map(|event| event.event_id.as_str()).collect();
+  for gate in gates.iter().filter(|gate| gate.passed) {
+    if gate
+      .evidence_event_ids
+      .iter()
+      .any(|id| !committed.contains(id.as_str()))
+    {
+      return Err(ReducerError::GateEvidenceInvalid);
+    }
+  }
+  Ok(())
 }
 
 /// Validated command input plus the typed evidence the reducer needs for §8A.3
@@ -915,6 +952,12 @@ fn cmd_done(
     return d;
   }
 
+  // §14A.7: no pass is emitted until every passing gate's citations resolve to
+  // committed events in the prefix; a dangling citation rejects the decision
+  // instead of committing a `GatePassed` the log cannot prove.
+  if let Err(error) = validate_gate_evidence(prefix, &input.gates) {
+    return ReducerDecision::reject(current, error);
+  }
   // All seven hard gates pass (§26.2–7 / §14A.3). Open the reviewer panel and emit
   // the full terminal chain (six named reviewer passes at the confidence floor
   // plus one GatePassed per required gate) from the same evidence, so readiness
@@ -1110,6 +1153,12 @@ fn cmd_gates(
   }
   let mut d = ReducerDecision::accept(current, LockAction::None);
   d.shell_effects.push(ShellEffect::GateCalculation);
+  // §14A.7: gate citations must resolve against the committed prefix before
+  // any `GatePassed`/`GateFailed` evidence event is committed; a passing gate
+  // citing an event absent from the log rejects the command.
+  if let Err(error) = validate_gate_evidence(prefix, &input.gates) {
+    return ReducerDecision::reject(current, error);
+  }
   // §19A.3: one gate event per canonical gate id carrying the id and evidence,
   // not a single anonymous event whose meaning depends on caller flags.
   let base_seq = next_base_seq(prefix);
@@ -1451,7 +1500,11 @@ mod tests {
       .map(|gid| GateResult {
         gate_id: (*gid).to_string(),
         passed: true,
-        evidence_event_ids: vec!["ev-1".to_string()],
+        // Synthetic test gates cite no proving events; §14A.7 validation only
+        // fires on citations that dangle, and an empty citation list is
+        // trivially satisfied so readiness failures surface as their own typed
+        // variants.
+        evidence_event_ids: vec![],
       })
       .collect()
   }
@@ -2161,5 +2214,107 @@ mod tests {
       d.pre_effect_events[0].idempotency_key,
       "answer:sess-1:q-a:2"
     );
+  }
+
+  #[test]
+  fn validate_gate_evidence_accepts_citations_in_committed_prefix() {
+    // §14A.7: a passing gate citing an event the committed log carries passes.
+    let ctx = BuildCtx {
+      session_id: "sess-1",
+      command: Command::Done,
+      current_time: "t",
+    };
+    let prefix = vec![build_event(
+      &ctx,
+      1,
+      "UserAnswerRecorded",
+      SessionState::Interviewing,
+      json!({}),
+    )];
+    let gates = vec![GateResult {
+      gate_id: "ears".to_string(),
+      passed: true,
+      evidence_event_ids: vec![prefix[0].event_id.clone()],
+    }];
+    assert!(validate_gate_evidence(&prefix, &gates).is_ok());
+  }
+
+  #[test]
+  fn validate_gate_evidence_rejects_dangling_citation() {
+    // §14A.7: a passing gate citing an event absent from the committed log
+    // fails closed with the named variant.
+    let ctx = BuildCtx {
+      session_id: "sess-1",
+      command: Command::Done,
+      current_time: "t",
+    };
+    let prefix = vec![build_event(
+      &ctx,
+      1,
+      "UserAnswerRecorded",
+      SessionState::Interviewing,
+      json!({}),
+    )];
+    let gates = vec![GateResult {
+      gate_id: "ears".to_string(),
+      passed: true,
+      evidence_event_ids: vec!["ev-never-committed".to_string()],
+    }];
+    assert_eq!(
+      validate_gate_evidence(&prefix, &gates),
+      Err(ReducerError::GateEvidenceInvalid)
+    );
+  }
+
+  #[test]
+  fn validate_gate_evidence_skips_failed_gates() {
+    // §12: a failing gate emits no pass claim and may cite reviewer question
+    // section names as its remediation target instead of event ids.
+    let gates = vec![GateResult {
+      gate_id: "pme".to_string(),
+      passed: false,
+      evidence_event_ids: vec!["not-an-event".to_string()],
+    }];
+    assert!(validate_gate_evidence(&[], &gates).is_ok());
+  }
+
+  #[test]
+  fn gate_evidence_invalid_is_a_row_four_hard_gate_failure() {
+    // §6A.2 row 4: gate evidence failure joins the hard-gate failure family.
+    assert_eq!(ReducerError::GateEvidenceInvalid.exit_code(), 4);
+    assert_eq!(
+      ReducerError::GateEvidenceInvalid.as_str(),
+      "GateEvidenceInvalid"
+    );
+  }
+
+  #[test]
+  fn done_rejects_a_gate_citing_an_event_absent_from_the_log() {
+    // §14A.7: no `GatePassed` is committed for a gate whose citation dangles.
+    let mut i = input();
+    i.gates = all_pass_gates();
+    i.gates[0].evidence_event_ids = vec!["ev-dangling".to_string()];
+    let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
+    assert!(!d.accepted);
+    assert_eq!(d.error, Some(ReducerError::GateEvidenceInvalid));
+    assert!(d
+      .post_effect_events
+      .iter()
+      .all(|e| e.event_type != "GatePassed"));
+  }
+
+  #[test]
+  fn gates_run_rejects_a_gate_citing_an_event_absent_from_the_log() {
+    // §14A.7: gate evidence events are not committed until citations resolve.
+    let mut i = input();
+    i.gates = vec![GateResult {
+      gate_id: "ears".to_string(),
+      passed: true,
+      evidence_event_ids: vec!["ev-dangling".to_string()],
+    }];
+    let d = reduce(SessionState::Interviewing, Command::GatesRun, &i, "t", &[]);
+    assert!(!d.accepted);
+    assert_eq!(d.error, Some(ReducerError::GateEvidenceInvalid));
+    assert!(d.post_effect_events.is_empty());
   }
 }

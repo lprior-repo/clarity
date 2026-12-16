@@ -124,6 +124,26 @@ fn unsafe_path_failure(command: &'static str, id: &str, error: &ClarityError) ->
   failure(command, id, 9, "UnsafePathRejected", &error.to_string())
 }
 
+/// §14A.7/§6A.2: a gate pass citing an event absent from the committed log
+/// fails closed with the named variant and the gate-family exit code.
+fn gate_evidence_failure(
+  command: &'static str,
+  id: &str,
+  error: clarity_web::reducer::ReducerError,
+) -> CliFailure {
+  let mut failure = failure(
+    command,
+    id,
+    error.exit_code(),
+    error.as_str(),
+    "A passing gate cites evidence that is not a committed event in this session log.",
+  );
+  failure.remediation = Some(
+    "Re-run interview status and re-answer the failing gate's questions so its evidence is committed before retrying.".into(),
+  );
+  failure
+}
+
 /// §22A.6 boundary: every session load passes through the validated id.
 fn validate_session_boundary(cmd: &'static str, id: &str) -> Result<(), CliFailure> {
   SessionId::new(id.to_string())
@@ -1362,12 +1382,16 @@ fn render_gate_table(gates: &[DraftGate]) -> String {
 }
 
 fn canonical_gate_results(
-  events: &[EventEnvelope],
+  committed: &[EventEnvelope],
   artifacts: &ArtifactGates,
-) -> Vec<clarity_web::reducer::GateResult> {
-  let scores = Assessment::from_events(events);
-  let evidence = pme_adapter::run(&pme_input(pme_extraction_context("canonical", events)));
-  let draft = draft_gates(events, &scores, &evidence);
+) -> Result<Vec<clarity_web::reducer::GateResult>, clarity_web::reducer::ReducerError> {
+  // Draft gates derive from the interview-only view, but citations validate
+  // against the full committed log: artifact gates cite artifact events
+  // (`CueSpecValidated` / `EnhancedBeadsValidated`) that the view strips.
+  let events = without_compile_artifacts(committed);
+  let scores = Assessment::from_events(&events);
+  let evidence = pme_adapter::run(&pme_input(pme_extraction_context("canonical", &events)));
+  let draft = draft_gates(&events, &scores, &evidence);
   let mut results: Vec<clarity_web::reducer::GateResult> = clarity_web::reducer::REQUIRED_GATES
     .iter()
     .map(|gid| {
@@ -1396,7 +1420,9 @@ fn canonical_gate_results(
     .collect();
   results.push(artifact_gate_result("cue-spec", &artifacts.cue_spec));
   results.push(artifact_gate_result("enhanced-bead", &artifacts.enhanced_bead));
-  results
+  // §14A.7: a gate pass may only cite events the committed log actually carries.
+  clarity_web::reducer::validate_gate_evidence(committed, &results)?;
+  Ok(results)
 }
 
 fn artifact_gate_result(gate_id: &str, gate: &ArtifactGate) -> clarity_web::reducer::GateResult {
@@ -1897,7 +1923,8 @@ pub fn gates(id: &str, draft: bool) -> Output {
   // terminal/degraded state); the reducer owns state derivation.
   let gates_input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
-    gates: canonical_gate_results(&events, &ArtifactGates::from_committed(&all)),
+    gates: canonical_gate_results(&all, &ArtifactGates::from_committed(&all))
+      .map_err(|error| gate_evidence_failure(CMD, id, error))?,
     ..clarity_web::reducer::ValidatedInput::default()
   };
   let gates_state = reducer_gate(
@@ -1982,7 +2009,6 @@ fn compile_reducer_gate(
   out: &mut CliOutput,
   artifacts: &CompiledArtifacts<'_>,
 ) -> Result<clarity_web::reducer::SessionState, CliFailure> {
-  let events = without_compile_artifacts(all);
   let artifact_gates = ArtifactGates {
     // This compile's own `cue vet` result; the committed log only holds earlier runs.
     cue_spec: ArtifactGate {
@@ -1991,7 +2017,8 @@ fn compile_reducer_gate(
     },
     enhanced_bead: ArtifactGate::committed(all, "EnhancedBeadsValidated"),
   };
-  let gate_results = canonical_gate_results(&events, &artifact_gates);
+  let gate_results = canonical_gate_results(all, &artifact_gates)
+    .map_err(|error| gate_evidence_failure(cmd, id, error))?;
   // Derive the entry state from the FULL committed log (§8A.1/§8A.2): a session
   // already at a terminal state must not re-run `/done` and re-fabricate a second
   // terminal chain. `spec compile` from SpecComplete is the idempotent re-compile
@@ -2837,7 +2864,9 @@ mod tests {
 
   #[test]
   fn pme_gate_passes_on_complete_evidence() {
-    let results = canonical_gate_results(&complete_pme_answers(), &ArtifactGates::default());
+    let results =
+      canonical_gate_results(&complete_pme_answers(), &ArtifactGates::default())
+        .expect("canonical gate results");
     let pme = gate_by_id(&results, "pme");
     assert!(
       pme.passed,
@@ -2862,7 +2891,8 @@ mod tests {
         )
       })
       .collect();
-    let results = canonical_gate_results(&answers, &ArtifactGates::default());
+    let results = canonical_gate_results(&answers, &ArtifactGates::default())
+      .expect("canonical gate results");
     assert!(
       !gate_by_id(&results, "pme").passed,
       "pme gate must fail closed when PME evidence is invalid"
@@ -2892,7 +2922,9 @@ mod tests {
 
   #[test]
   fn artifact_gates_surface_alongside_required_gates() {
-    let results = canonical_gate_results(&complete_pme_answers(), &ArtifactGates::default());
+    let results =
+      canonical_gate_results(&complete_pme_answers(), &ArtifactGates::default())
+        .expect("canonical gate results");
     for gid in clarity_web::reducer::REQUIRED_GATES {
       assert!(
         results.iter().any(|g| g.gate_id == gid),
@@ -2903,17 +2935,23 @@ mod tests {
     assert!(!gate_by_id(&results, "cue-spec").passed);
     assert!(!gate_by_id(&results, "enhanced-bead").passed);
 
+    // §14A.7: the cited validation event must exist in the committed log.
+    let cue_event = validation_event(99, "CueSpecValidated", true);
+    let cue_event_id = cue_event.event_id.clone();
     let validated = ArtifactGates {
       cue_spec: ArtifactGate {
         passed: true,
-        evidence_event_ids: vec!["cue-validated-ev".to_string()],
+        evidence_event_ids: vec![cue_event_id.clone()],
       },
       ..ArtifactGates::default()
     };
-    let results = canonical_gate_results(&complete_pme_answers(), &validated);
+    let mut committed = complete_pme_answers();
+    committed.push(cue_event);
+    let results =
+      canonical_gate_results(&committed, &validated).expect("canonical gate results");
     let cue = gate_by_id(&results, "cue-spec");
     assert!(cue.passed, "cue-spec passes when its validation passed");
-    assert_eq!(cue.evidence_event_ids, vec!["cue-validated-ev".to_string()]);
+    assert_eq!(cue.evidence_event_ids, vec![cue_event_id]);
   }
 
   fn validation_event(seq: u64, event_type: &str, validated: bool) -> EventEnvelope {
@@ -2940,16 +2978,37 @@ mod tests {
     let results = canonical_gate_results(
       &complete_pme_answers(),
       &ArtifactGates::from_committed(std::slice::from_ref(&unvalidated)),
-    );
+    )
+    .expect("canonical gate results");
     assert!(!gate_by_id(&results, "enhanced-bead").passed);
 
+    // §14A.7: the validated event must be committed for the citation to resolve.
+    let mut committed = complete_pme_answers();
+    committed.push(validated.clone());
     let results = canonical_gate_results(
-      &complete_pme_answers(),
+      &committed,
       &ArtifactGates::from_committed(std::slice::from_ref(&validated)),
-    );
+    )
+    .expect("canonical gate results");
     let gate = gate_by_id(&results, "enhanced-bead");
     assert!(gate.passed, "enhanced-bead passes on a validated event");
     assert_eq!(gate.evidence_event_ids, vec![validated.event_id.clone()]);
+  }
+
+  #[test]
+  fn canonical_gate_results_rejects_dangling_evidence_citation() {
+    // §14A.7: a passing gate citing an event absent from the committed log
+    // fails closed with the named variant instead of emitting an unprovable pass.
+    let dangling = ArtifactGates {
+      cue_spec: ArtifactGate {
+        passed: true,
+        evidence_event_ids: vec!["ev-never-committed".to_string()],
+      },
+      ..ArtifactGates::default()
+    };
+    let error = canonical_gate_results(&complete_pme_answers(), &dangling)
+      .expect_err("dangling citation must fail closed");
+    assert_eq!(error, clarity_web::reducer::ReducerError::GateEvidenceInvalid);
   }
 
   #[test]

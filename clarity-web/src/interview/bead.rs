@@ -401,7 +401,8 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
   // `spec compile`. Without this, the empty default gate set fails readiness and
   // the trailing `EnhancedBeadsValidated` event regresses the state head.
   let bead_gates =
-    super::canonical_gate_results(&events, &super::ArtifactGates::from_committed(&all));
+    super::canonical_gate_results(&all, &super::ArtifactGates::from_committed(&all))
+      .map_err(|error| super::gate_evidence_failure(CMD, id, error))?;
   let bead_input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
     artifacts_validated: true,
