@@ -31,4 +31,4 @@ pub use r#trait::{
   ProviderStatus, ReviewFinding, ReviewReport, ReviewSeverity, SchemaField, Summary,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use review::{REVIEW_PREFIX, ReviewScope, ReviewerRole};
+pub use review::{ReviewScope, ReviewerRole, REVIEW_PREFIX};
