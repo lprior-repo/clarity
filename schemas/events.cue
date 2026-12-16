@@ -249,7 +249,7 @@ package schema
 #AiCallRequestedPayload: {
 	kind: "ai-call-requested"
 	effect_id: string
-	operation: "ask_question" | "extract_fields" | "review_artifact" | "repair_json" | "summarize" | "health_check"
+	operation: "ask_question" | "extract_fields" | "suggest_field" | "review_artifact" | "repair_json" | "summarize" | "health_check"
 	provider: string
 	model?: string
 	attempt_no: int & >=1

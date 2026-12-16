@@ -1113,8 +1113,11 @@ impl FjallEventStore {
       }
       // §18A.1: verify the stored schema stamp and payload against
       // `schemas/events.cue`. Checked after the hash chain so tampered bytes
-      // surface as corruption first.
-      if stored_event.schema_hash != events_schema_hash() {
+      // surface as corruption first. Sessions written before a schema revision
+      // carry the prior stamp; those are tolerated (§18A.1 prior-hash list).
+      if stored_event.schema_hash != events_schema_hash()
+        && !PRIOR_EVENT_SCHEMA_HASHES.contains(&stored_event.schema_hash.as_str())
+      {
         return Err(FjallStoreError::EventPayloadSchemaInvalid {
           seq: event.seq,
           reason: "stored schema_hash does not match schemas/events.cue".to_string(),
@@ -1275,6 +1278,11 @@ fn events_schema_hash() -> String {
   EVENTS_SCHEMA_HASH.clone()
 }
 
+/// §18A.1: schema stamps of `schemas/events.cue` revisions that predate the
+/// current one. Sessions written under a prior revision remain loadable; the
+/// payload validator still runs against the current schema at load.
+static PRIOR_EVENT_SCHEMA_HASHES: &[&str] = &["sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd"];
+
 /// §18A.1 stored-value cap for the named keyspace. Keysspaces without a
 /// writer path yet are unbounded until their writer lands.
 fn value_size_cap(keyspace: &str) -> usize {
@@ -1411,6 +1419,7 @@ fn validate_event_payload(payload: &serde_json::Value) -> Result<(), String> {
         &[
           "ask_question",
           "extract_fields",
+          "suggest_field",
           "review_artifact",
           "repair_json",
           "summarize",

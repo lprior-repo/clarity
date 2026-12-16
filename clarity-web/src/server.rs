@@ -31,17 +31,22 @@ use tracing::warn as tracing_warn;
 
 // Re-export types from lattice and providers
 use crate::config::ai::{default_config, load_ai_config_if_present, AiConfig};
+use crate::domain::error::ClarityError;
 use crate::domain::scenario::{HolePunchingResults, ScenarioField};
 use crate::domain::straw_man::StrawManTrap;
 use crate::domain::straw_man::StrawManValidation;
 use crate::lattice::quality::{calculate_quality, InversionControl, QualityError};
 use crate::lattice::quality::{Answer as QualityAnswer, EarsRequirementRef, QualityScore};
 use crate::providers::resolution::resolve_provider_config;
-use crate::providers::ExtractionProvider;
+use crate::providers::{AiProvider, ExtractionProvider};
 use crate::providers::OpenCodeProvider;
 use crate::providers::{
   ExtractedFields, ExtractionContext, ExtractionError, FieldExtraction, FieldType,
   OpenCodeProviderOptions, SchemaField,
+};
+use crate::providers::{
+  PreparedProviderRequest, ASK_QUESTION_INSTRUCTION, REPAIR_JSON_INSTRUCTION,
+  REVIEW_ARTIFACT_INSTRUCTION, SUMMARIZE_INSTRUCTION,
 };
 use crate::redaction;
 use crate::storage::{EventEnvelope, FjallEventStore, FjallStoreError};
@@ -403,58 +408,142 @@ impl AiCallEmitContext {
   }
 }
 
-/// Maximum attempts to commit one `AiCallRequested` event under sequence
-/// contention. The provider request is refused if the event cannot be
-/// committed: no request may leave the process without its audit event
-/// (§22A.2).
+/// Maximum attempts to commit one AI event under sequence contention. The
+/// provider request is refused if the event cannot be committed: no request
+/// may leave the process without its audit event (§22A.2).
 const AI_CALL_EMIT_MAX_ATTEMPTS: u32 = 3;
 
-/// Commit one `AiCallRequested` event (`SyncAll` durability) describing the
-/// provider request that is about to be made (§17A.9 payload shape).
-///
-/// Returns the committed event id. The event carries the canonical prompt hash
-/// of the exact prompt the provider will send, the redaction policy version,
-/// and `secret_scan_result: "pass"` — a failed scan refuses the request before
-/// this point, so a committed event always describes a request that passed the
-/// §22A.2 gate.
-///
-/// # Errors
-///
-/// Returns an error when the event cannot be committed after
-/// [`AI_CALL_EMIT_MAX_ATTEMPTS`] attempts; callers must then refuse the
-/// provider request.
-#[allow(clippy::too_many_arguments, clippy::unused_async)]
-async fn emit_ai_call_requested(
-  emit: &AiCallEmitContext,
-  prompt_hash: &str,
-  schema_hash: &str,
-  timeout_ms: u64,
+/// §13: maximum provider attempts per logical AI call. Exponential backoff
+/// between attempts, capped; every attempt carries its own `AiCallRequested`
+/// audit event under one shared `effect_id`.
+const AI_CALL_MAX_ATTEMPTS: u16 = 3;
+
+/// §13: base backoff delay between provider attempts (doubles per attempt).
+const AI_RETRY_BASE_DELAY_MS: u64 = 500;
+
+/// §13: backoff cap.
+const AI_RETRY_MAX_DELAY_MS: u64 = 8_000;
+
+/// §13: one logical AI effect across the retry budget. The operation name
+/// matches `schemas/events.cue` `#AiCallRequestedPayload.operation`.
+pub(crate) enum AiOperation {
+  /// `extract_fields`: free-form extraction, optional schema.
+  ExtractFields {
+    text: String,
+    context: ExtractionContext,
+    schema: Option<Vec<SchemaField>>,
+  },
+  /// `suggest_field`: schema-constrained single-field suggestion.
+  SuggestField {
+    text: String,
+    context: ExtractionContext,
+    schema: Vec<SchemaField>,
+  },
+  /// `ask_question`: next interview question generation.
+  AskQuestion { context: ExtractionContext },
+  /// `review_artifact`: rubric review of an artifact.
+  ReviewArtifact { artifact: String, rubric: serde_json::Value },
+  /// `summarize`: conversation summary generation.
+  Summarize { context: ExtractionContext },
+}
+
+/// §13 exponential backoff after attempt `attempt_no` fails:
+/// `AI_RETRY_BASE_DELAY_MS * 2^(attempt_no-1)`, capped at `AI_RETRY_MAX_DELAY_MS`.
+#[must_use]
+fn ai_backoff_delay(attempt_no: u16) -> Duration {
+  let factor = 1u64 << attempt_no.saturating_sub(1).min(6);
+  Duration::from_millis(
+    AI_RETRY_BASE_DELAY_MS
+      .saturating_mul(factor)
+      .min(AI_RETRY_MAX_DELAY_MS),
+  )
+}
+
+/// §20A failure category for an extraction error (wire vocabulary for
+/// `ai-terminal` payloads).
+#[must_use]
+fn failure_category_of(error: &ExtractionError) -> &'static str {
+  match error {
+    ExtractionError::AuthenticationError(_) => "unauthorized",
+    ExtractionError::RateLimited { .. } => "rate_limited",
+    ExtractionError::QuotaExceeded(_) => "quota_exceeded",
+    ExtractionError::InvalidInput(_) => "invalid_input",
+    ExtractionError::ParseError(_) => "parse_error",
+    ExtractionError::Timeout { .. } => "timeout",
+    ExtractionError::ProviderError(_) => "provider_error",
+    ExtractionError::ConfigurationError(_) => "configuration_error",
+    ExtractionError::NetworkError(_) => "network_error",
+    ExtractionError::ContentPolicy(_) => "content_policy",
+    ExtractionError::InvalidJsonResponse { .. } => "invalid_json_response",
+    ExtractionError::ResponseTooLarge { .. } => "response_too_large",
+    ExtractionError::ApiError { .. } => "api_error",
+    ExtractionError::Unknown(_) => "unknown",
+  }
+}
+
+/// §13 retry policy: transient transport/provider faults are retried within
+/// the budget; request-shape and response-shape failures go straight to the
+/// repair path or terminal failure (retrying the same prompt cannot fix them).
+#[must_use]
+fn is_retryable_extraction_error(error: &ExtractionError) -> bool {
+  matches!(
+    error,
+    ExtractionError::RateLimited { .. }
+      | ExtractionError::Timeout { .. }
+      | ExtractionError::NetworkError(_)
+      | ExtractionError::ApiError { .. }
+      | ExtractionError::ParseError(_)
+      | ExtractionError::Unknown(_)
+  )
+}
+
+/// Map an extraction error into its §20A `ClarityError` variant at the server
+/// boundary.
+fn extraction_to_clarity(
+  error: &ExtractionError,
+  effect_id: &str,
   provider: &str,
-  model: Option<&str>,
+  operation: &str,
+  attempts: u32,
+) -> ClarityError {
+  match error {
+    ExtractionError::ResponseTooLarge { bytes, max_bytes } => ClarityError::AiResponseTooLarge {
+      effect_id: effect_id.to_string(),
+      bytes: *bytes,
+      max_bytes: *max_bytes,
+    },
+    ExtractionError::AuthenticationError(message) => ClarityError::AiProviderUnavailable {
+      message: message.clone(),
+      provider: provider.to_string(),
+      operation: operation.to_string(),
+    },
+    _ => ClarityError::AiCallFailed {
+      provider: provider.to_string(),
+      operation: operation.to_string(),
+      effect_id: effect_id.to_string(),
+      attempts,
+      last_error: error.to_string(),
+    },
+  }
+}
+
+/// Commit one sealed AI event with `SyncAll` durability under
+/// sequence-contention retries (§22A.2). Returns the committed event id.
+#[allow(clippy::unused_async)]
+async fn commit_ai_event(
+  emit: &AiCallEmitContext,
+  event_type: &str,
+  payload: serde_json::Value,
+  idempotency_key: String,
 ) -> Result<String, anyhow::Error> {
-  let effect_id = uuid::Uuid::now_v7().to_string();
   let mut envelope = EventEnvelope {
     session_id: emit.session_id().to_string(),
     seq: 0,
     event_id: uuid::Uuid::now_v7().to_string(),
-    event_type: "AiCallRequested".to_string(),
-    payload: serde_json::json!({
-      "kind": "ai-call-requested",
-      "effect_id": effect_id,
-      "operation": "extract_fields",
-      "provider": provider,
-      "model": model,
-      "attempt_no": 1,
-      "max_attempts": AI_CALL_EMIT_MAX_ATTEMPTS,
-      "schema_hash": schema_hash,
-      "prompt_hash": prompt_hash,
-      "redaction_policy_version": redaction::REDACTION_POLICY_VERSION,
-      "secret_scan_result": "pass",
-      "input_event_ids": Vec::<String>::new(),
-      "timeout_ms": timeout_ms,
-    }),
+    event_type: event_type.to_string(),
+    payload,
     created_at: chrono::Utc::now().to_rfc3339(),
-    idempotency_key: format!("ai:{}:{effect_id}:1", emit.session_id()),
+    idempotency_key,
     schema_version: "1.0.0".to_string(),
     actor: "System".to_string(),
     prev_event_hash: None,
@@ -472,7 +561,8 @@ async fn emit_ai_call_requested(
           session = %emit.session_id(),
           seq = envelope.seq,
           attempt,
-          "AiCallRequested committed before provider request"
+          event_type,
+          "AI event committed"
         );
         return Ok(envelope.event_id.clone());
       }
@@ -481,21 +571,387 @@ async fn emit_ai_call_requested(
           session = %emit.session_id(),
           received,
           attempt,
-          "AiCallRequested sequence conflict; retrying after head reload"
+          "AI event sequence conflict; retrying after head reload"
         );
       }
       Err(error) => {
-        return Err(
-          anyhow::Error::new(error).context("failed to commit AiCallRequested event (§22A.2)"),
-        );
+        return Err(anyhow::Error::new(error)
+          .context(format!("failed to commit {event_type} event (§22A.2)")));
       }
     }
   }
 
   Err(anyhow::anyhow!(
-    "AiCallRequested event could not be committed after {AI_CALL_EMIT_MAX_ATTEMPTS} attempts; \
-     provider request refused"
+    "{event_type} event could not be committed after {AI_CALL_EMIT_MAX_ATTEMPTS} attempts"
   ))
+}
+
+/// Commit one `AiCallRequested` event (`SyncAll` durability) describing one
+/// provider attempt (§17A.9 payload shape).
+///
+/// Returns the committed event id. The event carries the canonical prompt hash
+/// of the exact prompt the provider will send, the operation name, the real
+/// attempt number within the §13 budget, the redaction policy version, and
+/// `secret_scan_result: "pass"` — a failed scan refuses the request before
+/// this point, so a committed event always describes a request that passed the
+/// §22A.2 gate.
+///
+/// # Errors
+///
+/// Returns an error when the event cannot be committed after
+/// [`AI_CALL_EMIT_MAX_ATTEMPTS`] attempts; callers must then refuse the
+/// provider request.
+#[allow(clippy::too_many_arguments)]
+async fn emit_ai_call_requested(
+  emit: &AiCallEmitContext,
+  operation: &str,
+  prompt_hash: &str,
+  schema_hash: &str,
+  timeout_ms: u64,
+  provider: &str,
+  model: Option<&str>,
+  effect_id: &str,
+  attempt_no: u16,
+  max_attempts: u16,
+) -> Result<String, anyhow::Error> {
+  let payload = serde_json::json!({
+    "kind": "ai-call-requested",
+    "effect_id": effect_id,
+    "operation": operation,
+    "provider": provider,
+    "model": model,
+    "attempt_no": attempt_no,
+    "max_attempts": max_attempts,
+    "schema_hash": schema_hash,
+    "prompt_hash": prompt_hash,
+    "redaction_policy_version": redaction::REDACTION_POLICY_VERSION,
+    "secret_scan_result": "pass",
+    "input_event_ids": Vec::<String>::new(),
+    "timeout_ms": timeout_ms,
+  });
+  let idempotency_key = format!("ai:{}:{effect_id}:{attempt_no}", emit.session_id());
+  commit_ai_event(emit, "AiCallRequested", payload, idempotency_key).await
+}
+
+/// §19A.4: commit the operation-specific terminal event for one attempt.
+///
+/// # Errors
+///
+/// Returns an error when the terminal event cannot be committed.
+#[allow(clippy::too_many_arguments)]
+async fn emit_ai_terminal(
+  emit: &AiCallEmitContext,
+  event_type: &str,
+  effect_id: &str,
+  request_event_id: &str,
+  attempt_no: u16,
+  response_hash: Option<&str>,
+  failure_category: Option<&str>,
+  validation_result: &str,
+) -> Result<String, anyhow::Error> {
+  let mut payload = serde_json::json!({
+    "kind": "ai-terminal",
+    "effect_id": effect_id,
+    "request_event_id": request_event_id,
+    "attempt_no": attempt_no,
+    "validation_result": validation_result,
+  });
+  if let Some(hash) = response_hash {
+    payload["response_hash"] = serde_json::json!(hash);
+  }
+  if let Some(category) = failure_category {
+    payload["failure_category"] = serde_json::json!(category);
+  }
+  let idempotency_key =
+    format!("ai-terminal:{}:{effect_id}:{attempt_no}:{event_type}", emit.session_id());
+  commit_ai_event(emit, event_type, payload, idempotency_key).await
+}
+
+/// Prepare the operation's request (§22A.2 gate + deterministic hash) and
+/// resolve its operation name and success terminal event type (§19A.4).
+fn prepare_ai_operation(
+  op: &AiOperation,
+) -> Result<(&'static str, PreparedProviderRequest, &'static str), anyhow::Error> {
+  let secret_refusal = |error: SecretDetectedInProviderRequest| {
+    anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
+  };
+  match op {
+    AiOperation::ExtractFields { text, context, schema } => {
+      let prepared = OpenCodeProvider::prepare_request(text, context, schema.as_deref())
+        .map_err(secret_refusal)?;
+      Ok(("extract_fields", prepared, "AiExtractionSucceeded"))
+    }
+    AiOperation::SuggestField { text, context, schema } => {
+      let prepared = OpenCodeProvider::prepare_request(text, context, Some(schema))
+        .map_err(secret_refusal)?;
+      Ok(("suggest_field", prepared, "AiExtractionSucceeded"))
+    }
+    AiOperation::AskQuestion { context } => {
+      let seed = OpenCodeProvider::context_seed(context);
+      let prepared = OpenCodeProvider::prepare_with_instruction(
+        &seed,
+        context,
+        None,
+        ASK_QUESTION_INSTRUCTION,
+      )
+      .map_err(secret_refusal)?;
+      Ok(("ask_question", prepared, "AiQuestionRecorded"))
+    }
+    AiOperation::ReviewArtifact { artifact, rubric } => {
+      let rubric_json = serde_json::to_string_pretty(rubric)
+        .map_err(|error| anyhow::Error::new(error).context("rubric serialization failed"))?;
+      let instruction = format!("{REVIEW_ARTIFACT_INSTRUCTION}\nRubric JSON: {rubric_json}");
+      let prepared = OpenCodeProvider::prepare_with_instruction(
+        artifact,
+        &ExtractionContext::default(),
+        None,
+        &instruction,
+      )
+      .map_err(secret_refusal)?;
+      Ok(("review_artifact", prepared, "AiReviewSucceeded"))
+    }
+    AiOperation::Summarize { context } => {
+      let seed = OpenCodeProvider::context_seed(context);
+      let prepared = OpenCodeProvider::prepare_with_instruction(
+        &seed,
+        context,
+        None,
+        SUMMARIZE_INSTRUCTION,
+      )
+      .map_err(secret_refusal)?;
+      Ok(("summarize", prepared, "AiSummarySucceeded"))
+    }
+  }
+}
+
+/// §13 repair recovery: the extraction response parsed as the wrong JSON
+/// shape. Repair it within the same effect, emit the repair terminal, and
+/// re-parse the repaired document into extraction fields.
+#[allow(clippy::too_many_arguments)]
+async fn repair_ai_extraction(
+  emit: &AiCallEmitContext,
+  provider: &OpenCodeProvider,
+  op: &AiOperation,
+  effect_id: &str,
+  request_event_id: &str,
+  attempt_no: u16,
+  raw: &str,
+  detail: &str,
+) -> Result<serde_json::Value, anyhow::Error> {
+  let schema = match op {
+    AiOperation::ExtractFields { schema, .. } => schema.as_deref(),
+    AiOperation::SuggestField { schema, .. } => Some(schema.as_slice()),
+    _ => None,
+  };
+  let repair_prepared = OpenCodeProvider::prepare_with_instruction(
+    raw,
+    &ExtractionContext::default(),
+    schema,
+    REPAIR_JSON_INSTRUCTION,
+  )
+  .map_err(|error| {
+    anyhow::Error::new(error).context("repair request refused: secret detected (§22A.2)")
+  })?;
+
+  match provider.repair_json(&repair_prepared).await {
+    Ok(repair_result) => {
+      let response_hash = serde_json::to_string(&repair_result.repaired)
+        .map(|text| redaction::content_hash(text.as_bytes()))
+        .map_err(|error| anyhow::Error::new(error).context("repaired JSON hash failed"))?;
+      let event_type = if repair_result.success {
+        "AiJsonRepairSucceeded"
+      } else {
+        "AiJsonRepairFailed"
+      };
+      emit_ai_terminal(
+        emit,
+        event_type,
+        effect_id,
+        request_event_id,
+        attempt_no,
+        Some(&response_hash),
+        None,
+        if repair_result.success { "pass" } else { "fail" },
+      )
+      .await?;
+      if !repair_result.success {
+        return Err(anyhow::Error::new(ClarityError::AiRepairFailed {
+          effect_id: effect_id.to_string(),
+          repair_attempts: 1,
+          last_error: detail.to_string(),
+        })
+        .context(format!("Extraction failed: repaired JSON violates schema: {detail}")));
+      }
+      let fields = provider
+        .extracted_fields_from_json(&repair_result.repaired, 0)
+        .map_err(map_extraction_error)?;
+      serde_json::to_value(fields)
+        .map_err(|error| anyhow::Error::new(error).context("repaired extraction serialization failed"))
+    }
+    Err(repair_error) => {
+      emit_ai_terminal(
+        emit,
+        "AiJsonRepairFailed",
+        effect_id,
+        request_event_id,
+        attempt_no,
+        None,
+        Some(failure_category_of(&repair_error)),
+        "fail",
+      )
+      .await?;
+      Err(anyhow::Error::new(ClarityError::AiRepairFailed {
+        effect_id: effect_id.to_string(),
+        repair_attempts: 1,
+        last_error: repair_error.to_string(),
+      })
+      .context(format!("Extraction failed: repair call failed: {repair_error}")))
+    }
+  }
+}
+
+/// §13: one logical AI effect. Prepares the request once (§22A.2 gate), then
+/// runs the provider through a bounded retry budget: each attempt commits its
+/// own `AiCallRequested` audit event (SyncAll) under a shared `effect_id`
+/// before the request leaves the process; success commits the
+/// operation-specific terminal event (§19A.4); exhaustion commits
+/// `AiCallFailed` and surfaces the §20A `ClarityError`.
+async fn run_ai_call(
+  emit: &AiCallEmitContext,
+  provider: &OpenCodeProvider,
+  op: AiOperation,
+) -> Result<serde_json::Value, anyhow::Error> {
+  let (operation, prepared, success_event_type) = prepare_ai_operation(&op)?;
+  let effect_id = uuid::Uuid::now_v7().to_string();
+  let mut attempts_made: u16 = 0;
+  let mut last_request_event_id = String::new();
+  let mut last_error: Option<ExtractionError> = None;
+
+  for attempt_no in 1..=AI_CALL_MAX_ATTEMPTS {
+    attempts_made = attempt_no;
+    last_request_event_id = emit_ai_call_requested(
+      emit,
+      operation,
+      &prepared.prompt_hash,
+      &prepared.schema_hash,
+      prepared.timeout_ms,
+      provider.provider_name(),
+      provider.model().map(String::as_str),
+      &effect_id,
+      attempt_no,
+      AI_CALL_MAX_ATTEMPTS,
+    )
+    .await?;
+
+    let call_result: Result<serde_json::Value, ExtractionError> = match &op {
+      AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. } => provider
+        .extract_fields_with_prepared(&prepared)
+        .await
+        .and_then(|value| {
+          serde_json::to_value(value).map_err(|error| {
+            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
+          })
+        }),
+      AiOperation::AskQuestion { .. } => provider
+        .ask_question(&prepared)
+        .await
+        .and_then(|value| {
+          serde_json::to_value(value).map_err(|error| {
+            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
+          })
+        }),
+      AiOperation::ReviewArtifact { .. } => provider
+        .review_artifact(&prepared)
+        .await
+        .and_then(|value| {
+          serde_json::to_value(value).map_err(|error| {
+            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
+          })
+        }),
+      AiOperation::Summarize { .. } => provider
+        .summarize(&prepared)
+        .await
+        .and_then(|value| {
+          serde_json::to_value(value).map_err(|error| {
+            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
+          })
+        }),
+    };
+
+    match call_result {
+      Ok(result) => {
+        let response_hash = serde_json::to_string(&result)
+          .map(|text| redaction::content_hash(text.as_bytes()))
+          .map_err(|error| anyhow::Error::new(error).context("result hashing failed"))?;
+        emit_ai_terminal(
+          emit,
+          success_event_type,
+          &effect_id,
+          &last_request_event_id,
+          attempt_no,
+          Some(&response_hash),
+          None,
+          "pass",
+        )
+        .await?;
+        return serde_json::to_value(result)
+          .map_err(|error| anyhow::Error::new(error).context("result serialization failed"));
+      }
+      Err(error) => {
+        // §13 repair recovery: wrong-shaped extraction JSON is repaired
+        // within the same effect instead of retried against the same prompt.
+        if let ExtractionError::InvalidJsonResponse { raw, detail } = &error {
+          if matches!(op, AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. }) {
+            return repair_ai_extraction(
+              emit,
+              provider,
+              &op,
+              &effect_id,
+              &last_request_event_id,
+              attempt_no,
+              raw,
+              detail,
+            )
+            .await;
+          }
+        }
+        let retryable = is_retryable_extraction_error(&error);
+        last_error = Some(error);
+        if !retryable {
+          break;
+        }
+        if attempt_no < AI_CALL_MAX_ATTEMPTS {
+          tokio::time::sleep(ai_backoff_delay(attempt_no)).await;
+        }
+      }
+    }
+  }
+
+  let error = match last_error {
+    Some(error) => error,
+    None => return Err(anyhow::anyhow!("AI call loop exited without a recorded failure")),
+  };
+  emit_ai_terminal(
+    emit,
+    "AiCallFailed",
+    &effect_id,
+    &last_request_event_id,
+    attempts_made,
+    None,
+    Some(failure_category_of(&error)),
+    "fail",
+  )
+  .await?;
+
+  let clarity = extraction_to_clarity(
+    &error,
+    &effect_id,
+    provider.provider_name(),
+    operation,
+    u32::from(attempts_made),
+  );
+  let context_message = map_extraction_error(error).to_string();
+  Err(anyhow::Error::new(clarity).context(context_message))
 }
 
 /// Open the canonical Clarity event store, mirroring the CLI root resolution
@@ -940,30 +1396,23 @@ pub async fn extract_fields_server(
     extra: serde_json::json!({}),
   };
 
-  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
-  // essential secrets before anything leaves the process.
+  // §22A.2 + §13: the retrying wrapper prepares the request (minimize, wrap,
+  // secret-gate, hash), commits one `AiCallRequested` audit event per attempt
+  // (SyncAll) before each provider request, and commits the operation-specific
+  // terminal event after the call.
   let provider = ai_provider()?;
-  let prepared = OpenCodeProvider::prepare_request(&input, &context, None).map_err(|error| {
-    anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
-  })?;
-
-  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
-  // provider request leaves the process.
-  emit_ai_call_requested(
+  let result_value = run_ai_call(
     emit,
-    &prepared.prompt_hash,
-    &prepared.schema_hash,
-    prepared.timeout_ms,
-    provider.provider_name(),
-    provider.model().map(String::as_str),
+    &provider,
+    AiOperation::ExtractFields {
+      text: input,
+      context,
+      schema: None,
+    },
   )
   .await?;
-
-  // Call provider
-  let result = provider
-    .extract_fields(&input, &context)
-    .await
-    .map_err(map_extraction_error)?;
+  let result: ExtractedFields = serde_json::from_value(result_value)
+    .map_err(|error| anyhow::Error::new(error).context("extraction result deserialization failed"))?;
 
   info!(
     session,
@@ -1026,32 +1475,24 @@ pub async fn suggest_field_server(
       .map_or("", |s| s)
   );
 
-  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
-  // essential secrets before anything leaves the process. `context.extra`
-  // never reaches the provider (field minimization).
+  // §22A.2 + §13: the retrying wrapper prepares the request (minimize, wrap,
+  // secret-gate, hash), commits one `AiCallRequested` audit event per attempt
+  // (SyncAll) before each provider request, and commits the operation-specific
+  // terminal event after the call. `context.extra` never reaches the provider
+  // (field minimization).
   let provider = ai_provider()?;
-  let prepared =
-    OpenCodeProvider::prepare_request(&prompt_text, &context, Some(&schema)).map_err(|error| {
-      anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
-    })?;
-
-  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
-  // provider request leaves the process.
-  emit_ai_call_requested(
+  let result_value = run_ai_call(
     emit,
-    &prepared.prompt_hash,
-    &prepared.schema_hash,
-    prepared.timeout_ms,
-    provider.provider_name(),
-    provider.model().map(String::as_str),
+    &provider,
+    AiOperation::SuggestField {
+      text: prompt_text,
+      context,
+      schema,
+    },
   )
   .await?;
-
-  // Call provider
-  let result = provider
-    .extract_fields_with_schema(&prompt_text, &schema, &context)
-    .await
-    .map_err(map_extraction_error)?;
+  let result: ExtractedFields = serde_json::from_value(result_value)
+    .map_err(|error| anyhow::Error::new(error).context("suggestion result deserialization failed"))?;
 
   // Extract the first field's value as string
   let suggestion = result
@@ -1300,31 +1741,23 @@ pub async fn validate_straw_man_traps_server(
         Provide specific suggestions for any detected traps."
   );
 
-  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
-  // essential secrets before anything leaves the process.
+  // §22A.2 + §13: the retrying wrapper prepares the request (minimize, wrap,
+  // secret-gate, hash), commits one `AiCallRequested` audit event per attempt
+  // (SyncAll) before each provider request, and commits the operation-specific
+  // terminal event after the call.
   let provider = ai_provider()?;
-  let prepared = OpenCodeProvider::prepare_request(&analysis_prompt, &context, Some(&schema))
-    .map_err(|error| {
-      anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
-    })?;
-
-  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
-  // provider request leaves the process.
-  emit_ai_call_requested(
+  let result_value = run_ai_call(
     emit,
-    &prepared.prompt_hash,
-    &prepared.schema_hash,
-    prepared.timeout_ms,
-    provider.provider_name(),
-    provider.model().map(String::as_str),
+    &provider,
+    AiOperation::ExtractFields {
+      text: analysis_prompt,
+      context,
+      schema: Some(schema),
+    },
   )
   .await?;
-
-  // Call AI provider
-  let result = provider
-    .extract_fields_with_schema(&analysis_prompt, &schema, &context)
-    .await
-    .map_err(map_extraction_error)?;
+  let result: ExtractedFields = serde_json::from_value(result_value)
+    .map_err(|error| anyhow::Error::new(error).context("validation result deserialization failed"))?;
 
   // Parse detected traps from response
   let traps_detected: Vec<StrawManTrap> = result
@@ -1425,31 +1858,23 @@ pub async fn validate_hole_punching_server(
   let context = build_hole_punching_context(schema.clone());
   let analysis_prompt = build_hole_punching_prompt(&scenario);
 
-  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
-  // essential secrets before anything leaves the process.
+  // §22A.2 + §13: the retrying wrapper prepares the request (minimize, wrap,
+  // secret-gate, hash), commits one `AiCallRequested` audit event per attempt
+  // (SyncAll) before each provider request, and commits the operation-specific
+  // terminal event after the call.
   let provider = ai_provider()?;
-  let prepared = OpenCodeProvider::prepare_request(&analysis_prompt, &context, Some(&schema))
-    .map_err(|error| {
-      anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
-    })?;
-
-  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
-  // provider request leaves the process.
-  emit_ai_call_requested(
+  let result_value = run_ai_call(
     emit,
-    &prepared.prompt_hash,
-    &prepared.schema_hash,
-    prepared.timeout_ms,
-    provider.provider_name(),
-    provider.model().map(String::as_str),
+    &provider,
+    AiOperation::ExtractFields {
+      text: analysis_prompt,
+      context,
+      schema: Some(schema),
+    },
   )
   .await?;
-
-  // Call AI provider
-  let result = provider
-    .extract_fields_with_schema(&analysis_prompt, &schema, &context)
-    .await
-    .map_err(map_extraction_error)?;
+  let result: ExtractedFields = serde_json::from_value(result_value)
+    .map_err(|error| anyhow::Error::new(error).context("validation result deserialization failed"))?;
 
   // Parse hole addressing status from response
   let (discovery_hole, edge_case_hole, motivation_dropoff) = result.fields.iter().fold(
@@ -2147,13 +2572,18 @@ mod integration_tests {
     let prepared =
       OpenCodeProvider::prepare_request("audit me", &context, None).expect("clean input");
 
+    let effect_id = uuid::Uuid::now_v7().to_string();
     let event_id = emit_ai_call_requested(
       &emit,
+      "extract_fields",
       &prepared.prompt_hash,
       &prepared.schema_hash,
       prepared.timeout_ms,
       "opencode",
       Some("claude-sonnet-4-5"),
+      &effect_id,
+      1,
+      3,
     )
     .await
     .expect("event commits");
@@ -2174,6 +2604,8 @@ mod integration_tests {
     );
     assert_eq!(event.payload["provider"], "opencode");
     assert_eq!(event.payload["model"], "claude-sonnet-4-5");
+    assert_eq!(event.payload["operation"], "extract_fields");
+    assert_eq!(event.payload["effect_id"], effect_id);
     assert_eq!(event.payload["attempt_no"], 1);
     assert_eq!(event.payload["max_attempts"], 3);
     assert!(
@@ -2183,6 +2615,169 @@ mod integration_tests {
     );
     // The store seals the hash chain on commit.
     assert!(event.event_hash.is_some(), "event hash sealed by store");
+  }
+
+  /// §13: budget exhaustion commits one `AiCallRequested` per attempt (real
+  /// attempt numbers, one shared effect id) and a final `AiCallFailed`
+  /// terminal; the error surfaces as `ClarityError::AiCallFailed` with the
+  /// real attempt count.
+  #[tokio::test]
+  async fn run_ai_call_exhausts_budget_and_commits_terminals() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FjallEventStore::open(dir.path()).expect("store opens"));
+    let emit = AiCallEmitContext::new(Arc::clone(&store), "session-retry-budget");
+    // Dead endpoint: every attempt fails with a retryable network error.
+    let provider =
+      OpenCodeProvider::new("http://127.0.0.1:9".to_string(), "retry-budget".to_string())
+        .expect("provider builds");
+    let context = ExtractionContext {
+      document_type: Some("discover_phase".to_string()),
+      locale: None,
+      schema: None,
+      extra: json!({}),
+    };
+
+    let error = run_ai_call(
+      &emit,
+      &provider,
+      AiOperation::ExtractFields {
+        text: "exhaust me".to_string(),
+        context,
+        schema: None,
+      },
+    )
+    .await
+    .expect_err("dead endpoint fails");
+
+    let clarity = error
+      .downcast_ref::<ClarityError>()
+      .expect("clarity error attached");
+    assert!(
+      matches!(clarity, ClarityError::AiCallFailed { attempts: 3, .. }),
+      "expected AiCallFailed after 3 attempts, got {clarity:?}"
+    );
+
+    let events = store.load_events(emit.session_id()).expect("loads");
+    let requested: Vec<_> = events
+      .iter()
+      .filter(|event| event.event_type == "AiCallRequested")
+      .collect();
+    assert_eq!(requested.len(), 3, "one AiCallRequested per attempt");
+    assert_eq!(requested[0].payload["attempt_no"], 1);
+    assert_eq!(requested[1].payload["attempt_no"], 2);
+    assert_eq!(requested[2].payload["attempt_no"], 3);
+    assert_eq!(requested[0].payload["max_attempts"], 3);
+    assert_eq!(
+      requested[0].payload["effect_id"], requested[1].payload["effect_id"],
+      "one effect id across attempts"
+    );
+    assert_eq!(requested[0].payload["operation"], "extract_fields");
+
+    let failed = events
+      .iter()
+      .find(|event| event.event_type == "AiCallFailed")
+      .expect("AiCallFailed terminal committed");
+    assert_eq!(failed.payload["attempt_no"], 3);
+    assert_eq!(failed.payload["failure_category"], "network_error");
+    assert_eq!(failed.payload["validation_result"], "fail");
+    assert_eq!(failed.payload["effect_id"], requested[0].payload["effect_id"]);
+    assert_eq!(failed.payload["request_event_id"], requested[2].event_id);
+    assert_eq!(failed.seq, requested[2].seq + 1, "terminal links to last attempt");
+  }
+
+  /// §13: backoff doubles per attempt and caps.
+  #[test]
+  fn ai_backoff_delay_doubles_and_caps() {
+    assert_eq!(ai_backoff_delay(1), Duration::from_millis(500));
+    assert_eq!(ai_backoff_delay(2), Duration::from_millis(1_000));
+    assert_eq!(ai_backoff_delay(3), Duration::from_millis(2_000));
+    assert_eq!(ai_backoff_delay(10), Duration::from_millis(8_000));
+  }
+
+  /// §20A: failure categories and retryability for the extraction taxonomy.
+  #[test]
+  fn failure_category_and_retryability_mapping() {
+    assert_eq!(
+      failure_category_of(&ExtractionError::RateLimited {
+        retry_after_seconds: 1
+      }),
+      "rate_limited"
+    );
+    assert_eq!(
+      failure_category_of(&ExtractionError::ResponseTooLarge {
+        bytes: 9,
+        max_bytes: 4
+      }),
+      "response_too_large"
+    );
+    assert!(is_retryable_extraction_error(&ExtractionError::RateLimited {
+      retry_after_seconds: 1
+    }));
+    assert!(is_retryable_extraction_error(&ExtractionError::NetworkError("x".to_string())));
+    assert!(!is_retryable_extraction_error(&ExtractionError::AuthenticationError(
+      "x".to_string()
+    )));
+    assert!(!is_retryable_extraction_error(&ExtractionError::InvalidJsonResponse {
+      raw: "{}".to_string(),
+      detail: "d".to_string()
+    }));
+    assert!(!is_retryable_extraction_error(&ExtractionError::ResponseTooLarge {
+      bytes: 9,
+      max_bytes: 4
+    }));
+  }
+
+  /// §20A → server boundary: oversized responses map to `AiResponseTooLarge`,
+  /// auth failures to `AiProviderUnavailable`, everything else to
+  /// `AiCallFailed` carrying the real attempt count.
+  #[test]
+  fn extraction_to_clarity_maps_boundary_variants() {
+    let too_large = extraction_to_clarity(
+      &ExtractionError::ResponseTooLarge {
+        bytes: 9,
+        max_bytes: 4,
+      },
+      "effect-1",
+      "opencode",
+      "extract_fields",
+      3,
+    );
+    assert!(matches!(
+      too_large,
+      ClarityError::AiResponseTooLarge {
+        effect_id,
+        bytes: 9,
+        max_bytes: 4
+      } if effect_id == "effect-1"
+    ));
+
+    let auth = extraction_to_clarity(
+      &ExtractionError::AuthenticationError("bad key".to_string()),
+      "effect-2",
+      "opencode",
+      "ask_question",
+      1,
+    );
+    assert!(matches!(
+      auth,
+      ClarityError::AiProviderUnavailable {
+        provider,
+        operation,
+        ..
+      } if provider == "opencode" && operation == "ask_question"
+    ));
+
+    let failed = extraction_to_clarity(
+      &ExtractionError::ParseError("bad json".to_string()),
+      "effect-3",
+      "opencode",
+      "summarize",
+      3,
+    );
+    assert!(
+      matches!(failed, ClarityError::AiCallFailed { attempts: 3, .. }),
+      "expected AiCallFailed, got {failed:?}"
+    );
   }
 
   /// Test rate limiter allows requests under limit

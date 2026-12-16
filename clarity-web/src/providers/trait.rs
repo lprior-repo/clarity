@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
+use super::opencode::PreparedProviderRequest;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -91,7 +92,7 @@ pub struct ExtractionMetadata {
 
 /// Context information for extraction
 #[allow(clippy::derive_partial_eq_without_eq)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExtractionContext {
   /// Optional context about the document type
   pub document_type: Option<String>,
@@ -180,6 +181,26 @@ pub enum ExtractionError {
   /// Unknown/unexpected error
   #[error("Unknown error: {0}")]
   Unknown(String),
+
+  /// §20A: the provider returned a body that is not valid JSON in the
+  /// expected shape. `raw` carries the exact assistant text so the §13
+  /// repair_json recovery can attempt a repair within the same effect.
+  #[error("Invalid JSON response: {detail}")]
+  InvalidJsonResponse {
+    /// Raw assistant text that failed JSON parsing.
+    raw: String,
+    /// Parser failure detail.
+    detail: String,
+  },
+
+  /// §20A: the provider response exceeded the configured byte cap.
+  #[error("Response too large: {bytes} bytes > max {max_bytes}")]
+  ResponseTooLarge {
+    /// Actual response body size in bytes.
+    bytes: u64,
+    /// Configured maximum response size in bytes.
+    max_bytes: u64,
+  },
 }
 
 /// Trait for extraction providers (`OpenAI`, `Claude`, local models, etc.)
@@ -229,6 +250,185 @@ pub trait ExtractionProvider: Send + Sync {
   /// * `Ok(())` - Provider is ready
   /// * `Err(ExtractionError)` - Provider not configured
   async fn health_check(&self) -> Result<(), ExtractionError>;
+}
+
+/// §13 question kind for generated interview questions. Wire names match
+/// `schemas/events.cue` answer payload `question_kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiQuestionKind {
+  /// A normal discovery question.
+  Normal,
+  /// A question generated from a reviewer repair finding.
+  ReviewerRepair,
+}
+
+/// §13 `ask_question` result: one generated interview question.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiQuestion {
+  /// The question text to present to the user.
+  pub question: String,
+  /// Which question family this belongs to.
+  pub question_kind: AiQuestionKind,
+  /// Optional field name this question targets (extraction schema hint).
+  pub field_hint: Option<String>,
+  /// Provider confidence in the question's relevance (0.0 to 1.0).
+  pub confidence: f64,
+  /// Provenance metadata (provider, model, timing).
+  pub metadata: ExtractionMetadata,
+}
+
+/// §13 severity for a single review finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSeverity {
+  /// Cosmetic issue.
+  Low,
+  /// Meaningful gap.
+  Medium,
+  /// Blocks release readiness.
+  High,
+  /// Hard gate failure.
+  Critical,
+}
+
+/// One rubric item verdict from a review.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+  /// Rubric item identifier (schema field name or rubric key).
+  pub rubric_item: String,
+  /// Whether the item passed.
+  pub passed: bool,
+  /// Severity when the item did not pass.
+  pub severity: ReviewSeverity,
+  /// Human-readable justification.
+  pub detail: String,
+}
+
+/// §13 `review_artifact` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewReport {
+  /// Overall pass verdict across rubric items.
+  pub passed: bool,
+  /// Per-item verdicts.
+  pub findings: Vec<ReviewFinding>,
+  /// Aggregate score (0.0 to 1.0).
+  pub overall_score: f64,
+  /// Provenance metadata (provider, model, timing).
+  pub metadata: ExtractionMetadata,
+}
+
+/// §13 `repair_json` result: a repaired JSON document plus repair evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRepairResult {
+  /// The repaired JSON value.
+  pub repaired: serde_json::Value,
+  /// Whether the repair succeeded and passed required-field validation.
+  pub success: bool,
+  /// Repair notes produced by the provider.
+  pub repair_notes: Vec<String>,
+  /// `sha256:<hex>` of the raw input that failed parsing.
+  pub original_hash: String,
+  /// `sha256:<hex>` of the canonical repaired JSON.
+  pub repaired_hash: String,
+  /// Provenance metadata (provider, model, timing).
+  pub metadata: ExtractionMetadata,
+}
+
+/// §13 `summarize` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+  /// The summary text.
+  pub text: String,
+  /// Key points extracted from the context.
+  pub key_points: Vec<String>,
+  /// Provider confidence (0.0 to 1.0).
+  pub confidence: f64,
+  /// Provenance metadata (provider, model, timing).
+  pub metadata: ExtractionMetadata,
+}
+
+/// §13 `health_check` result: provider reachability with evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+  /// Provider identifier.
+  pub provider: String,
+  /// Whether the provider answered a health probe.
+  pub healthy: bool,
+  /// Probe round-trip time in milliseconds, when measured.
+  pub latency_ms: Option<u64>,
+  /// Failure detail when unhealthy.
+  pub detail: Option<String>,
+  /// When the probe ran.
+  pub checked_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// §13 AI provider operations beyond field extraction.
+///
+/// `ExtractionProvider` carries the extraction contract; this sibling trait
+/// carries the remaining §13 operations (`ask_question`, `review_artifact`,
+/// `repair_json`, `summarize`, `status`). All are at-least-once effects: the
+/// server boundary commits the `AiCallRequested` audit event before the call
+/// and an operation-specific terminal event after (§17A.9/§19A.4).
+#[async_trait]
+pub trait AiProvider: ExtractionProvider {
+  /// Generate the next interview question from a prepared request.
+  ///
+  /// The server boundary prepares (minimize + wrap + secret-gate + hash) the
+  /// request and commits the `AiCallRequested` audit event; the provider sends
+  /// the exact prepared prompt and parses the operation-specific response.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ExtractionError`] when the provider call or response parsing
+  /// fails.
+  async fn ask_question(
+    &self,
+    prepared: &PreparedProviderRequest,
+  ) -> Result<AiQuestion, ExtractionError>;
+
+  /// Review a prepared artifact prompt against its rubric.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ExtractionError`] when the provider call or response parsing
+  /// fails.
+  async fn review_artifact(
+    &self,
+    prepared: &PreparedProviderRequest,
+  ) -> Result<ReviewReport, ExtractionError>;
+
+  /// Repair invalid JSON carried in a prepared request (§13 recovery path).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ExtractionError`] when the provider call or repair response
+  /// parsing fails; `success: false` in the result covers a parsed repair
+  /// that still violates required schema fields.
+  async fn repair_json(
+    &self,
+    prepared: &PreparedProviderRequest,
+  ) -> Result<JsonRepairResult, ExtractionError>;
+
+  /// Summarize a prepared conversation context.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ExtractionError`] when the provider call or response parsing
+  /// fails.
+  async fn summarize(
+    &self,
+    prepared: &PreparedProviderRequest,
+  ) -> Result<Summary, ExtractionError>;
+
+  /// Probe provider reachability and report status with evidence.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`ExtractionError`] when the probe cannot be executed at all
+  /// (client build failure); an unreachable provider is reported as
+  /// `healthy: false`, not as an error.
+  async fn status(&self) -> Result<ProviderStatus, ExtractionError>;
 }
 
 #[cfg(test)]

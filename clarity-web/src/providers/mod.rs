@@ -17,8 +17,13 @@ pub mod resolution;
 mod r#trait;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use opencode::{OpenCodeProvider, OpenCodeProviderOptions};
+pub use opencode::{
+  OpenCodeProvider, OpenCodeProviderOptions, PreparedProviderRequest, ASK_QUESTION_INSTRUCTION,
+  EXTRACTION_INSTRUCTION, REPAIR_JSON_INSTRUCTION, REVIEW_ARTIFACT_INSTRUCTION,
+  SUMMARIZE_INSTRUCTION,
+};
 pub use r#trait::{
-  ExtractedFields, ExtractionContext, ExtractionError, ExtractionMetadata, ExtractionProvider,
-  FieldExtraction, FieldType, SchemaField,
+  AiProvider, AiQuestion, AiQuestionKind, ExtractedFields, ExtractionContext, ExtractionError,
+  ExtractionMetadata, ExtractionProvider, FieldExtraction, FieldType, JsonRepairResult,
+  ProviderStatus, ReviewFinding, ReviewReport, ReviewSeverity, SchemaField, Summary,
 };
