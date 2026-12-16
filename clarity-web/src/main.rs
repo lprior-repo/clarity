@@ -372,6 +372,19 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {
   let store = open_store(command, Some(session_id.to_string()))?;
   let events = interview::load(&store, command, session_id)?;
+  // §18A.1: refresh the durable projection_status record from the committed log
+  // so the projection_status keyspace carries a per-session snapshot. The write
+  // is best-effort; a failure here must not block the read-only status command.
+  let projection = events
+    .iter()
+    .rev()
+    .find(|event| event.event_type == "JsonlProjectionWritten");
+  let _ = store.write_projection_status(
+    session_id,
+    projection.map_or("pending", |_| "written"),
+    projection.map(|event| event.seq),
+    projection.map(|event| event.created_at.clone()),
+  );
   interview::summary(command, session_id, &events)
 }
 

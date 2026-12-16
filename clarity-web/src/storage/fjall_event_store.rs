@@ -46,6 +46,10 @@ const DERIVED_INDEX_SCHEMA_VERSION: &str = "1.0.0";
 const MAX_GATE_RESULT_VALUE_BYTES: usize = 256 * 1024;
 const GATE_RESULT_SCHEMA_VERSION: &str = "1.0.0";
 
+/// §18A.1 `projection_status` keyspace cap and stored-value schema version.
+const MAX_PROJECTION_STATUS_VALUE_BYTES: usize = 64 * 1024;
+const PROJECTION_STATUS_SCHEMA_VERSION: &str = "1.0.0";
+
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {
     return false;
@@ -88,6 +92,9 @@ pub enum FjallStoreError {
 
   #[error("gate result value is {size_bytes} bytes, exceeding the 256 KiB gate_results keyspace cap")]
   GateResultValueTooLarge { size_bytes: usize },
+
+  #[error("projection status value is {size_bytes} bytes, exceeding the 64 KiB projection_status keyspace cap")]
+  ProjectionStatusValueTooLarge { size_bytes: usize },
 
   #[error("a batch must contain 1 to 128 consecutive events from one session")]
   InvalidBatch,
@@ -646,6 +653,79 @@ impl FjallEventStore {
       .transpose()
   }
 
+  /// §18A.1: persist the latest projection status under the projection_status
+  /// keyspace, keyed by `[session_id_hash_16]`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::ProjectionStatusValueTooLarge`] when the record
+  /// exceeds the 64 KiB cap, or a storage error on serialization/write failure.
+  pub fn write_projection_status(
+    &self,
+    session_id: &str,
+    status: &str,
+    last_seq: Option<u64>,
+    written_at: Option<String>,
+  ) -> Result<(), FjallStoreError> {
+    let stored = ProjectionStatus {
+      status: status.to_string(),
+      last_seq,
+      written_at,
+      schema_version: PROJECTION_STATUS_SCHEMA_VERSION.to_string(),
+      updated_at: Utc::now().to_rfc3339(),
+    };
+    let value = serde_json::to_vec(&stored).map_err(|error| FjallStoreError::Serialization {
+      message: error.to_string(),
+    })?;
+    if value.len() > MAX_PROJECTION_STATUS_VALUE_BYTES {
+      return Err(FjallStoreError::ProjectionStatusValueTooLarge {
+        size_bytes: value.len(),
+      });
+    }
+    let key = session_key_prefix(session_id);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self
+      .projection_status
+      .insert(&key, value)
+      .map_err(FjallStoreError::from)?;
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
+    Ok(())
+  }
+
+  /// §18A.1: read the persisted projection status for one session. A corrupt
+  /// record fails with [`FjallStoreError::StorageCorruptionDetected`] so callers
+  /// mark the projection unknown instead of trusting the cache.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::StorageCorruptionDetected`] on deserialization
+  /// failure or a storage error on read failure.
+  pub fn read_projection_status(
+    &self,
+    session_id: &str,
+  ) -> Result<Option<ProjectionStatus>, FjallStoreError> {
+    let key = session_key_prefix(session_id);
+    self
+      .projection_status
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| -> Result<ProjectionStatus, FjallStoreError> {
+        serde_json::from_slice(value.as_ref()).map_err(|error| {
+          FjallStoreError::StorageCorruptionDetected {
+            seq: 0,
+            reason: format!("projection_status value is corrupt: {error}"),
+          }
+        })
+      })
+      .transpose()
+  }
+
   /// Return newest sessions first. The exclusive cursor encodes timestamp and
   /// session ID, so ties remain stable and the cursor needs no separate lookup.
   ///
@@ -820,6 +900,18 @@ fn gate_result_key(session_id: &str, gate_idx: u16) -> Vec<u8> {
   let mut key = session_key_prefix(session_id);
   key.extend_from_slice(&gate_idx.to_be_bytes());
   key
+}
+
+/// §18A.1 `projection_status` value: the latest projection outcome plus
+/// derived-record fields. Keyed by `[session_id_hash_16]` (one record per
+/// session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionStatus {
+  pub status: String,
+  pub last_seq: Option<u64>,
+  pub written_at: Option<String>,
+  pub schema_version: String,
+  pub updated_at: String,
 }
 
 /// §18A.1 `gate_results` key suffix: the index of `gate_id` in the canonical gate
@@ -1239,6 +1331,44 @@ mod tests {
     assert_eq!(stored.schema_version, GATE_RESULT_SCHEMA_VERSION);
     // A different session has no gate result under its own prefix.
     assert!(store.read_gate_result("other-sess", 1).expect("read").is_none());
+  }
+
+  #[test]
+  fn projection_status_round_trip_per_session_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    store
+      .write_projection_status("proj-sess", "written", Some(9), Some("2026-12-15T00:00:00Z".into()))
+      .expect("write projection status");
+    let stored = store
+      .read_projection_status("proj-sess")
+      .expect("read projection status")
+      .expect("projection status present");
+    assert_eq!(stored.status, "written");
+    assert_eq!(stored.last_seq, Some(9));
+    assert_eq!(stored.schema_version, PROJECTION_STATUS_SCHEMA_VERSION);
+    // A different session has no projection status under its own prefix.
+    assert!(store.read_projection_status("other-sess").expect("read").is_none());
+  }
+
+  #[test]
+  fn corrupt_projection_status_fails_read_with_storage_corruption() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    // §18A.1: inject a corrupt projection_status record so the read hits the
+    // deserialization failure path; callers mark the projection unknown.
+    let key = session_key_prefix("corrupt-proj");
+    store
+      .projection_status
+      .insert(&key, b"not-valid-json".to_vec())
+      .expect("inject corrupt projection status");
+    let err = store
+      .read_projection_status("corrupt-proj")
+      .expect_err("corrupt projection status must fail");
+    assert!(matches!(
+      err,
+      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+    ));
   }
 
   #[test]
