@@ -15,7 +15,7 @@
   ],
   "technical_details": {
     "languages": ["Rust"],
-    "frameworks": ["Dioxus 0.7", "redb", "thiserror"],
+    "frameworks": ["redb", "thiserror"],
     "tools": ["bd (beads)", "moon", "cue"]
   }
 }

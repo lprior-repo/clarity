@@ -79,11 +79,16 @@ Complete guide to redb-based persistence:
 - Immediate write pattern with ACID guarantees
 - Automatic backup system with daily rotation
 - Schema versioning and data migration
-- Integration with Dioxus reactive state
 
 ---
 
 ## Architecture Diagrams
+
+> **Status**: These diagrams describe the original Dioxus-based Discover
+> design. The Dioxus UI has been removed and the Web UI is deferred
+> (MASTER_DOC §30); Progressive Discover validation and KIRK compilation
+> now live in `clarity-web/src/kirk/` (`progressive_discover.rs`,
+> `terminal_integration.rs`) behind the `clarity` CLI.
 
 ### High-Level Overview
 

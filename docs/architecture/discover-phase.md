@@ -13,6 +13,13 @@ The Discover phase is the initial entry point for users to capture their problem
 
 ## Mode Flows
 
+> **Status**: The Express/Guided dual-mode Dioxus UI has been removed.
+> Progressive Discover (freeform input → extraction → field-by-field
+> confirmation → KIRK compilation) is implemented as validation and
+> compilation types in `clarity-web/src/kirk/progressive_discover.rs`
+> with OpenCode terminal integration; the Web UI is deferred
+> (MASTER_DOC §30).
+
 ### Express Mode
 
 Express mode enables freeform input with AI-powered field extraction for users who prefer to write naturally without structured prompts.

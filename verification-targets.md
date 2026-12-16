@@ -33,7 +33,7 @@ not by line count. The skill spec says exactly this:
 > profile, and writes machine-readable obligations only."*
 
 Concretely: a `serde_json::to_string` call is not behavior-affecting — it is exercised
-by integration tests and is the library's contract, not ours. A `ServerFn` boundary
+by integration tests and is the library's contract, not ours. A server-function boundary
 that turns user input into a stored entity IS behavior-affecting and warrants a refinement
 spec. Targeting the former inflates the ledger with obligations that test nothing the
 type system doesn't already check.
@@ -50,7 +50,7 @@ type system doesn't already check.
 | **T** | TLA+ | Temporal workflows: bead lifecycles, retries, leases, batch ordering, lease renewal. |
 | **L** | Loom | Concurrent code with `Send + Sync` interactions, channel ordering, spawn/join correctness. |
 | **M** | Miri | `unsafe` blocks (none currently — `unsafe_code = "forbid"` in workspace). |
-| **X** | exercise-only (no proof) | Glue code, serde boundaries, Dioxus component shells, CLI argument dispatch, config parsing. Test-covered, not proof-covered. |
+| **X** | exercise-only (no proof) | Glue code, serde boundaries, CLI argument dispatch, config parsing. Test-covered, not proof-covered. |
 | **—** | out of scope | Generated code, integration test fixtures, dev-only modules. |
 
 A module may carry multiple lanes. The first letter is the *primary* lane; subscripts
@@ -180,7 +180,7 @@ snapshot-consistency temporal property. Owned by `tla-plus` once contracts land.
 
 | File | LOC | Primary lane | Secondary | Rationale |
 |------|----:|--------------|-----------|-----------|
-| `server.rs` | 2,682 | **L** + **T** | — | The Dioxus server boundary. **Clippy hotspot** (53 errors, mostly inside `#[cfg(test)] mod tests`). Real verification target is the `ServerFn` boundary contract, not the test body. Loom for concurrent handler dispatch; TLA+ for request lifecycle. |
+| `server.rs` | 2,682 | **L** + **T** | — | The Planner server-function boundary. **Clippy hotspot** (53 errors, mostly inside `#[cfg(test)] mod tests`). Real verification target is the server-function boundary contract, not the test body. Loom for concurrent handler dispatch; TLA+ for request lifecycle. |
 | `intent/cli/*.rs` | ~600 | **X** | P | CLI argument parsing — exercise-only with proptest on flag validation. |
 
 ### 5.9 `clarity-web/src/providers/`
@@ -235,7 +235,7 @@ Phase 4 — intent/types + intent/parser
 Phase 5 — intent/quality/* + intent/validation/*
    proptest-heavy; covers the largest LOC volume.
 
-Phase 6 — server.rs ServerFn boundary
+Phase 6 — server.rs server-function boundary
    Loom for concurrent handler dispatch; TLA+ for request lifecycle.
 
 Phase 7 — remaining intent submodules + pme + lattice + kirk
@@ -252,8 +252,8 @@ The following are **not** in this verification program:
 
 - **Line-by-line proofs.** Refused. The cost-benefit ratio is wrong and the
   proof obligations would be vacuous for glue code.
-- **UI rendering proofs.** Dioxus components are exercised by Playwright E2E
-  tests, not refinement proofs.
+- **UI rendering proofs.** The Web UI is deferred (MASTER_DOC §30); the
+  Playwright specs exercise the UI when it returns, not refinement proofs.
 - **Pure serde round-trips.** Covered by proptest properties, not Verus.
 - **The test bodies themselves** (e.g. the 53 clippy errors in `server.rs`'s
   `#[cfg(test)]` module). Tests get exercise coverage; they don't get

@@ -21,8 +21,7 @@ clarity-web/
 │   ├── pme/           # Product management (Discover, Define, Develop)
 │   ├── providers/     # AI extraction providers
 │   ├── storage/       # Data persistence (JSONL, redb)
-│   ├── config/        # AI configuration management
-│   └── ui/            # Dioxus UI components
+│   └── config/        # AI configuration management
 ```
 
 ## Usage

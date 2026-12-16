@@ -223,17 +223,14 @@ CONFIRMING_FIELDS sub-states:
 
 ### Component Structure
 
+> The six-phase web UI container was superseded by the Kirk modules below;
+> the Web UI is deferred (MASTER_DOC §30).
+
 ```
-clarity-web/src/components/discover/
-├── progressive_discover.rs     # Main container (state machine)
-├── phases/
-│   ├── prompt_phase.rs         # Phase 1: Scaffolding + textarea
-│   ├── extracting_phase.rs     # Phase 2: Loading animation
-│   ├── confirm_phase.rs        # Phase 3: Chat-style wizard
-│   ├── preview_phase.rs        # Phase 4: Summary + brutal truths
-│   ├── kirk_compilation_phase.rs  # Phase 5: KIRK generation
-│   └── locked_phase.rs         # Phase 6: Collapsed/handoff
-├── state.rs                    # State types & InterrogationTranscript
+clarity-web/src/kirk/
+├── progressive_discover.rs     # Progressive Discover validation + KIRK contract types
+├── terminal_integration.rs     # OpenCode terminal client (v2 terminal bridge)
+├── types.rs                    # KIRK contract types (pre/postconditions, invariants)
 └── mod.rs                      # Module exports
 ```
 
@@ -431,8 +428,6 @@ User: [must address each hole or revise scenario]
 
 ### External Dependencies (Existing)
 
-- `dioxus` ^0.7 - Frontend framework
-- `dioxus-fullstack` - Server functions
 - `chrono` - Timestamps
 - `serde` - Serialization
 - `itertools` - Iteration utilities
@@ -545,7 +540,7 @@ None planned - using existing infrastructure.
 ## References
 
 - PRD: /home/lewis/src/clarity/docs/PRD-ProgressiveDiscover.md
-- Existing code: clarity-web/src/components/discover/
+- Existing code: clarity-web/src/kirk/
 - Server functions: clarity-web/src/server.rs
 - Providers: clarity-web/src/providers/
 

@@ -47,10 +47,8 @@ repository = "https://github.com/lprior-repo/clarity"
 authors = ["Lewis <priorlewis43@gmail.com>"]
 
 [workspace.dependencies]
-dioxus = { version = "0.7.3" }
 redb = "2.1"
 fjall = "3.1.4"
-dioxus-fullstack = { version = "0.7.3", features = ["server"] }
 tokio = { version = "1.0", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt"] }
 futures = "0.3"

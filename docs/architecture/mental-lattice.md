@@ -884,49 +884,6 @@ cargo test --package clarity-web --lib lattice::coverage
 
 ## Integration with UI
 
-### Reactivity
-
-Lattice functions are pure and deterministic, making them ideal for Dioxus reactivity:
-
-```rust
-let quality_score = use_resource(move || {
-    let answers = answers.read().clone();
-    async move {
-        quality::calculate_quality(&answers, &ears, &inversion)
-    }
-});
-
-// Auto-update when answers change
-if let Some(Ok(score)) = quality_score.read().as_ref() {
-    rsx! {
-        QualityScoreBar { score: score.overall }
-    }
-}
-```
-
-### Error Display
-
-Convert lattice errors to user-friendly messages:
-
-```rust
-match lattice_result {
-    Ok(output) => render_output(output),
-    Err(EarsError::UnrecognizedPattern(line)) => {
-        rsx! {
-            ErrorMessage {
-                "Couldn't parse: {line}"
-                "Try using 'The system shall...' format"
-            }
-        }
-    }
-    Err(QualityError::InsufficientScore) => {
-        rsx! {
-            QualityGateBlocker {
-                "Quality score too low"
-                "Address the highlighted issues before continuing"
-            }
-        }
-    }
-    _ => rsx! { ErrorMessage { "An error occurred" } }
-}
-```
+Web UI is deferred (see MASTER_DOC §30). Lattice functions are pure and
+deterministic, so they plug into any client — the CLI, the Kirk terminal
+integration, or a future web UI — without change.
