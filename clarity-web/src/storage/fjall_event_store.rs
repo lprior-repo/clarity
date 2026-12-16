@@ -1841,8 +1841,10 @@ fn events_schema_hash() -> String {
 /// §18A.1: schema stamps of `schemas/events.cue` revisions that predate the
 /// current one. Sessions written under a prior revision remain loadable; the
 /// payload validator still runs against the current schema at load.
-static PRIOR_EVENT_SCHEMA_HASHES: &[&str] =
-  &["sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd"];
+static PRIOR_EVENT_SCHEMA_HASHES: &[&str] = &[
+  "sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd",
+  "sha256:849b8a3c5a941182036a3940d756021fc7786db5c602b69ca4e2b5dd8d102a87",
+];
 
 /// §18A.1 stored-value cap for the named keyspace. Keysspaces without a
 /// writer path yet are unbounded until their writer lands.
@@ -2019,9 +2021,9 @@ pub(crate) fn event_kind_for(event_type: &str) -> &'static str {
 /// because it would launder untyped effects. CUE struct fields are open by
 /// default, so the per-kind checks enforce the type, enum, digest-shape and
 /// bound constraints of every field that is present and never require
-/// optional fields. A payload without a `kind` discriminator carries no
-/// closed-union constraint here; requiring `kind` itself is tracked
-/// separately (cl-mx9l).
+/// optional fields. Every payload must carry its `kind` discriminator, and the
+/// `answer` family is closed (§19A.3): undeclared keys and missing required
+/// fields are rejected.
 #[allow(clippy::too_many_lines)]
 fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Result<(), String> {
   let expected_kind = expected_kind_for_event_type(event_type)?;
@@ -2029,7 +2031,7 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
     return Err("payload must be a JSON object".to_string());
   };
   let Some(kind) = object.get("kind") else {
-    return Ok(());
+    return Err("payload.kind is required".to_string());
   };
   let kind = kind
     .as_str()
@@ -2050,11 +2052,23 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
       optional_str(object, "changed_question")?;
     }
     "answer" => {
+      reject_unknown_keys(object, ANSWER_PAYLOAD_KEYS)?;
+      require_field(object, "command")?;
+      require_field(object, "question_id")?;
+      require_field(object, "question_kind")?;
+      require_field(object, "normalized_answer_hash")?;
+      require_field(object, "supported_gate_ids")?;
+      optional_str(object, "command")?;
+      optional_str(object, "destination_state")?;
       optional_str(object, "question_id")?;
       optional_enum(object, "question_kind", &["normal", "reviewer-repair"])?;
       optional_sha256(object, "normalized_answer_hash")?;
       optional_str(object, "raw_answer_ref")?;
       optional_str_array(object, "supported_gate_ids")?;
+      optional_str(object, "answer")?;
+      optional_str(object, "section")?;
+      optional_str(object, "phase")?;
+      optional_str(object, "source_event_id")?;
     }
     "gate" => {
       optional_str(object, "gate_id")?;
@@ -2164,6 +2178,47 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
     }
   }
   Ok(())
+}
+
+/// Keys the closed `#AnswerPayload` admits (`schemas/events.cue`). `answer`,
+/// `section` and `phase` are written by the interview CLI; `source_event_id` by
+/// `interview revise`.
+const ANSWER_PAYLOAD_KEYS: &[&str] = &[
+  "kind",
+  "command",
+  "destination_state",
+  "question_id",
+  "question_kind",
+  "normalized_answer_hash",
+  "raw_answer_ref",
+  "supported_gate_ids",
+  "answer",
+  "section",
+  "phase",
+  "source_event_id",
+];
+
+/// §19A.1/§19A.3: a closed payload rejects any key its schema does not declare.
+fn reject_unknown_keys(
+  object: &serde_json::Map<String, serde_json::Value>,
+  allowed: &[&str],
+) -> Result<(), String> {
+  match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+    None => Ok(()),
+    Some(key) => Err(format!("payload.{key} is not a declared field")),
+  }
+}
+
+/// §19A.1: a required payload field must be present.
+fn require_field(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  if object.contains_key(field) {
+    Ok(())
+  } else {
+    Err(format!("payload.{field} is required"))
+  }
 }
 
 fn optional_str(
@@ -2332,7 +2387,7 @@ mod tests {
       seq: 1,
       event_id: "cap-1".into(),
       event_type: "InterviewStarted".into(),
-      payload: serde_json::json!({"blob": big}),
+      payload: serde_json::json!({"kind": "session", "blob": big}),
       created_at: "2026-01-01T00:00:00Z".into(),
       idempotency_key: "cap-start".into(),
       schema_version: "1.0.0".into(),
@@ -2792,7 +2847,7 @@ mod tests {
       seq: 1,
       event_id: "atomic-1".into(),
       event_type: "InterviewStarted".into(),
-      payload: serde_json::json!({"profile": "rust-cli"}),
+      payload: serde_json::json!({"kind": "session", "profile": "rust-cli"}),
       created_at: "2026-01-01T00:00:00Z".into(),
       idempotency_key: "atomic-start".into(),
       schema_version: "1.0.0".into(),
@@ -2905,7 +2960,7 @@ mod tests {
       seq: 1,
       event_id: "first".into(),
       event_type: "InterviewStarted".into(),
-      payload: serde_json::json!({"profile":"rust-cli"}),
+      payload: serde_json::json!({"kind": "session", "profile": "rust-cli"}),
       created_at: "2026-01-01T00:00:00Z".into(),
       idempotency_key: "start".into(),
       schema_version: "1.0.0".into(),
@@ -2986,7 +3041,7 @@ mod tests {
     let dir = tempfile::tempdir()?;
     let store = FjallEventStore::open(dir.path())?;
     let mut event = fixture();
-    event.payload = serde_json::json!({"blob": "x".repeat(1_048_577)});
+    event.payload = serde_json::json!({"kind": "session", "blob": "x".repeat(1_048_577)});
     let error = store
       .append_event_sync_all(&event)
       .expect_err("oversized event");
@@ -3083,6 +3138,71 @@ mod tests {
     assert!(error.contains("generic"));
   }
 
+  /// §19A.1: `kind` is required on every payload, including answers.
+  #[test]
+  fn payload_without_kind_is_rejected() {
+    let error = validate_event_payload("UserAnswerRecorded", &serde_json::json!({"answer": "x"}))
+      .expect_err("missing kind");
+    assert!(error.contains("payload.kind is required"));
+  }
+
+  /// §19A: an answer payload is a closed union branch; an undeclared key fails
+  /// closed instead of riding along as unvalidated data.
+  #[test]
+  fn answer_payload_rejects_undeclared_key() {
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let error = validate_event_payload(
+      "UserAnswerRecorded",
+      &serde_json::json!({
+        "kind": "answer",
+        "question_id": "q-1",
+        "question_kind": "normal",
+        "normalized_answer_hash": hash,
+        "supported_gate_ids": [],
+        "smuggled": true,
+      }),
+    )
+    .expect_err("undeclared key");
+    assert!(error.contains("payload.smuggled is not a declared field"));
+  }
+
+  /// §19A: a required answer field may not be omitted.
+  #[test]
+  fn answer_payload_requires_question_id() {
+    let hash = format!("sha256:{}", "a".repeat(64));
+    let error = validate_event_payload(
+      "UserAnswerRecorded",
+      &serde_json::json!({
+        "kind": "answer",
+        "command": "interview answer",
+        "question_kind": "normal",
+        "normalized_answer_hash": hash,
+        "supported_gate_ids": [],
+      }),
+    )
+    .expect_err("missing question_id");
+    assert!(error.contains("payload.question_id is required"));
+  }
+
+  /// §19A: a complete answer payload with declared keys passes.
+  #[test]
+  fn well_formed_answer_payload_is_accepted() {
+    let hash = format!("sha256:{}", "a".repeat(64));
+    validate_event_payload(
+      "UserAnswerRecorded",
+      &serde_json::json!({
+        "kind": "answer",
+        "command": "interview answer",
+        "question_id": "q-1",
+        "question_kind": "normal",
+        "normalized_answer_hash": hash,
+        "supported_gate_ids": ["ears"],
+        "raw_answer_ref": "raw/answer-1",
+      }),
+    )
+    .expect("well formed answer");
+  }
+
   /// §17A.9.1: a known kind that does not match the event type's closed-union
   /// branch fails closed.
   #[test]
@@ -3107,7 +3227,18 @@ mod tests {
   fn every_closed_union_pair_is_accepted() {
     assert!(!EVENT_TYPE_KINDS.is_empty());
     for (event_type, kind) in EVENT_TYPE_KINDS {
-      let payload = serde_json::json!({"kind": kind});
+      let payload = if *kind == "answer" {
+        serde_json::json!({
+          "kind": "answer",
+          "command": "interview answer",
+          "question_id": "q-1",
+          "question_kind": "normal",
+          "normalized_answer_hash": format!("sha256:{}", "a".repeat(64)),
+          "supported_gate_ids": [],
+        })
+      } else {
+        serde_json::json!({"kind": kind})
+      };
       assert!(
         validate_event_payload(event_type, &payload).is_ok(),
         "event_type {event_type} must accept kind {kind}"

@@ -174,14 +174,15 @@ fn reject_mislabeled_answer_before_replay() -> TestResult {
   let mut misplaced = event(2, "second")?;
   misplaced.event_type = "UserAnswerRecorded".into();
   misplaced.payload = json!({"answer":"A user", "section":"Target Persona"});
-  db.append_batch_sync_all(&[event(1, "first")?, misplaced])?;
-  drop(db);
-  let output = cli(root.path())
-    .args(["interview", "resume", SESSION])
-    .output()?;
-  assert_eq!(output.status.code(), Some(7));
-  let error: Value = serde_json::from_slice(&output.stderr)?;
-  assert_eq!(error["error"]["error_code"], "InvalidHistory");
+  // §19A.1: a UserAnswerRecorded payload must be a closed `answer` payload; the
+  // mislabeled one is refused at commit, so it can never reach replay.
+  let error = db
+    .append_batch_sync_all(&[event(1, "first")?, misplaced])
+    .err();
+  assert!(matches!(
+    error,
+    Some(FjallStoreError::EventPayloadSchemaInvalid { seq: 2, .. })
+  ));
   Ok(())
 }
 

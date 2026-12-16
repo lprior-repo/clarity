@@ -220,14 +220,20 @@ package schema
 	failed_gates?: [...string]
 }
 
-#AnswerPayload: {
+#AnswerPayload: close({
 	kind: "answer"
+	command: string
+	destination_state?: string
 	question_id: string
 	question_kind: "normal" | "reviewer-repair"
 	normalized_answer_hash: string & =~"^sha256:[a-f0-9]{64}$"
 	raw_answer_ref?: string
 	supported_gate_ids: [...string]
-}
+	answer?: string
+	section?: string
+	phase?: string
+	source_event_id?: string
+})
 
 #GatePayload: {
 	kind: "gate"

@@ -737,22 +737,28 @@ fn cmd_answer(
   if answer.trim().is_empty() {
     return ReducerDecision::reject(current, ReducerError::InputTooLarge);
   }
-  let mut d = ReducerDecision::accept(current, LockAction::None);
   let payload = input
     .answer_payload
     .clone()
     .unwrap_or_else(|| json!({ "answer": answer.trim() }));
-  let mut answer_event = build_event(
-    ctx,
-    next_base_seq(prefix),
-    "UserAnswerRecorded",
-    current,
-    payload,
-  );
+  let is_normal = payload.get("question_kind").and_then(Value::as_str) == Some("normal");
+  // §9: normal questions stop at the cap; the session never asks question 101.
+  let normal_before = normal_answer_count(prefix);
+  if current == SessionState::Interviewing && is_normal && normal_before >= NORMAL_QUESTIONING_CAP {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  let mut seq = next_base_seq(prefix);
+  let idempotency_key = answer_idempotency_key(&input.session_id, &payload, prefix);
+  let mut answer_event = build_event(ctx, seq, "UserAnswerRecorded", current, payload);
+  if let Some(key) = idempotency_key {
+    answer_event.idempotency_key = key;
+  }
   if let Some(actor) = input.actor.as_ref() {
     answer_event.actor.clone_from(actor);
   }
   d.pre_effect_events.push(answer_event);
+  seq += 1;
   d.shell_effects.push(ShellEffect::GateCalculation);
   d.derived_index_updates.push(DerivedIndexUpdate {
     index: "answer_count".into(),
@@ -764,7 +770,29 @@ fn cmd_answer(
       + 1)
       .to_string(),
   });
+  // §9: the answer that reaches the cap freezes normal questioning in the same
+  // commit and hands the session to the six-reviewer panel.
+  if is_normal && normal_before + 1 == NORMAL_QUESTIONING_CAP {
+    d.pre_effect_events
+      .push(build_event(ctx, seq, "NormalQuestioningFrozen", current, json!({})));
+    d.result_state = SessionState::Reviewing;
+    d.shell_effects.push(ShellEffect::ReviewerPanel);
+  }
   d
+}
+
+/// §19A.7: `answer:<session_id>:<question_id>:<answer_revision>`, where the
+/// revision counts prior committed answers to the same question. Payloads that
+/// carry no `question_id` keep the envelope-derived key.
+fn answer_idempotency_key(session_id: &str, payload: &Value, prefix: &[EventEnvelope]) -> Option<String> {
+  let question_id = payload.get("question_id").and_then(Value::as_str)?;
+  let revision = prefix
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded")
+    .filter(|e| e.payload.get("question_id").and_then(Value::as_str) == Some(question_id))
+    .count()
+    + 1;
+  Some(format!("answer:{session_id}:{question_id}:{revision}"))
 }
 
 fn cmd_done(
@@ -1748,5 +1776,104 @@ mod tests {
       Some(SessionState::Aborted)
     );
     assert_eq!(SessionState::after_event("BogusEvent"), None);
+  }
+
+  /// Committed normal answer `seq` to `question_id`, as the reducer appends it.
+  fn normal_answer_at(seq: u64, question_id: &str) -> EventEnvelope {
+    EventEnvelope {
+      session_id: "sess-1".into(),
+      seq,
+      event_id: format!("evt-{seq}"),
+      event_type: "UserAnswerRecorded".into(),
+      payload: json!({
+        "kind": "answer",
+        "question_id": question_id,
+        "question_kind": "normal",
+        "normalized_answer_hash": format!("sha256:{}", "0".repeat(64)),
+        "supported_gate_ids": [],
+        "answer": "a",
+      }),
+      created_at: "t".into(),
+      idempotency_key: format!("answer:sess-1:{question_id}:{seq}"),
+      schema_version: SCHEMA_VERSION.into(),
+      actor: "User".into(),
+      prev_event_hash: None,
+      event_hash: None,
+    }
+  }
+
+  fn normal_answer_input(question_id: &str) -> ValidatedInput {
+    ValidatedInput {
+      answer: Some("a real answer".into()),
+      answer_payload: Some(json!({
+        "kind": "answer",
+        "question_id": question_id,
+        "question_kind": "normal",
+        "normalized_answer_hash": format!("sha256:{}", "1".repeat(64)),
+        "supported_gate_ids": [],
+        "answer": "a real answer",
+      })),
+      ..input()
+    }
+  }
+
+  /// §9: the 101st normal answer is refused; the cap is never exceeded.
+  #[test]
+  fn normal_answer_beyond_cap_is_rejected() {
+    let prefix: Vec<EventEnvelope> = (1..=u64::from(NORMAL_QUESTIONING_CAP))
+      .map(|seq| normal_answer_at(seq, &format!("q-{seq}")))
+      .collect();
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &normal_answer_input("q-extra"),
+      "t",
+      &prefix,
+    );
+    assert!(!d.accepted);
+    assert_eq!(d.error, Some(ReducerError::CommandNotAllowedInState));
+    assert!(d.pre_effect_events.is_empty());
+  }
+
+  /// §9: the answer that reaches the cap freezes normal questioning in the
+  /// same commit and routes the session to the reviewer panel.
+  #[test]
+  fn answer_reaching_cap_freezes_and_starts_reviewers() {
+    let prefix: Vec<EventEnvelope> = (1..u64::from(NORMAL_QUESTIONING_CAP))
+      .map(|seq| normal_answer_at(seq, &format!("q-{seq}")))
+      .collect();
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &normal_answer_input("q-last"),
+      "t",
+      &prefix,
+    );
+    assert!(d.accepted);
+    let types: Vec<&str> = d
+      .pre_effect_events
+      .iter()
+      .map(|e| e.event_type.as_str())
+      .collect();
+    assert_eq!(types, ["UserAnswerRecorded", "NormalQuestioningFrozen"]);
+    assert_eq!(d.result_state, SessionState::Reviewing);
+    assert!(d.shell_effects.contains(&ShellEffect::ReviewerPanel));
+  }
+
+  /// §19A.7: a revision of an answered question gets its own stable key.
+  #[test]
+  fn answer_idempotency_key_counts_question_revisions() {
+    let prefix = vec![normal_answer_at(2, "q-a")];
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &normal_answer_input("q-a"),
+      "t",
+      &prefix,
+    );
+    assert_eq!(
+      d.pre_effect_events[0].idempotency_key,
+      "answer:sess-1:q-a:2"
+    );
   }
 }

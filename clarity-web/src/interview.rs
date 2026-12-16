@@ -1,4 +1,8 @@
 pub mod bead;
+// §10 runtime cutover pending: the loader is exercised by tests only until the
+// 17-slot runtime sequence is mapped onto the CUE bank (see question_loader.rs).
+#[cfg(test)]
+pub mod question_loader;
 use super::{
   json, open_store, session_event, state_after_event, storage_failure, CliFailure, CliOutput,
   EventEnvelope, FjallEventStore, Uuid, Value,
@@ -768,15 +772,21 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
           "changed_question":question_slug(index)
         })
       } else {
-        let answer = if position == question {
-          Some(text.as_str())
-        } else {
-          original.payload.get("answer").and_then(Value::as_str)
-        };
-        json!({
-          "section":original.payload.get("section"), "answer":answer,
-          "source_event_id":original.event_id
-        })
+        // Carry the original payload forward so its `kind` and closed answer
+        // fields survive; only the revised question's answer and hash change.
+        let mut payload = original.payload.clone();
+        if let Some(object) = payload.as_object_mut() {
+          object.insert("source_event_id".into(), json!(original.event_id));
+          if position == question {
+            let normalized = text.trim().to_lowercase();
+            object.insert("answer".into(), json!(text.trim()));
+            object.insert(
+              "normalized_answer_hash".into(),
+              json!(canonical_sha256(normalized.as_bytes())),
+            );
+          }
+        }
+        payload
       };
       event
     })
