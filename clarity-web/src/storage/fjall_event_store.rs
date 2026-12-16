@@ -216,12 +216,11 @@ impl From<FjallStoreError> for crate::domain::error::ClarityError {
   /// Lock/concurrency failures map to exit 6; corruption and other storage
   /// failures map to exit 7 (`StorageCorruptionDetected` / internal).
   fn from(error: FjallStoreError) -> Self {
-    use crate::domain::error::ClarityError;
     match error {
       FjallStoreError::SessionLockOwnerMismatch {
         session_id,
         attempted_owner_token,
-      } => ClarityError::SessionLockOwnerMismatch {
+      } => Self::SessionLockOwnerMismatch {
         session_id,
         attempted_owner_token,
       },
@@ -229,12 +228,12 @@ impl From<FjallStoreError> for crate::domain::error::ClarityError {
         session_id,
         owner_token,
         expired_at,
-      } => ClarityError::SessionLockExpiredDuringCommand {
+      } => Self::SessionLockExpiredDuringCommand {
         session_id,
         owner_token,
         expired_at,
       },
-      other => ClarityError::Internal(other.to_string()),
+      other => Self::Internal(other.to_string()),
     }
   }
 }
@@ -426,11 +425,13 @@ fn compute_acquire(
   Ok(lock)
 }
 
-/// §21 release-on-error guard: holds an acquired session lock and releases it
-/// when the guard drops — on every return path, including `?` error propagation
-/// and panics. A command that fails mid-flight must not leave the lock held
-/// (§8A.2 abort row commits `SessionLockReleased`; this is the error-path
-/// equivalent). Release errors are ignored: the guard is best-effort cleanup.
+/// §21 release-on-error guard.
+///
+/// Holds an acquired session lock and releases it when the guard drops — on
+/// every return path, including `?` error propagation and panics. A command
+/// that fails mid-flight must not leave the lock held (§8A.2 abort row commits
+/// `SessionLockReleased`; this is the error-path equivalent). Release errors
+/// are ignored: the guard is best-effort cleanup.
 pub struct SessionLockGuard<'a> {
   store: &'a FjallEventStore,
   session_id: String,
@@ -449,7 +450,7 @@ impl<'a> SessionLockGuard<'a> {
 
   /// Take the lock out of the guard, disabling the drop-time release (used when
   /// the caller commits the release itself in the same batch as events).
-  pub fn disable(&mut self) -> Option<SessionLock> {
+  pub const fn disable(&mut self) -> Option<SessionLock> {
     self.lock.take()
   }
 }
@@ -462,12 +463,14 @@ impl Drop for SessionLockGuard<'_> {
   }
 }
 
-/// §21: the lock mutation committed atomically with decision events inside one
-/// Fjall batch (`MASTER_DOC` §21: "Mutating commands must acquire or refresh the
-/// domain lock in the same Fjall write batch that appends events"). Every
-/// variant is validated against the stored lock record and CAS-guarded: the
-/// commit is rejected when the stored record moved between the read and the
-/// commit, so a concurrent writer's update is never silently lost.
+/// §21 lock mutation.
+///
+/// Committed atomically with decision events inside one Fjall batch
+/// (`MASTER_DOC` §21: "Mutating commands must acquire or refresh the domain
+/// lock in the same Fjall write batch that appends events"). Every variant is
+/// validated against the stored lock record and CAS-guarded: the commit is
+/// rejected when the stored record moved between the read and the commit, so
+/// a concurrent writer's update is never silently lost.
 #[derive(Debug, Clone)]
 pub enum LockMutation {
   /// Acquire a fresh lock, or steal an expired one. The stored record is read
@@ -672,11 +675,11 @@ impl FjallEventStore {
         let now = Utc::now();
         let stored = self
           .locks
-          .get(&session_key_prefix(&session_id))
+          .get(session_key_prefix(&session_id))
           .map_err(FjallStoreError::from)?
           .map(|value| decode_lock(value.as_ref()))
           .transpose()?;
-        let new_lock = self.apply_lock_mutation(&session_id, mutation, stored.as_ref(), now)?;
+        let new_lock = Self::apply_lock_mutation(&session_id, mutation, stored.as_ref(), now)?;
         Some((session_id, mutation, new_lock))
       }
       None => None,
@@ -793,7 +796,7 @@ impl FjallEventStore {
     if let Some((session_id, mutation, new_lock)) = &lock_plan {
       let stored = self
         .locks
-        .get(&session_key_prefix(session_id))
+        .get(session_key_prefix(session_id))
         .map_err(FjallStoreError::from)?
         .map(|value| decode_lock(value.as_ref()))
         .transpose()?;
@@ -967,7 +970,7 @@ impl FjallEventStore {
       .map_err(FjallStoreError::from)?
       .map(|value| decode_lock(value.as_ref()))
       .transpose()?;
-    let mut lock = self.validate_lock_refresh(
+    let mut lock = Self::validate_lock_refresh(
       session_id,
       &expected.owner_token,
       expected.epoch,
@@ -986,7 +989,6 @@ impl FjallEventStore {
   /// mutated lock (epoch bumped, ready to be written). Shared by the standalone
   /// refresh and the atomic decision batch so both enforce identical authority.
   fn validate_lock_refresh(
-    &self,
     session_id: &str,
     owner_token: &str,
     expected_epoch: u64,
@@ -1034,7 +1036,6 @@ impl FjallEventStore {
   /// atomic decision batch so the batch enforces identical owner-token authority
   /// and CAS semantics as the standalone lock methods.
   fn apply_lock_mutation(
-    &self,
     session_id: &str,
     mutation: &LockMutation,
     stored: Option<&SessionLock>,
@@ -1051,7 +1052,7 @@ impl FjallEventStore {
       } => {
         let token = owner_token.to_string();
         let mut lock =
-          self.validate_lock_refresh(session_id, &token, *expected_epoch, stored, now)?;
+          Self::validate_lock_refresh(session_id, &token, *expected_epoch, stored, now)?;
         lock.expires_at = (now + *ttl).to_rfc3339();
         lock.refreshed_at = Some(now.to_rfc3339());
         lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
@@ -1141,7 +1142,7 @@ impl FjallEventStore {
     Ok(())
   }
 
-  /// §18A.1/§21: serialize a lock record, enforce the 16 KiB locks keyspace
+  /// §18A.1/§21: serialize a lock record, enforce the 16 `KiB` locks keyspace
   /// cap, write it to the `locks` keyspace, and persist with `SyncAll`. The
   /// caller must hold the writer mutex.
   fn commit_lock_record(&self, key: &[u8], lock: &SessionLock) -> Result<(), FjallStoreError> {
@@ -2203,10 +2204,10 @@ fn reject_unknown_keys(
   object: &serde_json::Map<String, serde_json::Value>,
   allowed: &[&str],
 ) -> Result<(), String> {
-  match object.keys().find(|key| !allowed.contains(&key.as_str())) {
-    None => Ok(()),
-    Some(key) => Err(format!("payload.{key} is not a declared field")),
-  }
+  object
+    .keys()
+    .find(|key| !allowed.contains(&key.as_str()))
+    .map_or(Ok(()), |key| Err(format!("payload.{key} is not a declared field")))
 }
 
 /// §19A.1: a required payload field must be present.

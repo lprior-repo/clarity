@@ -41,6 +41,7 @@ pub struct GateRef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_field_names)]
 pub struct Question {
   pub id: String,
   pub profile: String,
@@ -58,6 +59,7 @@ pub struct Question {
   pub gates: Vec<GateRef>,
 }
 
+#[allow(clippy::struct_field_names)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawProfile {
@@ -129,7 +131,7 @@ impl QuestionBank {
       for (round, batch) in rounds.into_rounds() {
         if batch.is_empty() {
           return Err(QuestionLoadError::EmptyRound {
-            profile: profile.clone(),
+            profile,
             round,
           });
         }
@@ -170,6 +172,7 @@ impl QuestionBank {
 
 #[cfg(test)]
 mod tests {
+  #![allow(clippy::expect_used)]
   use super::*;
   use serde_json::{json, Value};
 

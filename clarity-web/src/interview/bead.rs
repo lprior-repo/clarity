@@ -773,14 +773,14 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
   }
   out.state = Some(state_str);
   out.data = data;
-  out.human = if !counts.skipped.is_empty() {
+  out.human = if counts.skipped.is_empty() {
     format!(
-      "bd issue already present (content match); skipped create. local_bead_id {}",
+      "Created bd issue for local_bead_id {}",
       bundle.local_bead_id
     )
   } else {
     format!(
-      "Created bd issue for local_bead_id {}",
+      "bd issue already present (content match); skipped create. local_bead_id {}",
       bundle.local_bead_id
     )
   };
@@ -789,6 +789,7 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
 
 #[cfg(test)]
 mod tests {
+  #![allow(clippy::expect_used)]
   use super::*;
 
   /// Stages a repo whose on-disk `enhanced-bead.cue` lacks `#BeadEvidence`, which
