@@ -441,4 +441,77 @@ proptest! {
         let back: Behavior = serde_json::from_str(&json).ok().unwrap();
         prop_assert_eq!(b.validate().is_ok(), back.validate().is_ok());
     }
-}
+}  // ============================================================
+  // Group F — Explicit name-validation and validate() boundaries (PO-BH-P-10)
+  // ============================================================
+  
+  /// Name boundary table mirroring behavior.rs:17-25 semantics:
+  /// first char must be ASCII lowercase; remaining chars must be [a-z0-9_].
+  #[test]
+  fn prop_name_validation_boundaries() {
+    let cases: &[(&str, bool)] = &[
+      ("a", true),            // minimal valid
+      ("a_", true),           // trailing underscore valid
+      ("a1", true),           // digit valid after first
+      ("a_b_c", true),        // mixed valid
+      ("a1_b2_c3", true),     // digits+underscores mixed
+      ("", false),            // empty: no first char
+      ("A", false),           // uppercase first
+      ("aB", false),          // uppercase mid
+      ("1a", false),          // digit first
+      ("_a", false),          // underscore first
+      ("a-b", false),         // hyphen invalid
+      ("a b", false),         // space invalid
+      ("a.b", false),         // dot invalid
+      ("a\tb", false),        // tab invalid
+      ("a\u{00A0}b", false),  // NBSP invalid
+      ("\u{1F600}a", false),  // emoji first invalid
+    ];
+    for (name, expect_ok) in cases {
+      let result = Behavior::new(name.to_string());
+      assert_eq!(result.is_ok(), *expect_ok, "name {:?} expected ok={}", name, expect_ok);
+      match result {
+        Ok(b) => assert_eq!(b.name, *name),
+        Err(TypeError::InvalidBehaviorName(n)) => assert_eq!(n, *name),
+        Err(other) => panic!("expected InvalidBehaviorName for {:?}, got {:?}", name, other),
+      }
+    }
+  }
+  
+  /// validate() boundary precedence and inclusive bounds (behavior.rs:101-117):
+  /// preconditions checked first; bound is inclusive (20 ok, 21 err).
+  #[test]
+  fn prop_validate_boundary_table() {
+    let name = "boundary_case";
+    let mk = |pres: usize, posts: usize| {
+      let mut b = Behavior::new(name.to_string()).expect("valid name");
+      for i in 0..pres {
+        b.add_precondition(format!("p{i}"));
+      }
+      for i in 0..posts {
+        b.add_postcondition(format!("q{i}"));
+      }
+      b
+    };
+  
+    // Inclusive boundary: 20 pre / 20 post -> Ok.
+    assert!(mk(19, 20).validate().is_ok());
+    assert!(mk(20, 20).validate().is_ok());
+    assert!(mk(0, 0).validate().is_ok());
+  
+    // 21 pre -> TooManyPreconditions.
+    match mk(21, 0).validate() {
+      Err(TypeError::TooManyPreconditions(n, 21, 20)) => assert_eq!(n, name),
+      other => panic!("expected TooManyPreconditions, got {:?}", other),
+    }
+    // 21 post -> TooManyPostconditions.
+    match mk(0, 21).validate() {
+      Err(TypeError::TooManyPostconditions(n, 21, 20)) => assert_eq!(n, name),
+      other => panic!("expected TooManyPostconditions, got {:?}", other),
+    }
+    // 21/21 -> precondition error wins (checked first).
+    match mk(21, 21).validate() {
+      Err(TypeError::TooManyPreconditions(n, 21, 20)) => assert_eq!(n, name),
+      other => panic!("expected TooManyPreconditions (pre checked first), got {:?}", other),
+    }
+  }

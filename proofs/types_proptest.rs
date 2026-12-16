@@ -353,3 +353,56 @@ proptest! {
         prop_assert!(t >= before && t <= after, "timestamp {t} outside range");
     }
 }
+  // ============================================================
+  // PO-P7: Explicit boundary payloads through production constructors.
+  // Empty string, single char, control chars, quotes, emoji, 4096-char
+  // payload must survive serde_json round-trips byte-identical.
+  // ============================================================
+  
+  #[test]
+  fn proptest_boundary_payload_roundtrips() {
+    let big = "x".repeat(4096);
+    let payloads: Vec<String> = vec![
+      String::new(),
+      "a".to_string(),
+      "line1\nline2\t\"quoted\"\\slash\u{0}".to_string(),
+      "\u{1F600}\u{1F4A9}emoji\u{2028}".to_string(),
+      big,
+    ];
+    for payload in &payloads {
+      // AnswerRecord via new (all five fields exercised).
+      let rec = AnswerRecord::new(
+        "step".to_string(),
+        payload.clone(),
+        payload.clone(),
+        Confidence::Inferred,
+        true,
+      );
+      let json = serde_json::to_string(&rec).unwrap();
+      let back: AnswerRecord = serde_json::from_str(&json).unwrap();
+      assert_eq!(back, rec, "AnswerRecord boundary payload round-trip failed");
+  
+      // ExtractionCache via new.
+      let cache = ExtractionCache::new(payload.clone(), payload.clone(), payload.clone());
+      let json = serde_json::to_string(&cache).unwrap();
+      let back: ExtractionCache = serde_json::from_str(&json).unwrap();
+      assert_eq!(back, cache, "ExtractionCache boundary payload round-trip failed");
+  
+      // ProjectMetadata via new.
+      let meta = ProjectMetadata::new(
+        payload.clone(),
+        payload.clone(),
+        payload.clone(),
+        payload.clone(),
+      );
+      let json = serde_json::to_string(&meta).unwrap();
+      let back: ProjectMetadata = serde_json::from_str(&json).unwrap();
+      assert_eq!(back, meta, "ProjectMetadata boundary payload round-trip failed");
+  
+      // LatticeCache via new.
+      let lc = LatticeCache::new(payload.clone(), payload.clone(), payload.clone());
+      let json = serde_json::to_string(&lc).unwrap();
+      let back: LatticeCache = serde_json::from_str(&json).unwrap();
+      assert_eq!(back, lc, "LatticeCache boundary payload round-trip failed");
+    }
+  }

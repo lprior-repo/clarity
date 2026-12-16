@@ -357,3 +357,134 @@ proptest! {
         prop_assert_eq!(roundtrip.as_str(), ts.as_str(), "serde_json round-trip must preserve Timestamp");
     }
 }
+
+// ============================================================
+// PO-NT-P-10: Explicit boundary strings for the three ID types.
+// Production semantics (newtypes.rs TryFrom impls): `s.trim().is_empty()`
+// -> Err(Empty); otherwise the string is stored VERBATIM (no trimming).
+// ============================================================
+
+/// Boundary strings exercising both sides of the trim check:
+/// empty, pure ASCII whitespace, mixed whitespace, single visible char,
+/// padded non-whitespace (must round-trip verbatim), embedded whitespace.
+const ID_BOUNDARIES: &[&str] = &[
+    "",              // empty -> Err
+    " ",              // single space -> Err
+    "\t",             // tab only -> Err
+    "\n",             // newline only -> Err
+    "  \t\r\n  ",     // mixed whitespace -> Err
+    "a",              // minimal non-whitespace -> Ok verbatim
+    " a ",             // padded -> Ok, stored verbatim with padding intact
+    "a\tb",           // embedded whitespace -> Ok verbatim
+    "\u{00A0}",       // NBSP: Rust trim() treats it as whitespace -> Err
+];
+
+proptest! {
+    #[test]
+    fn proptest_id_explicit_boundaries(boundary in prop::sample::select(ID_BOUNDARIES)) {
+        let s = boundary.to_string();
+        let expect_ok = !is_whitespace_only(&s);
+
+        // AnswerId
+        let a = AnswerId::try_from(s.clone());
+        prop_assert_eq!(a.is_ok(), expect_ok, "AnswerId boundary {:?}: expected ok={}", s, expect_ok);
+        if let Ok(id) = a {
+            prop_assert_eq!(id.as_str(), s.as_str(), "AnswerId must store verbatim: {:?}", s);
+        }
+
+        // StepId
+        let st = StepId::try_from(s.clone());
+        prop_assert_eq!(st.is_ok(), expect_ok, "StepId boundary {:?}: expected ok={}", s, expect_ok);
+        if let Ok(id) = st {
+            prop_assert_eq!(id.as_str(), s.as_str(), "StepId must store verbatim: {:?}", s);
+        }
+
+        // BeadId
+        let b = BeadId::try_from(s.clone());
+        prop_assert_eq!(b.is_ok(), expect_ok, "BeadId boundary {:?}: expected ok={}", s, expect_ok);
+        if let Ok(id) = b {
+            prop_assert_eq!(id.as_str(), s.as_str(), "BeadId must store verbatim: {:?}", s);
+        }
+    }
+}
+
+// ============================================================
+// PO-NT-P-11: Explicit Timestamp boundaries.
+// Production semantics (newtypes.rs Timestamp TryFrom): trim check first,
+// then `chrono::DateTime::parse_from_rfc3339(&s)` on the RAW string;
+// success stores `s` verbatim.
+// ============================================================
+
+/// (raw string, expected parseability by chrono::parse_from_rfc3339 on raw input)
+const TIMESTAMP_BOUNDARIES: &[(&str, bool)] = &[
+    // Valid RFC 3339 forms.
+    ("2024-01-15T10:30:00Z", true),
+    ("2024-01-15T10:30:00+02:00", true),
+    ("2024-01-15T10:30:00.123456789Z", true),
+    ("1970-01-01T00:00:00Z", true),
+    ("2024-12-31T23:59:59.999Z", true),
+    // Invalid forms.
+    ("2024-13-01T00:00:00Z", false),   // month 13
+    ("2024-01-15T10:30:00", false),    // missing offset
+    ("2024-01-15 10:30:00Z", true),    // chrono accepts space separator
+    ("not-a-timestamp", false),
+    ("2024-01-15T10:30:00Zextra", false),
+];
+
+proptest! {
+    #[test]
+    fn proptest_timestamp_explicit_boundaries(tb in prop::sample::select(TIMESTAMP_BOUNDARIES)) {
+        let (raw, chrono_ok) = tb;
+        let s = raw.to_string();
+        // Cross-check our expectation against chrono itself (single source of truth).
+        prop_assert_eq!(chrono::DateTime::parse_from_rfc3339(&s).is_ok(), chrono_ok,
+            "chrono parse disagreement for {:?}", s);
+
+        let result = Timestamp::try_from(s.clone());
+        // Production: trim check passes (non-whitespace), then chrono parse on raw string.
+        prop_assert_eq!(result.is_ok(), chrono_ok,
+            "Timestamp boundary {:?}: expected ok={}", s, chrono_ok);
+        if let Ok(ts) = result {
+            prop_assert_eq!(ts.as_str(), s.as_str(), "Timestamp must store verbatim: {:?}", s);
+        }
+    }
+}
+
+/// Whitespace-padded valid RFC 3339: trim check passes (non-empty after trim),
+/// but chrono parses the RAW padded string and rejects it -> Err.
+/// Pins the exact interaction between the two gates.
+proptest! {
+    #[test]
+    fn proptest_timestamp_whitespace_padded_rejected(pad in prop::sample::select(vec![" ", "\t", "\n", "  ", "\r\n"])) {
+        let core = "2024-01-15T10:30:00Z";
+        let padded = format!("{pad}{core}{pad}");
+        let result = Timestamp::try_from(padded.clone());
+        // chrono strict parse of the padded raw string must fail (padded whitespace).
+        prop_assert!(chrono::DateTime::parse_from_rfc3339(&padded).is_err(),
+            "chrono unexpectedly accepted padded string {:?}", padded);
+        prop_assert!(result.is_err(), "Timestamp must reject whitespace-padded RFC3339: {:?}", padded);
+    }
+}
+
+/// Generation-based boundary: any chrono-formatted RFC 3339 string must be
+/// accepted by Timestamp::try_from and stored verbatim.
+proptest! {
+    #[test]
+    fn proptest_timestamp_generated_rfc3339_accepted(
+        secs in -62_135_596_800i64..=253_402_300_799i64,
+        nanos in 0u32..1_000_000_000,
+    ) {
+        let dt = chrono::DateTime::from_timestamp(secs, nanos);
+        if let Some(dt) = dt {
+            let s = dt.to_rfc3339();
+            let result = Timestamp::try_from(s.clone());
+            prop_assert!(result.is_ok(), "generated RFC3339 must be accepted: {:?}", s);
+            if let Ok(ts) = result {
+                prop_assert_eq!(ts.as_str(), s.as_str(), "generated RFC3339 must be verbatim: {:?}", s);
+                // And it must parse back.
+                let reparsed: Result<chrono::DateTime<chrono::FixedOffset>, _> = ts.as_str().parse();
+                prop_assert!(reparsed.is_ok(), "verbatim timestamp must re-parse: {:?}", ts.as_str());
+            }
+        }
+    }
+}

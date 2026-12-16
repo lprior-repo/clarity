@@ -364,3 +364,58 @@ proptest! {
         prop_assert!(v.is_valid(), "invariant violated by public-API construction");
     }
 }
+
+// ============================================================
+// Group I — Explicit boundary trap lists (PO-SM-P-09)
+// ============================================================
+
+/// Boundary lists: empty, each single variant, all four, duplicates.
+/// Pins passed/is_valid/trap_count/has_trap at the boundaries of list shape.
+#[test]
+fn prop_boundary_trap_lists() {
+  let cases: Vec<(Vec<StrawManTrap>, bool)> = vec![
+    (Vec::new(), true),
+    (vec![StrawManTrap::IrrationalActor], false),
+    (vec![StrawManTrap::ManicPixieDreamUser], false),
+    (vec![StrawManTrap::StoicMonk], false),
+    (vec![StrawManTrap::YourClone], false),
+    (vec![StrawManTrap::IrrationalActor; 4], false),
+    (StrawManTrap::all().to_vec(), false),
+  ];
+  for (traps, expect_passed) in cases {
+    let v = StrawManValidation::new(traps.clone());
+    assert_eq!(
+      v.passed,
+      expect_passed,
+      "passed boundary for list len {}",
+      traps.len()
+    );
+    assert!(
+      v.is_valid(),
+      "invariant must hold for list len {}",
+      traps.len()
+    );
+    assert_eq!(v.trap_count(), traps.len());
+    for trap in StrawManTrap::all() {
+      assert_eq!(
+        v.has_trap(*trap),
+        traps.contains(trap),
+        "has_trap mismatch for {:?} in list {:?}",
+        trap,
+        traps
+      );
+    }
+  }
+}
+
+/// Empty-list boundary: no trap reported, zero count, invariant holds.
+#[test]
+fn prop_empty_list_boundary() {
+  let v = StrawManValidation::new(Vec::new());
+  for trap in StrawManTrap::all() {
+    assert!(!v.has_trap(*trap), "empty list must not report {:?}", trap);
+  }
+  assert_eq!(v.trap_count(), 0);
+  assert!(v.passed);
+  assert!(v.is_valid());
+}
