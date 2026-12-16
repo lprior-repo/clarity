@@ -317,7 +317,7 @@ pub struct ValidatedInput {
   pub session_id: String,
   /// Non-empty trimmed answer for `UserAnswer`.
   pub answer: Option<String>,
-  /// Full `UserAnswerRecorded` payload built by the shell (question_id, hash,
+  /// Full `UserAnswerRecorded` payload built by the shell (`question_id`, hash,
   /// supported gates, section). When present the reducer stamps it verbatim onto
   /// the event so §19A.3 metadata survives the reducer path.
   pub answer_payload: Option<serde_json::Value>,
@@ -370,10 +370,7 @@ impl ValidatedInput {
   /// Current pass for one canonical gate id.
   #[must_use]
   pub fn gate_passed(&self, gate_id: &str) -> bool {
-    self
-      .gates
-      .iter()
-      .any(|g| g.gate_id == gate_id && g.passed)
+    self.gates.iter().any(|g| g.gate_id == gate_id && g.passed)
   }
 
   /// True when every required gate has a current pass (§8A.4).
@@ -517,11 +514,16 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
   // unvalidated compile cannot satisfy readiness.
   let cue_validated = prefix.iter().any(|e| {
     e.event_type == "CueSpecValidated"
-      && e.payload.get("validated").and_then(serde_json::Value::as_bool) == Some(true)
+      && e
+        .payload
+        .get("validated")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
   });
   let kirk_sections = prefix.iter().any(|e| {
     e.event_type == "KirkCompiled"
-      && e.payload
+      && e
+        .payload
         .get("section_count")
         .and_then(serde_json::Value::as_u64)
         .is_some_and(|n| n == 16)
@@ -543,16 +545,19 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
   let reviewer_passed = |name: &str| {
     prefix.iter().any(|e| {
       e.event_type == "ReviewerPassed"
-        && e.payload.get("reviewer").and_then(serde_json::Value::as_str) == Some(name)
-        && e.payload
+        && e
+          .payload
+          .get("reviewer")
+          .and_then(serde_json::Value::as_str)
+          == Some(name)
+        && e
+          .payload
           .get("confidence")
           .and_then(serde_json::Value::as_f64)
           .is_some_and(|c| c >= REVIEWER_CONF_FLOOR)
     })
   };
-  REVIEWER_GATE
-    .iter()
-    .all(|(name, _)| reviewer_passed(name))
+  REVIEWER_GATE.iter().all(|(name, _)| reviewer_passed(name))
 }
 
 /// §8A.1: contiguous sequence enforcement. Prefix seqs must be exactly
@@ -627,7 +632,12 @@ const fn cmd_resume(
   ReducerDecision::accept(current, LockAction::Acquire)
 }
 
-fn cmd_answer(current: SessionState, input: &ValidatedInput, ctx: &BuildCtx, prefix: &[EventEnvelope]) -> ReducerDecision {
+fn cmd_answer(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
   if !matches!(
     current,
     SessionState::Interviewing | SessionState::RepairQuestioning
@@ -658,7 +668,11 @@ fn cmd_answer(current: SessionState, input: &ValidatedInput, ctx: &BuildCtx, pre
   d.derived_index_updates.push(DerivedIndexUpdate {
     index: "answer_count".into(),
     key: input.session_id.clone(),
-    value: (prefix.iter().filter(|e| e.event_type == "UserAnswerRecorded").count() + 1)
+    value: (prefix
+      .iter()
+      .filter(|e| e.event_type == "UserAnswerRecorded")
+      .count()
+      + 1)
       .to_string(),
   });
   d
@@ -685,13 +699,8 @@ fn cmd_done(
     "PhaseCompleted"
   };
   let mut seq = next_base_seq(prefix);
-  d.pre_effect_events.push(build_event(
-    ctx,
-    seq,
-    freeze_type,
-    current,
-    json!({}),
-  ));
+  d.pre_effect_events
+    .push(build_event(ctx, seq, freeze_type, current, json!({})));
   seq += 1;
   d.shell_effects.push(ShellEffect::GateCalculation);
   d.shell_effects.push(ShellEffect::ReviewerPanel);
@@ -845,12 +854,14 @@ fn emit_terminal_chain(
       "CueSpecValidated" => json!({ "validated": input.artifacts_validated }),
       _ => json!({}),
     };
-    d.post_effect_events.push(build_event(ctx, *seq, t, current, payload));
+    d.post_effect_events
+      .push(build_event(ctx, *seq, t, current, payload));
     *seq += 1;
   }
   d.shell_effects.push(ShellEffect::BeadGeneration);
   for t in ["EnhancedBeadsGenerated", "EnhancedBeadsValidated"] {
-    d.post_effect_events.push(build_event(ctx, *seq, t, current, json!({})));
+    d.post_effect_events
+      .push(build_event(ctx, *seq, t, current, json!({})));
     *seq += 1;
   }
 }
@@ -899,7 +910,11 @@ fn cmd_gates(
   // not a single anonymous event whose meaning depends on caller flags.
   let base_seq = next_base_seq(prefix);
   for (idx, gate) in input.gates.iter().enumerate() {
-    let event_type = if gate.passed { "GatePassed" } else { "GateFailed" };
+    let event_type = if gate.passed {
+      "GatePassed"
+    } else {
+      "GateFailed"
+    };
     d.post_effect_events.push(build_event(
       ctx,
       base_seq + idx as u64,
@@ -925,9 +940,12 @@ fn cmd_spec_compile(
   // idempotent — the shell drops prior compile artifacts before building the draft);
   // not degraded.
   let interviewing_after_done = current == SessionState::Interviewing
-    && prefix
-      .iter()
-      .any(|e| matches!(e.event_type.as_str(), "NormalQuestioningFrozen" | "PhaseCompleted"));
+    && prefix.iter().any(|e| {
+      matches!(
+        e.event_type.as_str(),
+        "NormalQuestioningFrozen" | "PhaseCompleted"
+      )
+    });
   let valid = matches!(
     current,
     SessionState::Reviewing | SessionState::RepairQuestioning | SessionState::SpecComplete
@@ -955,7 +973,8 @@ fn cmd_spec_compile(
     return rejected;
   }
   for t in ["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"] {
-    d.post_effect_events.push(build_event(ctx, seq, t, current, json!({})));
+    d.post_effect_events
+      .push(build_event(ctx, seq, t, current, json!({})));
     seq += 1;
   }
   // §8A.3: a re-compile must route on gate evidence exactly like `/done`, so a
@@ -1019,11 +1038,21 @@ fn cmd_beads_generate(
     rejected.accepted = false;
     return rejected;
   }
-  d.post_effect_events
-    .push(build_event(ctx, seq, "EnhancedBeadsGenerated", current, json!({})));
+  d.post_effect_events.push(build_event(
+    ctx,
+    seq,
+    "EnhancedBeadsGenerated",
+    current,
+    json!({}),
+  ));
   seq += 1;
-  d.post_effect_events
-    .push(build_event(ctx, seq, "EnhancedBeadsValidated", current, json!({})));
+  d.post_effect_events.push(build_event(
+    ctx,
+    seq,
+    "EnhancedBeadsValidated",
+    current,
+    json!({}),
+  ));
   // §8A.4 readiness evaluated against the combined prefix (committed + this
   // arm's own post-effect batch) so a first-pass `/done` -> compile -> generate
   // flow can reach SpecComplete.
@@ -1032,13 +1061,22 @@ fn cmd_beads_generate(
   combined.extend(d.post_effect_events.iter().cloned());
   if input.all_required_gates_pass() && prefix_has_spec_complete_readiness(&combined) {
     d.result_state = SessionState::SpecComplete;
-    d.post_effect_events
-      .push(build_event(ctx, seq, "SpecCompleted", SessionState::SpecComplete, json!({})));
+    d.post_effect_events.push(build_event(
+      ctx,
+      seq,
+      "SpecCompleted",
+      SessionState::SpecComplete,
+      json!({}),
+    ));
   }
   d
 }
 
-fn cmd_beads_emit(current: SessionState, ctx: &BuildCtx, prefix: &[EventEnvelope]) -> ReducerDecision {
+fn cmd_beads_emit(
+  current: SessionState,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
   if current != SessionState::SpecComplete {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
@@ -1047,14 +1085,20 @@ fn cmd_beads_emit(current: SessionState, ctx: &BuildCtx, prefix: &[EventEnvelope
   d.pre_effect_events
     .push(build_event(ctx, seq, "BdEmitStarted", current, json!({})));
   seq += 1;
-  d.shell_effects.push(ShellEffect::BdCreate("clarity".into()));
+  d.shell_effects
+    .push(ShellEffect::BdCreate("clarity".into()));
   d.post_effect_events
     .push(build_event(ctx, seq, "BdEmitCompleted", current, json!({})));
   d.result_state = SessionState::SpecComplete;
   d
 }
 
-fn cmd_abort(current: SessionState, ctx: &BuildCtx, sid: &str, prefix: &[EventEnvelope]) -> ReducerDecision {
+fn cmd_abort(
+  current: SessionState,
+  ctx: &BuildCtx,
+  sid: &str,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
   // Abort is the escape hatch: succeeds from any state except an already
   // aborted one (MASTER_DOC §8A.2 interview abort row).
   if matches!(current, SessionState::Aborted) {
@@ -1097,21 +1141,28 @@ fn cmd_export(
   // §8A.2 export row: a raw export requires explicit consent; without it the
   // reducer rejects with the named variant rather than silently downgrading.
   if input.raw_requested && !input.raw_export_consent {
-    return ReducerDecision::reject(
-      current,
-      ReducerError::RawExportRequiresExplicitConsent,
-    );
+    return ReducerDecision::reject(current, ReducerError::RawExportRequiresExplicitConsent);
   }
   let raw = input.raw_requested && input.raw_export_consent;
   let mut d = ReducerDecision::accept(current, LockAction::None);
   let mut seq = next_base_seq(prefix);
   if raw {
-    d.pre_effect_events
-      .push(build_event(ctx, seq, "RawExportRequested", current, json!({})));
+    d.pre_effect_events.push(build_event(
+      ctx,
+      seq,
+      "RawExportRequested",
+      current,
+      json!({}),
+    ));
     seq += 1;
     d.shell_effects.push(ShellEffect::ExportWrite);
-    d.post_effect_events
-      .push(build_event(ctx, seq, "RawExportWritten", current, json!({})));
+    d.post_effect_events.push(build_event(
+      ctx,
+      seq,
+      "RawExportWritten",
+      current,
+      json!({}),
+    ));
   } else {
     d.shell_effects.push(ShellEffect::ExportWrite);
     d.post_effect_events.push(build_event(
@@ -1301,8 +1352,20 @@ mod tests {
       command: Command::InterviewStart,
       current_time: "t",
     };
-    let first = build_event(&ctx, 1, "InterviewStarted", SessionState::Interviewing, json!({}));
-    let mut gap = build_event(&ctx, 2, "UserAnswerRecorded", SessionState::Interviewing, json!({}));
+    let first = build_event(
+      &ctx,
+      1,
+      "InterviewStarted",
+      SessionState::Interviewing,
+      json!({}),
+    );
+    let mut gap = build_event(
+      &ctx,
+      2,
+      "UserAnswerRecorded",
+      SessionState::Interviewing,
+      json!({}),
+    );
     gap.seq = 5; // gap: 5 != 1 + 1
     let d = reduce(
       SessionState::Interviewing,
@@ -1418,7 +1481,10 @@ mod tests {
     // `SpecCompleted` must be the terminal event (last in the post chain) so the
     // derived state head resolves to `SpecComplete` rather than being masked by
     // the trailing artifact events (`EnhancedBeadsValidated` -> `Reviewing`).
-    assert!(d.post_effect_events.iter().any(|e| e.event_type == "SpecCompleted"));
+    assert!(d
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "SpecCompleted"));
     assert_eq!(
       d.post_effect_events.last().map(|e| e.event_type.as_str()),
       Some("SpecCompleted")
@@ -1434,22 +1500,25 @@ mod tests {
     let mut i_nart = input();
     i_nart.gates = all_pass_gates();
     i_nart.artifacts_validated = false;
-    let d3 = reduce(SessionState::Interviewing, Command::Done, &i_nart, "t", &prefix);
+    let d3 = reduce(
+      SessionState::Interviewing,
+      Command::Done,
+      &i_nart,
+      "t",
+      &prefix,
+    );
     assert_eq!(d3.result_state, SessionState::Reviewing);
-    assert!(!d3.post_effect_events.iter().any(|e| e.event_type == "SpecCompleted"));
+    assert!(!d3
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "SpecCompleted"));
   }
 
   #[test]
   fn spec_compile_rejects_unvalidated_artifacts() {
     let mut i = input();
     i.artifacts_validated = false;
-    let d = reduce(
-      SessionState::Reviewing,
-      Command::SpecCompile,
-      &i,
-      "t",
-      &[],
-    );
+    let d = reduce(SessionState::Reviewing, Command::SpecCompile, &i, "t", &[]);
     assert_eq!(d.error, Some(ReducerError::SchemaValidationFailed));
   }
 

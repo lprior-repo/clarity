@@ -76,7 +76,11 @@ fn interview_answer_emits_user_answer_recorded() -> TestResult {
   let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
   assert_eq!(
     types,
-    ["SessionLockAcquired", "InterviewStarted", "UserAnswerRecorded"]
+    [
+      "SessionLockAcquired",
+      "InterviewStarted",
+      "UserAnswerRecorded"
+    ]
   );
   assert!(
     !events.iter().any(|e| e.event_type == "AnswerRecorded"),

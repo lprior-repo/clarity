@@ -182,8 +182,14 @@ impl FjallEventStore {
   ///
   /// Returns a serialization or keyspace error when the raw bytes cannot be
   /// written to the `events` keyspace.
-  pub fn overwrite_event_raw(&self, session_id: &str, seq: u64, value: Vec<u8>) -> Result<(), FjallStoreError> {
-    self.events
+  pub fn overwrite_event_raw(
+    &self,
+    session_id: &str,
+    seq: u64,
+    value: Vec<u8>,
+  ) -> Result<(), FjallStoreError> {
+    self
+      .events
       .insert(event_key(session_id, seq), value)
       .map_err(FjallStoreError::from)
   }

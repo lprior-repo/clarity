@@ -10,8 +10,8 @@
 //! secrets; §22A.3/§22A.4 use [`redact`] for sanitized exports and `bd` emission.
 
 use regex::Regex;
-use sha2::Digest;
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::sync::LazyLock;
 
 /// Redaction policy version recorded on projection/bd events (§22A.2 item 6,
@@ -108,89 +108,85 @@ struct Detector {
 }
 
 static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
-    let mut v: Vec<Detector> = Vec::new();
-    let mut add = |class, pattern, group| {
-      // Patterns are static literals covered by the unit tests; an invalid one is
-      // dropped rather than panicking (unwrap/expect are denied workspace-wide).
-      if let Ok(regex) = Regex::new(pattern) {
-        v.push(Detector {
-          class,
-          regex,
-          value_group: group,
-        });
-      }
-    };
-    // 1. Prefixed API keys/tokens.
-    add(
-      SecretClass::ApiKeyPrefixed,
-      r"\b(?:sk|rk|pk|tk|xox[baprs]-|ya29\.|AIza)[A-Za-z0-9_\-]{16,}\b",
-      None,
-    );
-    // 2. AWS access key ID + secret access key (contextual assignment).
-    add(
-      SecretClass::AwsKeyPair,
-      r"\bAKIA[0-9A-Z]{16}\b",
-      None,
-    );
-    add(
-      SecretClass::AwsKeyPair,
-      r#"(?i)\baws[_\-]?secret[_\-]?access[_\-]?key\b\s*[:=]\s*['"]?([0-9a-zA-Z/+=]{40})['"]?"#,
-      Some(1),
-    );
-    // 3. GitHub tokens.
-    add(
-      SecretClass::GitHubToken,
-      r"\bgh[pousr]_[A-Za-z0-9]{36,}\b",
-      None,
-    );
-    add(
-      SecretClass::GitHubToken,
-      r"\bgithub_pat_[A-Za-z0-9_]{22,}\b",
-      None,
-    );
-    // 4. Bearer tokens.
-    add(
-      SecretClass::BearerToken,
-      r"(?i)\bbearer\s+([A-Za-z0-9\-._~+/]{16,}=*)",
-      Some(1),
-    );
-    // 8. OpenSSH private key (checked before the generic PEM block so SSH keys
-    // classify under their own spec family).
-    add(
-      SecretClass::SshPrivateKey,
-      r"(?s)-----BEGIN OPENSSH PRIVATE KEY-----.*?-----END OPENSSH PRIVATE KEY-----",
-      None,
-    );
-    // 5. PEM private key blocks.
-    add(
-      SecretClass::PrivateKeyBlock,
-      r"(?s)-----BEGIN(?:\s+[A-Z0-9 ]+)?\s*PRIVATE KEY(?:\s+BLOCK)?-----.*?-----END(?:\s+[A-Z0-9 ]+)?\s*PRIVATE KEY(?:\s+BLOCK)?-----",
-      None,
-    );
-    // 6. Connection strings with embedded credentials.
-    add(
-      SecretClass::ConnectionStringCreds,
-      r"\b[a-z][a-z0-9+.\-]*://[^/\s:@]+:([^/\s:@]+)@[^\s/]+",
-      Some(1),
-    );
-    // 7. Secret-like environment assignments.
-    add(
-      SecretClass::EnvSecretAssignment,
-      r#"(?i)\b[A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWD|PASSWORD|CREDENTIAL|APIKEY|API_KEY|ACCESS_KEY)[A-Za-z0-9_]*\s*[:=]\s*['"]?([A-Za-z0-9_\-./+=]{12,})['"]?"#,
-      Some(1),
-    );
-    // 9. Registry tokens (npm/cargo/docker/cloud/db).
-    add(
-      SecretClass::RegistryToken,
-      r"\b(?:npm|dckr_pat|cargo|gcp|db|redis|postgres|mysql)_[A-Za-z0-9_\-]{20,}\b",
-      None,
-    );
-    add(
-      SecretClass::RegistryToken,
-      r#"(?i)\b(?:docker|database|connection)[_-]?(?:password|passwd|secret)\b\s*[:=]\s*['"]?([^\s'"]{8,})['"]?"#,
-      Some(1),
-    );
-    v
+  let mut v: Vec<Detector> = Vec::new();
+  let mut add = |class, pattern, group| {
+    // Patterns are static literals covered by the unit tests; an invalid one is
+    // dropped rather than panicking (unwrap/expect are denied workspace-wide).
+    if let Ok(regex) = Regex::new(pattern) {
+      v.push(Detector {
+        class,
+        regex,
+        value_group: group,
+      });
+    }
+  };
+  // 1. Prefixed API keys/tokens.
+  add(
+    SecretClass::ApiKeyPrefixed,
+    r"\b(?:sk|rk|pk|tk|xox[baprs]-|ya29\.|AIza)[A-Za-z0-9_\-]{16,}\b",
+    None,
+  );
+  // 2. AWS access key ID + secret access key (contextual assignment).
+  add(SecretClass::AwsKeyPair, r"\bAKIA[0-9A-Z]{16}\b", None);
+  add(
+    SecretClass::AwsKeyPair,
+    r#"(?i)\baws[_\-]?secret[_\-]?access[_\-]?key\b\s*[:=]\s*['"]?([0-9a-zA-Z/+=]{40})['"]?"#,
+    Some(1),
+  );
+  // 3. GitHub tokens.
+  add(
+    SecretClass::GitHubToken,
+    r"\bgh[pousr]_[A-Za-z0-9]{36,}\b",
+    None,
+  );
+  add(
+    SecretClass::GitHubToken,
+    r"\bgithub_pat_[A-Za-z0-9_]{22,}\b",
+    None,
+  );
+  // 4. Bearer tokens.
+  add(
+    SecretClass::BearerToken,
+    r"(?i)\bbearer\s+([A-Za-z0-9\-._~+/]{16,}=*)",
+    Some(1),
+  );
+  // 8. OpenSSH private key (checked before the generic PEM block so SSH keys
+  // classify under their own spec family).
+  add(
+    SecretClass::SshPrivateKey,
+    r"(?s)-----BEGIN OPENSSH PRIVATE KEY-----.*?-----END OPENSSH PRIVATE KEY-----",
+    None,
+  );
+  // 5. PEM private key blocks.
+  add(
+    SecretClass::PrivateKeyBlock,
+    r"(?s)-----BEGIN(?:\s+[A-Z0-9 ]+)?\s*PRIVATE KEY(?:\s+BLOCK)?-----.*?-----END(?:\s+[A-Z0-9 ]+)?\s*PRIVATE KEY(?:\s+BLOCK)?-----",
+    None,
+  );
+  // 6. Connection strings with embedded credentials.
+  add(
+    SecretClass::ConnectionStringCreds,
+    r"\b[a-z][a-z0-9+.\-]*://[^/\s:@]+:([^/\s:@]+)@[^\s/]+",
+    Some(1),
+  );
+  // 7. Secret-like environment assignments.
+  add(
+    SecretClass::EnvSecretAssignment,
+    r#"(?i)\b[A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWD|PASSWORD|CREDENTIAL|APIKEY|API_KEY|ACCESS_KEY)[A-Za-z0-9_]*\s*[:=]\s*['"]?([A-Za-z0-9_\-./+=]{12,})['"]?"#,
+    Some(1),
+  );
+  // 9. Registry tokens (npm/cargo/docker/cloud/db).
+  add(
+    SecretClass::RegistryToken,
+    r"\b(?:npm|dckr_pat|cargo|gcp|db|redis|postgres|mysql)_[A-Za-z0-9_\-]{20,}\b",
+    None,
+  );
+  add(
+    SecretClass::RegistryToken,
+    r#"(?i)\b(?:docker|database|connection)[_-]?(?:password|passwd|secret)\b\s*[:=]\s*['"]?([^\s'"]{8,})['"]?"#,
+    Some(1),
+  );
+  v
 });
 
 fn detectors() -> &'static [Detector] {
@@ -314,15 +310,23 @@ mod tests {
 
   #[test]
   fn aws_key_pair_detected() {
-    let out = redact("AKIAIOSFODNN7EXAMPLE plus aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
-    assert!(out.findings.iter().any(|f| f.class == SecretClass::AwsKeyPair));
+    let out = redact(
+      "AKIAIOSFODNN7EXAMPLE plus aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    );
+    assert!(out
+      .findings
+      .iter()
+      .any(|f| f.class == SecretClass::AwsKeyPair));
     assert!(!out.text.contains("AKIAIOSFODNN7EXAMPLE"));
   }
 
   #[test]
   fn bearer_token_value_is_replaced_not_keyword() {
     let out = redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9abcdef123456");
-    assert!(out.findings.iter().any(|f| f.class == SecretClass::BearerToken));
+    assert!(out
+      .findings
+      .iter()
+      .any(|f| f.class == SecretClass::BearerToken));
     assert!(out.text.contains("Bearer"));
     assert!(!out.text.contains("eyJhbGciOiJIUzI1NiJ9abcdef123456"));
   }
@@ -331,7 +335,10 @@ mod tests {
   fn private_key_block_wholesale_redacted() {
     let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nabcdef0123456789\n-----END RSA PRIVATE KEY-----";
     let out = redact(&format!("key:\n{block}\n"));
-    assert!(out.findings.iter().any(|f| f.class == SecretClass::PrivateKeyBlock));
+    assert!(out
+      .findings
+      .iter()
+      .any(|f| f.class == SecretClass::PrivateKeyBlock));
     assert!(!out.text.contains("MIIEowIBAAKCAQEA"));
     assert!(out.text.contains("[REDACTED_SECRET_5_HASH_"));
   }
@@ -339,14 +346,20 @@ mod tests {
   #[test]
   fn connection_string_password_redacted_user_kept() {
     let out = redact("postgres://admin:s3cr3tP@ss@db.internal:5432/app");
-    assert!(out.findings.iter().any(|f| f.class == SecretClass::ConnectionStringCreds));
+    assert!(out
+      .findings
+      .iter()
+      .any(|f| f.class == SecretClass::ConnectionStringCreds));
     assert!(!out.text.contains("s3cr3tP@ss"));
   }
 
   #[test]
   fn env_secret_assignment_value_redacted() {
     let out = redact("export DATABASE_PASSWORD=Sup3rSecretValue123");
-    assert!(out.findings.iter().any(|f| f.class == SecretClass::EnvSecretAssignment));
+    assert!(out
+      .findings
+      .iter()
+      .any(|f| f.class == SecretClass::EnvSecretAssignment));
     assert!(!out.text.contains("Sup3rSecretValue123"));
   }
 
@@ -354,28 +367,41 @@ mod tests {
   fn ssh_private_key_detected() {
     let block = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----";
     let out = redact(block);
-    assert!(out.findings.iter().any(|f| f.class == SecretClass::SshPrivateKey));
+    assert!(out
+      .findings
+      .iter()
+      .any(|f| f.class == SecretClass::SshPrivateKey));
     assert!(!out.text.contains("b3BlbnNzaC1rZXktdjEAAAAA"));
   }
 
   #[test]
   fn npm_registry_token_detected() {
     let out = redact("npm_abcdefghijklmnopqrstuvwxyz0123456789");
-    assert!(out.findings.iter().any(|f| f.class == SecretClass::RegistryToken));
-    assert!(!out.text.contains("npm_abcdefghijklmnopqrstuvwxyz0123456789"));
+    assert!(out
+      .findings
+      .iter()
+      .any(|f| f.class == SecretClass::RegistryToken));
+    assert!(!out
+      .text
+      .contains("npm_abcdefghijklmnopqrstuvwxyz0123456789"));
   }
 
   #[test]
   fn plain_prose_has_no_findings() {
-    let out = redact("The CLI shall save the plan. technical: one | invalid: two | adoption: three");
+    let out =
+      redact("The CLI shall save the plan. technical: one | invalid: two | adoption: three");
     assert_eq!(out.findings.len(), 0);
-    assert_eq!(out.text, "The CLI shall save the plan. technical: one | invalid: two | adoption: three");
+    assert_eq!(
+      out.text,
+      "The CLI shall save the plan. technical: one | invalid: two | adoption: three"
+    );
     assert_eq!(out.total(), 0);
   }
 
   #[test]
   fn summary_reports_policy_version_and_counts() {
-    let out = redact("ghp_0123456789abcdef0123456789abcdefABCD ghp_0123456789abcdef0123456789abcdefABCD");
+    let out =
+      redact("ghp_0123456789abcdef0123456789abcdefABCD ghp_0123456789abcdef0123456789abcdefABCD");
     let s = out.summary();
     assert_eq!(s["policy_version"], REDACTION_POLICY_VERSION);
     assert_eq!(s["secrets_redacted"], 2);

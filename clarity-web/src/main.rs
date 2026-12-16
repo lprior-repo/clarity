@@ -112,7 +112,9 @@ enum SpecCommand {
 
 #[derive(Subcommand)]
 enum BeadsCommand {
-  Generate { session_id: String },
+  Generate {
+    session_id: String,
+  },
   /// Emit validated beads to bd. Requires explicit privacy consent (§1846),
   /// distinct from raw export consent.
   Emit {
@@ -292,7 +294,8 @@ fn interrupted_failure(command: &'static str, session_id: Option<String>) -> Cli
     last_seq: 0,
     exit_code: 130,
     error_code: "Interrupted",
-    message: "SIGINT received; exiting with state preserved at the last committed event.".to_string(),
+    message: "SIGINT received; exiting with state preserved at the last committed event."
+      .to_string(),
     remediation: Some("resume the session to continue from the last committed event"),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
@@ -488,10 +491,7 @@ fn open_store(
   #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(
-      &db_root,
-      std::fs::Permissions::from_mode(0o700),
-    );
+    let _ = std::fs::set_permissions(&db_root, std::fs::Permissions::from_mode(0o700));
   }
   FjallEventStore::open(&db_root).map_err(|error| match error {
     FjallStoreError::DatabaseAlreadyOpen => CliFailure {
@@ -758,8 +758,19 @@ mod tests {
     };
     let env = success_envelope(&output);
     let obj = env.as_object().expect("envelope is an object");
-    for field in ["ok", "command", "session_id", "state", "last_seq", "data", "warnings"] {
-      assert!(obj.contains_key(field), "success envelope missing `{field}`");
+    for field in [
+      "ok",
+      "command",
+      "session_id",
+      "state",
+      "last_seq",
+      "data",
+      "warnings",
+    ] {
+      assert!(
+        obj.contains_key(field),
+        "success envelope missing `{field}`"
+      );
     }
     assert_eq!(env["ok"], true);
     assert_eq!(env["command"], "spec compile");
@@ -790,8 +801,19 @@ mod tests {
     };
     let env = failure_envelope(&failure);
     let obj = env.as_object().expect("envelope is an object");
-    for field in ["ok", "command", "session_id", "state", "last_seq", "error", "warnings"] {
-      assert!(obj.contains_key(field), "failure envelope missing `{field}`");
+    for field in [
+      "ok",
+      "command",
+      "session_id",
+      "state",
+      "last_seq",
+      "error",
+      "warnings",
+    ] {
+      assert!(
+        obj.contains_key(field),
+        "failure envelope missing `{field}`"
+      );
     }
     assert_eq!(env["ok"], false);
     assert_eq!(env["command"], "interview answer");
@@ -801,8 +823,10 @@ mod tests {
     assert_eq!(env["last_seq"], 7);
     let err = &env["error"];
     for field in ["error_code", "message", "remediation", "evidence_event_ids"] {
-      assert!(err[field].is_string() || err[field].is_array() || !err[field].is_null(),
-        "error missing `{field}`");
+      assert!(
+        err[field].is_string() || err[field].is_array() || !err[field].is_null(),
+        "error missing `{field}`"
+      );
     }
     assert_eq!(err["error_code"], "StaleQuestion");
     assert_eq!(err["message"], "Question changed.");

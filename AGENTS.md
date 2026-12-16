@@ -95,12 +95,12 @@ If clippy reports warnings or errors, fix the **code**, not the lint rules.
 
 ```bash
 # Correct
-moon run :quick       # Format + lint check
-moon run :test        # Run tests
-moon run :build       # Build all crates
-moon run :ci          # Full pipeline
-moon run :fmt-fix     # Auto-fix formatting
-moon run :check       # Fast type check
+moon run clarity-web:quick       # Format + lint check
+moon run clarity-web:test        # Run tests
+moon run clarity-web:build       # Build all crates
+moon run clarity-web:ci          # Full pipeline
+moon run clarity-web:fmt-fix     # Auto-fix formatting
+moon run clarity-web:check       # Fast type check
 
 # WRONG - Never do this
 cargo fmt            # NO

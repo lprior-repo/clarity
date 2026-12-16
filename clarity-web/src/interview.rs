@@ -107,7 +107,13 @@ pub fn load(
     .position(|event| event.event_type == "InterviewStarted")
     .ok_or_else(|| failure(cmd, id, 7, "InvalidHistory", "Missing session start"))?;
   if started_pos > 1 {
-    return Err(failure(cmd, id, 7, "InvalidHistory", "Missing session start"));
+    return Err(failure(
+      cmd,
+      id,
+      7,
+      "InvalidHistory",
+      "Missing session start",
+    ));
   }
   if events[started_pos]
     .payload
@@ -115,7 +121,13 @@ pub fn load(
     .and_then(Value::as_str)
     .is_none()
   {
-    return Err(failure(cmd, id, 7, "InvalidHistory", "Missing session start"));
+    return Err(failure(
+      cmd,
+      id,
+      7,
+      "InvalidHistory",
+      "Missing session start",
+    ));
   }
   // Question position is tracked by counting committed answers, not by array
   // offset, so interleaved lock/artifact events do not shift the slot.
@@ -130,16 +142,13 @@ pub fn load(
     }
     match event.event_type.as_str() {
       "UserAnswerRecorded"
-        if QUESTIONS
-          .get(answers_so_far)
-          .is_some_and(|(label, _)| {
-            event.payload.get("section").and_then(Value::as_str) == Some(*label)
-          })
-          && event
-            .payload
-            .get("answer")
-            .and_then(Value::as_str)
-            .is_some_and(|answer| !answer.trim().is_empty()) =>
+        if QUESTIONS.get(answers_so_far).is_some_and(|(label, _)| {
+          event.payload.get("section").and_then(Value::as_str) == Some(*label)
+        }) && event
+          .payload
+          .get("answer")
+          .and_then(Value::as_str)
+          .is_some_and(|answer| !answer.trim().is_empty()) =>
       {
         answers_so_far += 1;
       }
@@ -304,7 +313,12 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   let lock_held = events
     .iter()
     .rev()
-    .find(|e| matches!(e.event_type.as_str(), "SessionLockAcquired" | "SessionLockReleased"))
+    .find(|e| {
+      matches!(
+        e.event_type.as_str(),
+        "SessionLockAcquired" | "SessionLockReleased"
+      )
+    })
     .is_some_and(|e| e.event_type == "SessionLockAcquired");
   let lock = json!({"held":lock_held,"expires_at":lock_expires_at});
   let projection_status = events
@@ -556,7 +570,7 @@ pub fn resume(id: &str) -> Output {
 }
 
 /// §8A.2 abort row: drive the abort through the reducer so terminal sessions are
-/// rejected and the InterviewAborted + SessionLockReleased events are committed
+/// rejected and the `InterviewAborted` + `SessionLockReleased` events are committed
 /// from the canonical path.
 pub fn abort(id: &str) -> Output {
   const CMD: &str = "interview abort";
@@ -629,17 +643,17 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
   let events: Vec<_> = source
     .iter()
     .enumerate()
-      .map(|(position, original)| {
-        // The revised session is fresh: renumber contiguously from 1 so the
-        // store's "first event must be seq 1" head check passes, independent of
-        // the source session's lock/start offset.
-        let mut event = session_event(
-          &new_id,
-          position as u64 + 1,
-          &original.event_type,
-          CMD,
-          "Interviewing",
-        );
+    .map(|(position, original)| {
+      // The revised session is fresh: renumber contiguously from 1 so the
+      // store's "first event must be seq 1" head check passes, independent of
+      // the source session's lock/start offset.
+      let mut event = session_event(
+        &new_id,
+        position as u64 + 1,
+        &original.event_type,
+        CMD,
+        "Interviewing",
+      );
       event.actor.clone_from(&original.actor);
       event.payload = if position == 0 {
         json!({
@@ -767,7 +781,13 @@ pub fn export(id: &str, raw: bool) -> Output {
     .map_err(|e| super::write_failure(CMD, id, &e))?;
   // §8A.2: sanitized export appends the SanitizedExportWritten terminal event;
   // RawExportRequested is reserved for raw export. Both map to #ProjectionPayload.
-  let export_event = session_event(id, next_seq(&all)?, "SanitizedExportWritten", CMD, "Exporting");
+  let export_event = session_event(
+    id,
+    next_seq(&all)?,
+    "SanitizedExportWritten",
+    CMD,
+    "Exporting",
+  );
   let export_prefix_hash = canonical_sha256(
     &serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?,
   );
@@ -775,8 +795,7 @@ pub fn export(id: &str, raw: bool) -> Output {
   // the policy version and any secrets present in the dropped text are reported.
   let export_redaction = {
     let mut total = 0usize;
-    let mut by_class: std::collections::BTreeMap<u8, usize> =
-      std::collections::BTreeMap::default();
+    let mut by_class: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::default();
     for e in &events {
       let blob = serde_json::to_string(&e.payload).unwrap_or_default();
       for f in clarity_web::redaction::scan(&blob) {
@@ -1046,7 +1065,12 @@ fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer:
         gate_id: (*gid).to_string(),
         passed: found.is_some_and(|g| g.passed),
         evidence_event_ids: found
-          .map(|g| g.evidence_event_ids.iter().map(|s| (*s).to_string()).collect())
+          .map(|g| {
+            g.evidence_event_ids
+              .iter()
+              .map(|s| (*s).to_string())
+              .collect()
+          })
           .unwrap_or_default(),
       }
     })
@@ -1105,7 +1129,9 @@ pub fn gates(id: &str, draft: bool) -> Output {
     label(scores.risks.is_some(), scores.risks_pass()),
     label(scores.vorp.is_some(), scores.vorp_pass())
   );
-  out.warnings.push("Further scoring and independent review pending.".into());
+  out
+    .warnings
+    .push("Further scoring and independent review pending.".into());
   Ok(out)
 }
 
@@ -1176,6 +1202,9 @@ fn compile_reducer_gate(
   Ok(result_state)
 }
 
+// The reducer dispatch covers every ReducerCall variant (answer/abort/resume/
+// complete) with its contiguity + terminal-chain guard, so it is inherently long.
+#[allow(clippy::too_many_lines)]
 fn reducer_gate(
   full: &[EventEnvelope],
   call: &ReducerCall<'_>,
@@ -1232,7 +1261,11 @@ fn reducer_gate(
     .iter()
     .any(|e| e.event_type == "ReviewerPanelStarted");
   let mut seq = seq_base;
-  for ev in decision.pre_effect_events.into_iter().chain(decision.post_effect_events) {
+  for ev in decision
+    .pre_effect_events
+    .into_iter()
+    .chain(decision.post_effect_events)
+  {
     let mut enriched = enrich_reducer_event(call.id, ev, call.artifacts.as_ref());
     enriched.seq = seq;
     // Re-derive the idempotency key from the committed seq so it always matches
@@ -1259,7 +1292,13 @@ fn reducer_gate(
     )
   {
     if let Some(art) = call.artifacts {
-      let mut review = session_event(call.id, seq, "ReviewerPanelStarted", call.cmd, current.as_str());
+      let mut review = session_event(
+        call.id,
+        seq,
+        "ReviewerPanelStarted",
+        call.cmd,
+        current.as_str(),
+      );
       review.payload = json!({
         "kind": "review",
         "panel_size": 6,
@@ -1270,7 +1309,13 @@ fn reducer_gate(
         .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
       if art.gates.iter().any(|g| !g.passed) {
         seq += 1;
-        let mut repair = session_event(call.id, seq, "RepairQuestionsRequested", call.cmd, current.as_str());
+        let mut repair = session_event(
+          call.id,
+          seq,
+          "RepairQuestionsRequested",
+          call.cmd,
+          current.as_str(),
+        );
         repair.payload = json!({
           "kind": "review",
           "repair_budget": 30,
@@ -1424,8 +1469,16 @@ pub fn compile(id: &str) -> Output {
   // §8A.3 fail-closed: validate the compiled kirk against `kirk.cue`
   // (#KirkContract16) and the spec against `clarity-spec.cue` (#ClaritySpec)
   // with a real `cue vet`. A rejected artifact never reaches SpecComplete.
-  let kirk_validation = cue_vet(&kirk, include_bytes!("../../schemas/kirk.cue"), "#KirkContract16");
-  let spec_validation = cue_vet(&spec, include_bytes!("../../schemas/clarity-spec.cue"), "#ClaritySpec");
+  let kirk_validation = cue_vet(
+    &kirk,
+    include_bytes!("../../schemas/kirk.cue"),
+    "#KirkContract16",
+  );
+  let spec_validation = cue_vet(
+    &spec,
+    include_bytes!("../../schemas/clarity-spec.cue"),
+    "#ClaritySpec",
+  );
   let artifacts_validated = kirk_validation.is_ok() && spec_validation.is_ok();
   if let Some(detail) = kirk_validation.err().or_else(|| spec_validation.err()) {
     return Err(failure(
@@ -1539,8 +1592,11 @@ fn cue_vet(artifact: &Value, schema_bytes: &[u8], definition: &str) -> Result<()
   let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
   let art_path = dir.path().join("artifact.json");
   let schema_path = dir.path().join("schema.cue");
-  std::fs::write(&art_path, serde_json::to_vec_pretty(artifact).map_err(|e| e.to_string())?)
-    .map_err(|e| format!("write artifact: {e}"))?;
+  std::fs::write(
+    &art_path,
+    serde_json::to_vec_pretty(artifact).map_err(|e| e.to_string())?,
+  )
+  .map_err(|e| format!("write artifact: {e}"))?;
   std::fs::write(&schema_path, schema_bytes).map_err(|e| format!("write schema: {e}"))?;
   let out = std::process::Command::new("cue")
     .arg("vet")

@@ -269,7 +269,10 @@ fn build_bead_bundle(id: &str, events: &[EventEnvelope]) -> Result<BeadBundle, C
   let mut bead = payload(&s, &ids).ok_or_else(|| invalid_bead(id))?;
   let findings = clarity_web::redaction::redact_value(&mut bead);
   let redacted_blob = serde_json::to_string(&bead).unwrap_or_default();
-  if findings.iter().any(|f| redacted_blob.contains(f.value.as_str())) {
+  if findings
+    .iter()
+    .any(|f| redacted_blob.contains(f.value.as_str()))
+  {
     return Err(failure(
       CMD,
       id,
@@ -288,7 +291,8 @@ fn build_bead_bundle(id: &str, events: &[EventEnvelope]) -> Result<BeadBundle, C
     .and_then(|s| s.get(..12))
     .ok_or_else(|| invalid_bead(id))?;
   let name = format!("{id}-{TASK}-{suffix}");
-  bead.as_object_mut()
+  bead
+    .as_object_mut()
     .ok_or_else(|| invalid_bead(id))?
     .insert("id".into(), json!(name));
   let content_hash = hash(&json!({"bead": bead, "schema_hash": schema_hash}))?;
@@ -332,13 +336,7 @@ fn run_bd(args: &[&str]) -> Result<String, CliFailure> {
 
 /// Append one bd-emission event envelope with the §19A.6 payload and a
 /// seq-derived idempotency key (§19A.7).
-fn bd_event(
-  id: &str,
-  seq: u64,
-  event_type: &str,
-  state: &str,
-  payload: Value,
-) -> EventEnvelope {
+fn bd_event(id: &str, seq: u64, event_type: &str, state: &str, payload: Value) -> EventEnvelope {
   let mut event = super::session_event(id, seq, event_type, CMD, state);
   event.payload = payload;
   event.actor = "Clarity".into();
@@ -349,21 +347,22 @@ fn bd_event(
 /// Scan bd for issues carrying the Clarity-Bead-Key (§23 step 1). Returns the
 /// matching issues as (`bd_id`, `content_hash`) pairs parsed from metadata.
 fn scan_bd_by_key(id: &str, local_bead_id: &str) -> Result<Vec<(String, String)>, CliFailure> {
-  let raw = run_bd(&[
-    "list",
-    "--json",
-    "--all",
-    "--desc-contains",
-    local_bead_id,
-  ])?;
+  let raw = run_bd(&["list", "--json", "--all", "--desc-contains", local_bead_id])?;
   let issues: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
   let mut matches = Vec::new();
   for issue in issues {
-    let description = issue.get("description").and_then(Value::as_str).unwrap_or("");
+    let description = issue
+      .get("description")
+      .and_then(Value::as_str)
+      .unwrap_or("");
     if !description.contains(local_bead_id) {
       continue;
     }
-    let bd_id = issue.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let bd_id = issue
+      .get("id")
+      .and_then(Value::as_str)
+      .unwrap_or("")
+      .to_string();
     let content_hash = issue
       .get("metadata")
       .and_then(|m| m.get("content_hash"))
@@ -451,7 +450,11 @@ struct EmitCounts {
 
 /// Run the §8A.2 reducer gate plus the §1846 privacy-consent check and return
 /// the committed state name on success.
-fn emit_consent_gate(id: &str, all: &[EventEnvelope], consent: bool) -> Result<&'static str, CliFailure> {
+fn emit_consent_gate(
+  id: &str,
+  all: &[EventEnvelope],
+  consent: bool,
+) -> Result<&'static str, CliFailure> {
   const EMIT: &str = "beads emit";
   let current = super::reducer_current_state(all);
   let now = chrono::Utc::now().to_rfc3339();
@@ -508,7 +511,8 @@ impl EmitCtx<'_> {
     payload: Value,
   ) -> Result<EventEnvelope, CliFailure> {
     let event = bd_event(self.id, self.seq, event_type, state_str, payload);
-    self.store
+    self
+      .store
       .append_event_sync_all(&event)
       .map_err(|e| super::super::write_failure("beads emit", self.id, &e))?;
     self.seq += 1;
@@ -654,7 +658,11 @@ fn bd_existing_branch(
 /// Build the §8A.2 terminal event and the §518 output payload.
 fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) -> Value {
   let partial = !counts.failed.is_empty();
-  let terminal_type = if partial { "BdEmitPartial" } else { "BdEmitCompleted" };
+  let terminal_type = if partial {
+    "BdEmitPartial"
+  } else {
+    "BdEmitCompleted"
+  };
   let terminal_payload = if partial {
     json!({
       "kind": "bd_emit",
@@ -745,7 +753,10 @@ pub fn emit(id: &str, consent: bool) -> Output {
       bundle.local_bead_id
     )
   } else {
-    format!("Created bd issue for local_bead_id {}", bundle.local_bead_id)
+    format!(
+      "Created bd issue for local_bead_id {}",
+      bundle.local_bead_id
+    )
   };
   Ok(out)
 }

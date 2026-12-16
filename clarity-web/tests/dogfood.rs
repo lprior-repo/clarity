@@ -151,7 +151,12 @@ fn gate<'a>(data: &'a Value, id: &str) -> Result<&'a Value> {
 
 /// Assert a failing command emits the stable §6A.2 `error_code` string, not just
 /// the exit code, so tests and machine consumers pin the same contract.
-async fn fail_code(db: &Workspace<'_>, args: &[&str], code: i32, error_code: &str) -> Result<Value> {
+async fn fail_code(
+  db: &Workspace<'_>,
+  args: &[&str],
+  code: i32,
+  error_code: &str,
+) -> Result<Value> {
   let out = db.run(args, "", code).await?;
   assert_eq!(
     field(&out, "/error/error_code")?,
@@ -353,8 +358,13 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
   let lines = tokio::fs::read_to_string(path).await?;
   assert_eq!(lines.lines().count(), 18);
   assert!(!lines.contains("Private example"));
-  fail_code(db, &["interview", "export", sid, "--raw"], 9, "RawExportRequiresExplicitConsent")
-    .await?;
+  fail_code(
+    db,
+    &["interview", "export", sid, "--raw"],
+    9,
+    "RawExportRequiresExplicitConsent",
+  )
+  .await?;
   db.ok(&["interview", "abort", sid]).await?;
   for (group, action) in [
     ("interview", "abort"),
