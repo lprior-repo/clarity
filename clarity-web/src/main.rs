@@ -385,6 +385,26 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
     projection.map(|event| event.seq),
     projection.map(|event| event.created_at.clone()),
   );
+  // §18A.1: refresh durable bd_mappings records from committed BdBeadCreated
+  // events so the bd_mappings keyspace carries a per-session mapping cache.
+  // Best-effort; a write failure must not block the read-only status command.
+  for event in events
+    .iter()
+    .filter(|event| event.event_type == "BdBeadCreated")
+  {
+    let local_bead_id = event
+      .payload
+      .get("bead_id")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or(event.event_id.as_str());
+    let bd_id = event
+      .payload
+      .get("bd_id")
+      .and_then(serde_json::Value::as_str)
+      .unwrap_or(event.event_id.as_str());
+    let content_hash = event.event_hash.as_deref().unwrap_or("sha256:unsealed");
+    let _ = store.write_bd_mapping(session_id, local_bead_id, bd_id, content_hash);
+  }
   interview::summary(command, session_id, &events)
 }
 

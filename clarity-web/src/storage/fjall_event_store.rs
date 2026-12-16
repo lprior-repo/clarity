@@ -50,6 +50,10 @@ const GATE_RESULT_SCHEMA_VERSION: &str = "1.0.0";
 const MAX_PROJECTION_STATUS_VALUE_BYTES: usize = 64 * 1024;
 const PROJECTION_STATUS_SCHEMA_VERSION: &str = "1.0.0";
 
+/// §18A.1 `bd_mappings` keyspace cap and stored-value schema version.
+const MAX_BD_MAPPING_VALUE_BYTES: usize = 64 * 1024;
+const BD_MAPPING_SCHEMA_VERSION: &str = "1.0.0";
+
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {
     return false;
@@ -97,6 +101,9 @@ pub enum FjallStoreError {
 
   #[error("projection status value is {size_bytes} bytes, exceeding the 64 KiB projection_status keyspace cap")]
   ProjectionStatusValueTooLarge { size_bytes: usize },
+
+  #[error("bd mapping value is {size_bytes} bytes, exceeding the 64 KiB bd_mappings keyspace cap")]
+  BdMappingValueTooLarge { size_bytes: usize },
 
   #[error("a batch must contain 1 to 128 consecutive events from one session")]
   InvalidBatch,
@@ -731,6 +738,77 @@ impl FjallEventStore {
       .transpose()
   }
 
+  /// §18A.1: persist the local-bead-to-bd mapping under the bd_mappings
+  /// keyspace, keyed by `[session_id_hash_16 | local_bead_id_hash_16]`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::BdMappingValueTooLarge`] when the record exceeds
+  /// the 64 KiB cap, or a storage error on serialization/write failure.
+  pub fn write_bd_mapping(
+    &self,
+    session_id: &str,
+    local_bead_id: &str,
+    bd_id: &str,
+    content_hash: &str,
+  ) -> Result<(), FjallStoreError> {
+    let stored = BdMapping {
+      local_bead_id: local_bead_id.to_string(),
+      bd_id: bd_id.to_string(),
+      content_hash: content_hash.to_string(),
+      schema_version: BD_MAPPING_SCHEMA_VERSION.to_string(),
+      updated_at: Utc::now().to_rfc3339(),
+    };
+    let value = serde_json::to_vec(&stored).map_err(|error| FjallStoreError::Serialization {
+      message: error.to_string(),
+    })?;
+    if value.len() > MAX_BD_MAPPING_VALUE_BYTES {
+      return Err(FjallStoreError::BdMappingValueTooLarge {
+        size_bytes: value.len(),
+      });
+    }
+    let key = bd_mapping_key(session_id, local_bead_id);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self.bd_mappings.insert(&key, value).map_err(FjallStoreError::from)?;
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
+    Ok(())
+  }
+
+  /// §18A.1: read the bd mapping for one local bead. A corrupt record fails
+  /// with [`FjallStoreError::StorageCorruptionDetected`] so callers re-emit the
+  /// bead instead of trusting the mapping cache.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::StorageCorruptionDetected`] on deserialization
+  /// failure or a storage error on read failure.
+  pub fn read_bd_mapping(
+    &self,
+    session_id: &str,
+    local_bead_id: &str,
+  ) -> Result<Option<BdMapping>, FjallStoreError> {
+    let key = bd_mapping_key(session_id, local_bead_id);
+    self
+      .bd_mappings
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| -> Result<BdMapping, FjallStoreError> {
+        serde_json::from_slice(value.as_ref()).map_err(|error| {
+          FjallStoreError::StorageCorruptionDetected {
+            seq: 0,
+            reason: format!("bd_mappings value is corrupt: {error}"),
+          }
+        })
+      })
+      .transpose()
+  }
+
   /// Return newest sessions first. The exclusive cursor encodes timestamp and
   /// session ID, so ties remain stable and the cursor needs no separate lookup.
   ///
@@ -917,6 +995,26 @@ pub struct ProjectionStatus {
   pub written_at: Option<String>,
   pub schema_version: String,
   pub updated_at: String,
+}
+
+/// §18A.1 `bd_mappings` value: the local-bead-to-bd mapping plus content hash.
+/// Keyed by `[session_id_hash_16 | local_bead_id_hash_16]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BdMapping {
+  pub local_bead_id: String,
+  pub bd_id: String,
+  pub content_hash: String,
+  pub schema_version: String,
+  pub updated_at: String,
+}
+
+/// §18A.1 `bd_mappings` key: `[session_id_hash_16 | sha256(local_bead_id)[..16]]`.
+#[must_use]
+fn bd_mapping_key(session_id: &str, local_bead_id: &str) -> Vec<u8> {
+  let mut key = session_key_prefix(session_id);
+  let hash = Sha256::digest(local_bead_id.as_bytes());
+  key.extend_from_slice(&hash.iter().take(SESSION_HASH_BYTES).copied().collect::<Vec<u8>>());
+  key
 }
 
 /// §18A.1 `gate_results` key suffix: the index of `gate_id` in the canonical gate
@@ -1381,6 +1479,45 @@ mod tests {
     let err = store
       .read_projection_status("corrupt-proj")
       .expect_err("corrupt projection status must fail");
+    assert!(matches!(
+      err,
+      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+    ));
+  }
+
+  #[test]
+  fn bd_mappings_round_trip_per_local_bead_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    store
+      .write_bd_mapping("bd-sess", "bead-1", "bd-99", "sha256:abc")
+      .expect("write bd mapping");
+    let stored = store
+      .read_bd_mapping("bd-sess", "bead-1")
+      .expect("read bd mapping")
+      .expect("bd mapping present");
+    assert_eq!(stored.local_bead_id, "bead-1");
+    assert_eq!(stored.bd_id, "bd-99");
+    assert_eq!(stored.content_hash, "sha256:abc");
+    assert_eq!(stored.schema_version, BD_MAPPING_SCHEMA_VERSION);
+    // A different local bead has no mapping under its own hash suffix.
+    assert!(store.read_bd_mapping("bd-sess", "bead-2").expect("read").is_none());
+  }
+
+  #[test]
+  fn corrupt_bd_mapping_fails_read_with_storage_corruption() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    // §18A.1: inject a corrupt bd_mappings record so the read hits the
+    // deserialization failure path; callers re-emit the bead.
+    let key = bd_mapping_key("corrupt-bd", "bead-x");
+    store
+      .bd_mappings
+      .insert(&key, b"not-valid-json".to_vec())
+      .expect("inject corrupt bd mapping");
+    let err = store
+      .read_bd_mapping("corrupt-bd", "bead-x")
+      .expect_err("corrupt bd mapping must fail");
     assert!(matches!(
       err,
       FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
