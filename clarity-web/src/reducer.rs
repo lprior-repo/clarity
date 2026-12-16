@@ -328,6 +328,10 @@ pub struct ValidatedInput {
   pub raw_export_consent: bool,
   /// The caller requested a raw export (as opposed to the sanitized default).
   pub raw_requested: bool,
+  /// Projection payload stamped onto the export event (§22A.3): destination
+  /// path hash, redaction summary, source seq, and prefix hash. `None` leaves
+  /// the event payload empty.
+  pub export_meta: Option<serde_json::Value>,
   /// Remaining reviewer-repair question budget (§9).
   pub repair_budget_remaining: u32,
   /// Per-canonical-gate outcomes (§26.2–7). Readiness requires a current pass for
@@ -355,6 +359,7 @@ impl Default for ValidatedInput {
       actor: None,
       raw_export_consent: false,
       raw_requested: false,
+      export_meta: None,
       repair_budget_remaining: 0,
       gates: Vec::new(),
       skip_gate: None,
@@ -1144,6 +1149,7 @@ fn cmd_export(
     return ReducerDecision::reject(current, ReducerError::RawExportRequiresExplicitConsent);
   }
   let raw = input.raw_requested && input.raw_export_consent;
+  let meta = input.export_meta.clone().unwrap_or_else(|| json!({}));
   let mut d = ReducerDecision::accept(current, LockAction::None);
   let mut seq = next_base_seq(prefix);
   if raw {
@@ -1161,7 +1167,7 @@ fn cmd_export(
       seq,
       "RawExportWritten",
       current,
-      json!({}),
+      meta.clone(),
     ));
   } else {
     d.shell_effects.push(ShellEffect::ExportWrite);
@@ -1170,7 +1176,7 @@ fn cmd_export(
       seq,
       "SanitizedExportWritten",
       current,
-      json!({}),
+      meta,
     ));
   }
   d

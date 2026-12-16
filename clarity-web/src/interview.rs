@@ -753,15 +753,6 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
 
 pub fn export(id: &str, raw: bool) -> Output {
   const CMD: &str = "interview export";
-  if raw {
-    return Err(failure(
-      CMD,
-      id,
-      9,
-      "RawExportRequiresExplicitConsent",
-      "Raw export disabled without recorded consent",
-    ));
-  }
   let store = open_store(CMD, Some(id.into()))?;
   let all = load(&store, CMD, id)?;
   // The sanitized export carries the interview itself: drop compile/export
@@ -771,6 +762,55 @@ pub fn export(id: &str, raw: bool) -> Output {
   let root = super::default_db_root().map_err(|e| storage_failure(CMD, Some(id.into()), e))?;
   let path = root.join(format!("clarity-export-{}.jsonl", Uuid::new_v4()));
   let temp = root.join(format!("clarity-export-{}.jsonl.tmp", Uuid::new_v4()));
+  // §22A.3: scan the dropped payloads for secrets and build the projection
+  // payload the reducer stamps onto the export event.
+  let export_prefix_hash = canonical_sha256(
+    &serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?,
+  );
+  let mut redacted_total = 0usize;
+  let mut by_class: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::default();
+  for e in &events {
+    let blob = serde_json::to_string(&e.payload).unwrap_or_default();
+    for f in clarity_web::redaction::scan(&blob) {
+      redacted_total += 1;
+      *by_class.entry(f.class.index()).or_default() += 1;
+    }
+  }
+  let export_redaction = json!({
+    "policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+    "secrets_redacted": redacted_total,
+    "by_class": by_class,
+    "payloads_removed": events.len()
+  });
+  let export_meta = json!({
+    "kind": "projection",
+    "destination_path_hash": canonical_sha256(path.to_string_lossy().as_bytes()),
+    "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+    "source_seq": out.last_seq,
+    "source_event_prefix_hash": export_prefix_hash,
+    "mode": if raw { "raw" } else { "sanitized" },
+    "secrets_redacted": redacted_total
+  });
+  // §8A.0: route the export mutation through the reducer gate. The reducer
+  // enforces raw consent (§8A.2), transitions the session to Exporting, and
+  // appends the export event carrying the projection payload.
+  let call = ReducerCall {
+    cmd: CMD,
+    id,
+    command: clarity_web::reducer::Command::InterviewExport,
+    input: clarity_web::reducer::ValidatedInput {
+      session_id: id.to_string(),
+      raw_requested: raw,
+      // No raw-export consent is recorded yet (§8A.2): raw export is rejected.
+      raw_export_consent: false,
+      export_meta: Some(export_meta),
+      ..clarity_web::reducer::ValidatedInput::default()
+    },
+    artifacts: None,
+  };
+  let result_state = reducer_gate(&all, &call)?;
+  out.state = Some(result_state.as_str());
+  // Shell effect: write the export file atomically with 0600 permissions.
   let write = || -> std::io::Result<()> {
     let mut file = std::fs::File::create_new(&temp)?;
     events.iter().try_for_each(|e|writeln!(file,"{}",json!({"session_id":e.session_id,"seq":e.seq,"event_id":e.event_id,"event_type":e.event_type,"created_at":e.created_at})))?;
@@ -785,59 +825,11 @@ pub fn export(id: &str, raw: bool) -> Output {
   }
   std::fs::rename(&temp, &path)
     .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
-  store
-    .acquire_session_lock(id, std::process::id())
-    .map_err(|e| super::write_failure(CMD, id, &e))?;
-  // §8A.2: sanitized export appends the SanitizedExportWritten terminal event;
-  // RawExportRequested is reserved for raw export. Both map to #ProjectionPayload.
-  let export_event = session_event(
-    id,
-    next_seq(&all)?,
-    "SanitizedExportWritten",
-    CMD,
-    "Exporting",
-  );
-  let export_prefix_hash = canonical_sha256(
-    &serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?,
-  );
-  // §22A.3: sanitized exports run the redaction policy. Payloads are dropped, but
-  // the policy version and any secrets present in the dropped text are reported.
-  let export_redaction = {
-    let mut total = 0usize;
-    let mut by_class: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::default();
-    for e in &events {
-      let blob = serde_json::to_string(&e.payload).unwrap_or_default();
-      for f in clarity_web::redaction::scan(&blob) {
-        total += 1;
-        *by_class.entry(f.class.index()).or_default() += 1;
-      }
-    }
-    json!({
-      "policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
-      "secrets_redacted": total,
-      "by_class": by_class,
-      "payloads_removed": events.len()
-    })
-  };
-  let export_event = EventEnvelope {
-    payload: json!({
-      "kind": "projection",
-      "destination_path_hash": canonical_sha256(path.to_string_lossy().as_bytes()),
-      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
-      "source_seq": out.last_seq,
-      "source_event_prefix_hash": export_prefix_hash,
-      "mode": "sanitized"
-    }),
-    ..export_event
-  };
-  store
-    .append_event_sync_all(&export_event)
-    .map_err(|e| super::write_failure(CMD, id, &e))?;
-  let _ = store.release_session_lock(id);
-  out.data = json!({"export_path":path,"source_seq":out.last_seq,"raw":false,"redaction_summary":export_redaction});
+  out.data = json!({"export_path":path,"source_seq":out.last_seq,"raw":raw,"redaction_summary":export_redaction});
   out.human = format!(
-    "Saved {} events without payloads to {}",
+    "Saved {} events {} to {}",
     events.len(),
+    if raw { "with payloads" } else { "without payloads" },
     path.display()
   );
   Ok(out)
