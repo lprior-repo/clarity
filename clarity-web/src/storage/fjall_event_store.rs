@@ -360,8 +360,14 @@ impl FjallEventStore {
       .get(&key)
       .map_err(FjallStoreError::from)?
       .map(|value| -> Result<SessionLock, FjallStoreError> {
-        serde_json::from_slice(value.as_ref()).map_err(|error| FjallStoreError::Serialization {
-          message: error.to_string(),
+        serde_json::from_slice(value.as_ref()).map_err(|error| {
+          // §18A.1: a corrupt lock value fails the mutating command with
+          // StorageCorruptionDetected rather than a plain serialization error.
+          // Lock records carry no event sequence, so seq is 0.
+          FjallStoreError::StorageCorruptionDetected {
+            seq: 0,
+            reason: format!("session lock value is corrupt: {error}"),
+          }
         })
       })
       .transpose()?;
@@ -666,6 +672,26 @@ mod tests {
       .expect_err("oversized lock must be rejected");
     std::env::remove_var("HOSTNAME");
     assert!(matches!(err, FjallStoreError::LockValueTooLarge { .. }));
+  }
+
+  #[test]
+  fn corrupt_lock_value_fails_acquire_with_storage_corruption() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    // §18A.1: inject a corrupt lock record straight into the locks keyspace so
+    // the next acquire hits the deserialization failure path.
+    let key = session_key_prefix("corrupt-lock");
+    store
+      .locks
+      .insert(&key, b"not-valid-json".to_vec())
+      .expect("inject corrupt lock");
+    let err = store
+      .acquire_session_lock("corrupt-lock", 4242)
+      .expect_err("corrupt lock must fail the mutating command");
+    assert!(matches!(
+      err,
+      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+    ));
   }
 
   #[test]
