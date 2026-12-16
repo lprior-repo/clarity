@@ -7,7 +7,7 @@
 | **Primary lane** | **V** (Verus) — per `verification-targets.md §5.1` ("Scenario state machine. Verus for transitions") |
 | **Secondary lane** | **P** (proptest) — per `verification-targets.md §5.1` ("proptest for round-trip on serialization") |
 | **Tertiary lane (lightweight)** | **F** (Flux) — explicit fallback per `verification-targets.md §5.1` row, only if Verus proves too heavy for the refinement predicates |
-| **Contract status** | **GAP — no `rust-contract` artifact exists for this module.** Clauses below are *inferred from source* and labelled `INFERRED`. The plan is gated on `rust-contract` ratifying (or correcting) these clauses before `proof-writer` runs. |
+| **Contract status** | **AUTHORED — `clarity-web/src/domain/scenario_contract.md` (`rust-contract`, 2026-06-21) authors REQ-SC-1..26 and decides open questions Q1–Q5 (contract §7).** Clauses below are labelled `AUTHORED`. |
 | **Module LOC** | ~634 (production ~325, `#[cfg(test)] mod tests` ~308) — the prompt says ~750; line-count drift is the test block |
 | **Clippy hotspot** | **None.** The `#[cfg(test)] mod tests` block (lines 326–340) opens `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, etc. so it does not contribute to the `cl-2q6` baseline (verified against `formal-verification-report.md §4`). |
 | **Planner** | `proof-planner` |
@@ -88,64 +88,60 @@ The composed `ScenarioField` state is the cartesian product; the only **terminal
 
 ---
 
-## 2. Contract gap (honest disclosure)
+## 2. Contract (ratified)
 
-The bead `cl-zup` has **no upstream `rust-contract` artifact** under `clarity-web/src/domain/contract.md` (or any path matching `**/contract.md` in the workspace — verified by `find`). All clauses used in this plan are *inferred by direct reading of the source*, not authored.
+The bead `cl-zup` has an upstream `rust-contract` artifact: `clarity-web/src/domain/scenario_contract.md` (author `rust-contract`, dated 2026-06-21, status `AUTHORED`). It authors the contract clauses for `clarity-web/src/domain/scenario.rs` keyed to the requirement IDs in §3 (proof seeds `PS-SC-01`..`PS-SC-26`) and records explicit decisions on the five open questions in contract §7:
 
-**Action required before `proof-writer` runs:** `rust-contract` must ratify or correct the clauses marked `INFERRED` in §3. If the inferred clauses are wrong, `proof-writer` will write specs against the wrong contract. The obligations JSONL sets `requires_contract: true` on every inferred-clause row so this gate is visible.
+- **Q1 (BLOCKING) — "addressed" semantics:** `Some(s) ∧ !s.trim().is_empty()`. Whitespace-only explanations normalise to `None` and are NOT addressed. Drives REQ-SC-11, REQ-SC-12, REQ-SC-14, REQ-SC-15, REQ-SC-16.
+- **Q2 (BLOCKING) — bullet whitespace semantics:** bullets are stored verbatim; `trim()` is used by `is_bullets_complete()` only. Drives REQ-SC-21, REQ-SC-22.
+- **Q3 — severity clamp range:** `[1, 5]` inclusive, per `s.clamp(1, 5)`. Drives REQ-SC-7.
+- **Q4 — `is_high_severity` threshold:** `>= 4` inclusive. Drives REQ-SC-8.
+- **Q5 — `address` signature:** `fn address(mut self, ht, expl) -> Self` (consumed-self builder) is canonical. Drives REQ-SC-14 and laws L1/L2.
 
-`rust-contract` should produce (at minimum):
-
-- `contract.md` for `clarity-web/src/domain/scenario.rs` (or `clarity-web/src/domain/`) with clauses keyed to the requirement IDs in §3.
-- Explicit decision on **what "addressed" means** for `HolePunchingResults`. Current source: `Some(s) ∧ !s.trim().is_empty()` (lines 161–171). Alternatives: any `Some(_)` (including whitespace-only); only `Some(s) ∧ s != ""` (no trim). This drives REQ-SC-11, REQ-SC-12, REQ-SC-14, REQ-SC-15, REQ-SC-16.
-- Explicit decision on **whether `ScenarioField`'s bullet fields are part of the contract as "non-empty" or "any string including whitespace"**. Current source: `!s.trim().is_empty()` (lines 301–303). Drives REQ-SC-21, REQ-SC-22.
-- Explicit decision on **`Hole::severity` clamp range**: current source `[1, 5]` (line 107). Drives REQ-SC-7.
-- Explicit decision on **`Hole::with_severity` returning `Self` vs `Result<Self, _>`**: current source is `Self` (line 102). Drives whether REQ-SC-7 needs a refinement on the clamped value alone.
-- Explicit decision on **`Hole::is_high_severity` threshold**: current source `>= 4` (line 113). Drives REQ-SC-8.
-- Explicit decision on **`HolePunchingResults::address` shape**: current source is `fn address(mut self, ht, expl) -> Self` (line 197) — owned consumed-self builder. Drives REQ-SC-14 and the L1/L2 algebraic laws.
+The clauses in §3 are therefore `AUTHORED`; the 33 contract-dependent obligation rows in `scenario-obligations.planned.jsonl` carry `clause_origin: AUTHORED` and `requires_contract: false`. The former `requires_contract: true` gate is closed.
 
 ---
 
-## 3. Requirements & inferred contract clauses
+## 3. Requirements & contract clauses
 
-Each row carries a `clause_origin` of either `INFERRED` (this plan) or `AUTHORED` (rust-contract — currently none). Algebraic-law rows are tagged with their law identifier (L1–L9) for traceability to §1.1.
+Each row carries a `clause_origin` of `AUTHORED`, ratified by `rust-contract` in `clarity-web/src/domain/scenario_contract.md` (2026-06-21). Algebraic-law rows are tagged with their law identifier (L1–L9) for traceability to §1.1.
 
-| Req ID | Source | Inferred clause | Law | Origin |
+| Req ID | Source | Contract clause | Law | Origin |
 |---|---|---|---|---|
-| REQ-SC-1 | `HoleType` enum + `#[derive(Hash + Eq + PartialEq + Copy + Clone)]` (lines 21–32) | `HoleType` is exactly the 3-variant closed enum `{DiscoveryHole, EdgeCaseHole, MotivationDropOff}`. No variant is hidden. | — | INFERRED |
-| REQ-SC-2 | `HoleType::all()` (lines 37–43) | `all().len() == 3` ∧ `all() == &[DiscoveryHole, EdgeCaseHole, MotivationDropOff]` ∧ `∀ ht ∈ HoleType, all().contains(&ht)` | L8 | INFERRED |
-| REQ-SC-3 | `HoleType::label(self)` (lines 47–53) | Total map: `label(DiscoveryHole) == "Discovery Hole"`, `label(EdgeCaseHole) == "Edge Case Hole"`, `label(MotivationDropOff) == "Motivation Drop-off"`. Output is non-empty for each variant. | — | INFERRED |
-| REQ-SC-4 | `HoleType::description(self)` (lines 57–63) | Total map: non-empty output for each of the 3 variants. | — | INFERRED |
-| REQ-SC-5 | `impl Display for HoleType` (lines 66–71) | `format!("{}", ht) == ht.label()` for each variant. | — | INFERRED |
-| REQ-SC-6 | `Hole::new` (lines 89–96) | `new(ht, d).hole_type == ht ∧ new(ht, d).description == d ∧ new(ht, d).severity == 3`. | — | INFERRED |
-| REQ-SC-7 | `Hole::with_severity` (lines 102–109) | `with_severity(ht, d, s).severity == s.clamp(1, 5)`. Boundary cases: `s == 0 → 1`; `s == 5 → 5`; `s == 6 → 5`; `s == 255 → 5`. Other fields are byte-equal to `(ht, d)` after construction. | L9 | INFERRED |
-| REQ-SC-8 | `Hole::is_high_severity` (lines 112–115) | `is_high_severity() ⇔ self.severity >= 4`. Threshold inclusive on the upper end. | — | INFERRED |
-| REQ-SC-9 | `HolePunchingResults::default` (line 128, derive) | `default() == HolePunchingResults { discovery_hole: None, edge_case_hole: None, motivation_dropoff: None }`. | — | INFERRED |
-| REQ-SC-10 | `HolePunchingResults::new` / `empty` (lines 143–152) | Both are equivalent to `default()` (L_total). | — | INFERRED |
-| REQ-SC-11 | `HolePunchingResults::normalize_explanation` (lines 237–243, private) | `normalize_explanation(s) == None ⇔ s.trim().is_empty()`; `normalize_explanation(s) == Some(s) ⇔ !s.trim().is_empty()`. The `Some(_)` branch is verbatim (no trim, no copy beyond the move). | — | INFERRED |
-| REQ-SC-12 | `HolePunchingResults::is_addressed(ht)` (lines 175–191) | `is_addressed(DiscoveryHole) ⇔ self.discovery_hole.as_ref().is_some_and(|s| !s.trim().is_empty())`; symmetric for the other two variants using `edge_case_hole` and `motivation_dropoff` respectively. | — | INFERRED |
-| REQ-SC-13 | `HolePunchingResults::is_complete` (lines 158–172) | `is_complete() ⇔ is_addressed(DiscoveryHole) ∧ is_addressed(EdgeCaseHole) ∧ is_addressed(MotivationDropOff)`. | L5 | INFERRED |
-| REQ-SC-14 | `HolePunchingResults::address(self, ht, expl)` (lines 196–205) | `r.address(ht, e)` returns `r` with exactly one field updated: the field corresponding to `ht` is set to `normalize_explanation(e)`; the other two fields are byte-equal to those of `r`. | L1 | INFERRED |
-| REQ-SC-15 | `HolePunchingResults::address` is right-most-wins per axis | `r.address(ht, e1).address(ht, e2) == r.address(ht, e2)` for any `ht, e1, e2`. (Consequence of REQ-SC-14 applied twice.) | L1 | INFERRED |
-| REQ-SC-16 | `HolePunchingResults::address` is idempotent per axis | `r.address(ht, e).address(ht, e) == r.address(ht, e)`. (Consequence of REQ-SC-15 with `e1 == e2`.) | L2 | INFERRED |
-| REQ-SC-17 | `HolePunchingResults::explanation(ht)` (lines 208–215) | Observer: `explanation(ht) == self.<field for ht>.as_deref()`. The non-`None` branch returns the inner `&str` verbatim. | — | INFERRED |
-| REQ-SC-18 | `HolePunchingResults::unaddressed_holes()` (lines 218–225) | `unaddressed_holes() == HoleType::all().iter().filter(|&&ht| !self.is_addressed(ht)).copied().collect()`. Output length in `0..=3`. Idempotent under repeated call. | L4 | INFERRED |
-| REQ-SC-19 | `HolePunchingResults::addressed_count()` (lines 228–234) | `addressed_count() == HoleType::all().iter().filter(|&&ht| self.is_addressed(ht)).count()` ∧ `0 <= addressed_count() <= 3`. | L3 | INFERRED |
-| REQ-SC-20 | `HolePunchingResults::from_strings(d, e, m)` (lines 247–253) | `from_strings(d, e, m) == HolePunchingResults { discovery_hole: normalize_explanation(d), edge_case_hole: normalize_explanation(e), motivation_dropoff: normalize_explanation(m) }`. Equivalence to three `address` calls from `default()`. | — | INFERRED |
-| REQ-SC-21 | `ScenarioField::new(t, v, f)` (lines 277–284) | `new(t, v, f).trigger == t ∧ new(t, v, f).value_moment == v ∧ new(t, v, f).feeling == f ∧ new(t, v, f).hole_punching == HolePunchingResults::default()`. Bullet fields stored verbatim (no trim). | — | INFERRED |
-| REQ-SC-22 | `ScenarioField::is_bullets_complete(&self)` (lines 300–304) | `is_bullets_complete() ⇔ !self.trigger.trim().is_empty() ∧ !self.value_moment.trim().is_empty() ∧ !self.feeling.trim().is_empty()`. | L7 | INFERRED |
-| REQ-SC-23 | `ScenarioField::is_trigger_empty(&self)` etc. (lines 308–322) | `is_trigger_empty() ⇔ self.trigger.trim().is_empty()`; symmetric for the other two. | L7 | INFERRED |
-| REQ-SC-24 | `ScenarioField::is_complete(&self)` (lines 294–296) | `is_complete() ⇔ is_bullets_complete() ∧ self.hole_punching.is_complete()`. Equivalent to `is_bullets_complete() ∧ addressed_count() == 3` per L6. | L5, L6 | INFERRED |
-| REQ-SC-25 | `ScenarioField::empty()` (lines 288–290) | `empty() == default()`. | — | INFERRED |
-| REQ-SC-26 | `#[derive(Serialize + Deserialize)]` on all 4 types (lines 21, 77, 128, 262) | For each `T ∈ {HoleType, Hole, HolePunchingResults, ScenarioField}` and any well-formed `t: T`, `serde_json::from_str::<T>(&serde_json::to_string(&t).unwrap_or_default()) == Ok(t)`. | — | INFERRED |
+| REQ-SC-1 | `HoleType` enum + `#[derive(Hash + Eq + PartialEq + Copy + Clone)]` (lines 21–32) | `HoleType` is exactly the 3-variant closed enum `{DiscoveryHole, EdgeCaseHole, MotivationDropOff}`. No variant is hidden. | — | AUTHORED |
+| REQ-SC-2 | `HoleType::all()` (lines 37–43) | `all().len() == 3` ∧ `all() == &[DiscoveryHole, EdgeCaseHole, MotivationDropOff]` ∧ `∀ ht ∈ HoleType, all().contains(&ht)` | L8 | AUTHORED |
+| REQ-SC-3 | `HoleType::label(self)` (lines 47–53) | Total map: `label(DiscoveryHole) == "Discovery Hole"`, `label(EdgeCaseHole) == "Edge Case Hole"`, `label(MotivationDropOff) == "Motivation Drop-off"`. Output is non-empty for each variant. | — | AUTHORED |
+| REQ-SC-4 | `HoleType::description(self)` (lines 57–63) | Total map: non-empty output for each of the 3 variants. | — | AUTHORED |
+| REQ-SC-5 | `impl Display for HoleType` (lines 66–71) | `format!("{}", ht) == ht.label()` for each variant. | — | AUTHORED |
+| REQ-SC-6 | `Hole::new` (lines 89–96) | `new(ht, d).hole_type == ht ∧ new(ht, d).description == d ∧ new(ht, d).severity == 3`. | — | AUTHORED |
+| REQ-SC-7 | `Hole::with_severity` (lines 102–109) | `with_severity(ht, d, s).severity == s.clamp(1, 5)`. Boundary cases: `s == 0 → 1`; `s == 5 → 5`; `s == 6 → 5`; `s == 255 → 5`. Other fields are byte-equal to `(ht, d)` after construction. | L9 | AUTHORED |
+| REQ-SC-8 | `Hole::is_high_severity` (lines 112–115) | `is_high_severity() ⇔ self.severity >= 4`. Threshold inclusive on the upper end. | — | AUTHORED |
+| REQ-SC-9 | `HolePunchingResults::default` (line 128, derive) | `default() == HolePunchingResults { discovery_hole: None, edge_case_hole: None, motivation_dropoff: None }`. | — | AUTHORED |
+| REQ-SC-10 | `HolePunchingResults::new` / `empty` (lines 143–152) | Both are equivalent to `default()` (L_total). | — | AUTHORED |
+| REQ-SC-11 | `HolePunchingResults::normalize_explanation` (lines 237–243, private) | `normalize_explanation(s) == None ⇔ s.trim().is_empty()`; `normalize_explanation(s) == Some(s) ⇔ !s.trim().is_empty()`. The `Some(_)` branch is verbatim (no trim, no copy beyond the move). | — | AUTHORED |
+| REQ-SC-12 | `HolePunchingResults::is_addressed(ht)` (lines 175–191) | `is_addressed(DiscoveryHole) ⇔ self.discovery_hole.as_ref().is_some_and(|s| !s.trim().is_empty())`; symmetric for the other two variants using `edge_case_hole` and `motivation_dropoff` respectively. | — | AUTHORED |
+| REQ-SC-13 | `HolePunchingResults::is_complete` (lines 158–172) | `is_complete() ⇔ is_addressed(DiscoveryHole) ∧ is_addressed(EdgeCaseHole) ∧ is_addressed(MotivationDropOff)`. | L5 | AUTHORED |
+| REQ-SC-14 | `HolePunchingResults::address(self, ht, expl)` (lines 196–205) | `r.address(ht, e)` returns `r` with exactly one field updated: the field corresponding to `ht` is set to `normalize_explanation(e)`; the other two fields are byte-equal to those of `r`. | L1 | AUTHORED |
+| REQ-SC-15 | `HolePunchingResults::address` is right-most-wins per axis | `r.address(ht, e1).address(ht, e2) == r.address(ht, e2)` for any `ht, e1, e2`. (Consequence of REQ-SC-14 applied twice.) | L1 | AUTHORED |
+| REQ-SC-16 | `HolePunchingResults::address` is idempotent per axis | `r.address(ht, e).address(ht, e) == r.address(ht, e)`. (Consequence of REQ-SC-15 with `e1 == e2`.) | L2 | AUTHORED |
+| REQ-SC-17 | `HolePunchingResults::explanation(ht)` (lines 208–215) | Observer: `explanation(ht) == self.<field for ht>.as_deref()`. The non-`None` branch returns the inner `&str` verbatim. | — | AUTHORED |
+| REQ-SC-18 | `HolePunchingResults::unaddressed_holes()` (lines 218–225) | `unaddressed_holes() == HoleType::all().iter().filter(|&&ht| !self.is_addressed(ht)).copied().collect()`. Output length in `0..=3`. Idempotent under repeated call. | L4 | AUTHORED |
+| REQ-SC-19 | `HolePunchingResults::addressed_count()` (lines 228–234) | `addressed_count() == HoleType::all().iter().filter(|&&ht| self.is_addressed(ht)).count()` ∧ `0 <= addressed_count() <= 3`. | L3 | AUTHORED |
+| REQ-SC-20 | `HolePunchingResults::from_strings(d, e, m)` (lines 247–253) | `from_strings(d, e, m) == HolePunchingResults { discovery_hole: normalize_explanation(d), edge_case_hole: normalize_explanation(e), motivation_dropoff: normalize_explanation(m) }`. Equivalence to three `address` calls from `default()`. | — | AUTHORED |
+| REQ-SC-21 | `ScenarioField::new(t, v, f)` (lines 277–284) | `new(t, v, f).trigger == t ∧ new(t, v, f).value_moment == v ∧ new(t, v, f).feeling == f ∧ new(t, v, f).hole_punching == HolePunchingResults::default()`. Bullet fields stored verbatim (no trim). | — | AUTHORED |
+| REQ-SC-22 | `ScenarioField::is_bullets_complete(&self)` (lines 300–304) | `is_bullets_complete() ⇔ !self.trigger.trim().is_empty() ∧ !self.value_moment.trim().is_empty() ∧ !self.feeling.trim().is_empty()`. | L7 | AUTHORED |
+| REQ-SC-23 | `ScenarioField::is_trigger_empty(&self)` etc. (lines 308–322) | `is_trigger_empty() ⇔ self.trigger.trim().is_empty()`; symmetric for the other two. | L7 | AUTHORED |
+| REQ-SC-24 | `ScenarioField::is_complete(&self)` (lines 294–296) | `is_complete() ⇔ is_bullets_complete() ∧ self.hole_punching.is_complete()`. Equivalent to `is_bullets_complete() ∧ addressed_count() == 3` per L6. | L5, L6 | AUTHORED |
+| REQ-SC-25 | `ScenarioField::empty()` (lines 288–290) | `empty() == default()`. | — | AUTHORED |
+| REQ-SC-26 | `#[derive(Serialize + Deserialize)]` on all 4 types (lines 21, 77, 128, 262) | For each `T ∈ {HoleType, Hole, HolePunchingResults, ScenarioField}` and any well-formed `t: T`, `serde_json::from_str::<T>(&serde_json::to_string(&t).unwrap_or_default()) == Ok(t)`. | — | AUTHORED |
 
-**Open questions for `rust-contract`** (need answers before proof-writer starts):
+**Open questions — RESOLVED by `rust-contract` (contract §7).** Classification per the repair guide (F-BLOCK-002):
 
-1. Is "non-empty trimmed" (current source) the full definition of "addressed" for `HolePunchingResults`, or should `is_addressed` collapse on any `Some(_)` (including whitespace-only)? Affects REQ-SC-11, REQ-SC-12, REQ-SC-14 (the `address` semantics on whitespace inputs).
-2. Is `ScenarioField`'s bullet-completeness predicate based on `!trim().is_empty()` (current) or `!is_empty()` (without trim)? Affects REQ-SC-21, REQ-SC-22.
-3. Is the `Hole::severity` clamp range `[1, 5]` fixed by the contract, or implementation-detail? Affects whether REQ-SC-7 specifies `1..=5` as literals or as a named bound.
-4. Is `Hole::is_high_severity`'s threshold `>= 4` part of the contract, or `> 4` (strict, current source is inclusive on 4)? Affects REQ-SC-8.
-5. Is `HolePunchingResults::address(self, …)` consuming `self` (current source) the public signature, or may it change to `&mut self` or to `&self -> Self`? Affects REQ-SC-14 and the L1/L2 algebraic laws (L1/L2 hold under both signatures but the proof shape changes).
+1. **(BLOCKING — resolved)** Is "non-empty trimmed" (current source) the full definition of "addressed" for `HolePunchingResults`, or should `is_addressed` collapse on any `Some(_)` (including whitespace-only)? → **Resolved: `Some(s) ∧ !s.trim().is_empty()`.** Whitespace-only explanations normalise to `None` and are NOT addressed. Affects REQ-SC-11, REQ-SC-12, REQ-SC-14, REQ-SC-15, REQ-SC-16.
+2. **(BLOCKING — resolved)** Is `ScenarioField`'s bullet-completeness predicate based on `!trim().is_empty()` (current) or `!is_empty()` (without trim)? → **Resolved: `!trim().is_empty()`.** Bullets are stored verbatim; `trim()` is used by the completeness predicate only. Affects REQ-SC-21, REQ-SC-22.
+3. (non-blocking) Is the `Hole::severity` clamp range `[1, 5]` fixed by the contract, or implementation-detail? → **Resolved: `[1, 5]` inclusive**, per `s.clamp(1, 5)`. Affects REQ-SC-7; additive change path documented in §7.
+4. (non-blocking) Is `Hole::is_high_severity`'s threshold `>= 4` or `> 4`? → **Resolved: `>= 4` inclusive.** Affects REQ-SC-8.
+5. (non-blocking) Is `HolePunchingResults::address(self, …)` the canonical signature? → **Resolved: consumed-self builder `fn address(mut self, …) -> Self`.** Affects REQ-SC-14 and laws L1/L2 (laws hold under all signatures; proof shape unchanged).
 
 ---
 
@@ -195,7 +191,9 @@ Two infrastructure gaps block adjacent lanes (`K`, `Z`) but those lanes are `not
 | REQ-SC-20 | — | V | PO-SC-V-20 | `HolePunchingResults::from_strings` | Verus ensures: 3-field struct literal with each field equal to `normalize_explanation(input)`. Equivalence to 3 sequential `address` calls from `default()`. | exec + spec |
 | REQ-SC-21 | — | V | PO-SC-V-21 | `ScenarioField::new` | Verus ensures: `result.trigger == t ∧ result.value_moment == v ∧ result.feeling == f ∧ result.hole_punching == HolePunchingResults::default()`. Bullets stored verbatim (no trim). | exec |
 | REQ-SC-22 | L7 | V | PO-SC-V-22 | `ScenarioField::is_bullets_complete` | Verus ensures: `result == (!trigger.trim().is_empty() ∧ !value_moment.trim().is_empty() ∧ !feeling.trim().is_empty())`. | exec + spec |
-| REQ-SC-23 | L7 | V | PO-SC-V-23 | `ScenarioField::is_trigger_empty / is_value_moment_empty / is_feeling_empty` | Verus ensures (one obligation covering all 3): each predicate returns `self.<field>.trim().is_empty()`. | exec |
+| REQ-SC-23 | L7 | V | PO-SC-V-23a | `ScenarioField::is_trigger_empty` (lines 308–310) | Verus ensures: `result == self.trigger.trim().is_empty()`. | exec |
+| REQ-SC-23 | L7 | V | PO-SC-V-23b | `ScenarioField::is_value_moment_empty` (lines 314–316) | Verus ensures: `result == self.value_moment.trim().is_empty()`. | exec |
+| REQ-SC-23 | L7 | V | PO-SC-V-23c | `ScenarioField::is_feeling_empty` (lines 320–322) | Verus ensures: `result == self.feeling.trim().is_empty()`. | exec |
 | REQ-SC-24 | L5, L6 | V | PO-SC-V-24 | `ScenarioField::is_complete` | Verus ensures: `result == (is_bullets_complete() ∧ self.hole_punching.is_complete())`. | exec |
 | REQ-SC-25 | — | V | PO-SC-V-25 | `ScenarioField::empty` | Verus ensures: `result == default()`. | exec |
 | REQ-SC-26 | — | P | PO-SC-P-01 | `HoleType` serde round-trip | proptest over `HoleType::all()` (exhaustive — only 3 variants): `serde_json::from_str::<HoleType>(&serde_json::to_string(&ht).unwrap_or_default()).unwrap() == ht`. | n/a (Rust test) |
@@ -217,7 +215,7 @@ Two infrastructure gaps block adjacent lanes (`K`, `Z`) but those lanes are `not
 **Unwind bounds:** none of the obligations target loops. `HoleType::all()` is a static slice; `is_addressed`, `is_complete`, `unaddressed_holes`, `addressed_count` all have trivially-bounded iteration (`HoleType::all().iter()` walks a 3-element slice). No `#[verifier::loop_isolation]` or `#[kani::unwind]` needed.
 
 **Verus mode summary:**
-- 22 Verus obligations use `exec + spec` mode (the original function body, with `requires`/`ensures`).
+- 13 Verus obligations use `exec + spec` mode (the original function body, with `requires`/`ensures`); 13 use plain `exec` mode (predicate-only bodies) — 27 Verus obligations total after the `PO-SC-V-23` split into `PO-SC-V-23a/b/c`.
 - 1 Verus obligation (`PO-SC-V-05`, `Display for HoleType`) uses `exec + #[verifier::external_body]` — the `fmt::Formatter` trait surface is not Verus-friendly to spec inline; the spec asserts the postcondition on a ghost witness and trusts the fmt machinery.
 - 8 proptest obligations run as ordinary `#[test]` functions in a `#[cfg(test)] mod tests_proptest` submodule added by `proof-writer` to `clarity-web/src/domain/scenario.rs` (no production body changes).
 - 7 `not_applicable` rows cite concrete evidence in §4.
@@ -226,18 +224,18 @@ Two infrastructure gaps block adjacent lanes (`K`, `Z`) but those lanes are `not
 
 ## 6. Trusted base plan
 
-These are the assumptions the proofs lean on. Each is either explicitly trusted or has its own obligation. This section is the source for `trusted-base-ledger/v1` rows in the downstream ledger.
+These are the assumptions the proofs lean on. Each is either explicitly trusted or has its own obligation. This section is the source for `trusted-base-ledger/v1` rows in the downstream ledger, materialised at `proofs/scenario-trusted-base.jsonl` (10 rows, `TBL-SC-01`..`TBL-SC-10`, one per trust boundary).
 
 | Trust | Why trusted | Mitigation in obligations |
 |---|---|---|
-| `String::trim()` and `String::trim().is_empty()` are spec-correct in Verus stdlib | Verus distribution ships verified specs for these methods | PO-SC-V-03, V-04, V-07, V-11, V-12, V-13, V-18, V-19, V-20, V-22, V-23, V-24 assume the stdlib spec is correct; if Verus ships a known-bad spec, the entire plan fails and that is a Verus toolchain defect, not our defect. |
+| `String::trim()` and `String::trim().is_empty()` are spec-correct in Verus stdlib | Verus distribution ships verified specs for these methods | PO-SC-V-03, V-04, V-07, V-11, V-12, V-13, V-18, V-19, V-20, V-22, V-23a, V-23b, V-23c, V-24 assume the stdlib spec is correct; if Verus ships a known-bad spec, the entire plan fails and that is a Verus toolchain defect, not our defect. |
 | `u8::clamp(1, 5)` returns a value in `[1, 5]` | Rust stdlib contract | PO-SC-V-07 asserts the postcondition. The stdlib spec is trusted. |
 | `serde_json::to_string` and `from_str` are total on the well-formed types | serde library contract | PO-SC-P-01…P-04 exercise the round-trip directly. If serde silently corrupts values, the property fails. |
 | `Vec::push` is order-preserving and appends (no dedup) | Rust stdlib contract | PO-SC-V-18, V-19 prove `Vec` semantics via the `HoleType::all()` filter pattern; the spec references the `Vec` API directly. |
 | `Display::fmt` for `&str` writes the inner bytes | Rust stdlib | PO-SC-V-05 asserts the postcondition on a ghost witness. The trait method body is `#[verifier::external_body]` — the Rust stdlib contract is trusted. |
 | `HoleType` is a closed 3-variant enum | Type-system fact at the time the spec is written | PO-SC-V-01, V-02, V-03, V-04, V-05 enumerate the 3 variants explicitly via `match`. Adding a variant would require updating the spec — caught at compile time of the spec file. |
 | The 4 struct literals (`Hole`, `HolePunchingResults`, `ScenarioField`, and the 5-field structs) are closed (no future field added without spec update) | Type-system fact at spec-write time | PO-SC-V-06, V-09, V-14, V-21 enumerate all fields explicitly; adding a field is a breaking change that requires spec update — caught at compile time of the spec file. |
-| `address(self, ht, e)` is `#[must_use]` (line 196 doc-comment) — but the function is total and side-effect-free on the consumed `self` | Source inspection; no `#[must_use]` attribute is actually present at line 196 (only the doc comment), but the function is observably total | PO-SC-V-14, V-15, V-16 prove total postconditions on the returned `Self`. |
+| `address(self, ht, e)` carries `#[must_use]` (line 196) and is total on the consumed `self` — no panic, no partial state, no in-place mutation | Source inspection at line 196 | PO-SC-V-14, V-15, V-16 prove total postconditions on the returned `Self`. |
 | `HolePunchingResults` has no `Hash`, no `Ord`, no `PartialOrd` derives (line 128) — only `Default + Clone + Debug + PartialEq + Eq + Serialize + Deserialize` | Source inspection at line 128 | PO-SC-V-09…V-20 do not depend on `Hash` or `Ord`. If `rust-contract` adds them, the spec set is unchanged. |
 | `ScenarioField` has no `Hash`, no `Ord`, no `PartialOrd` derives (line 262) — only `Default + Clone + Debug + PartialEq + Eq + Serialize + Deserialize` | Source inspection at line 262 | PO-SC-V-21, V-24, V-25 do not depend on `Hash` or `Ord`. |
 
@@ -259,7 +257,7 @@ If `rust-contract` decides that `address` should change from consumed-self to `&
 
 ## 8. Bridge input for `proof-to-implementation`
 
-The proof-writer will produce Verus specs and proptest properties. The bridge agent maps them to:
+The proof-writer will produce Verus specs and proptest properties. The bridge agent maps them to the rows below; the machine-readable bridge is pre-staged at `proofs/scenario-refinement-obligations.planned.jsonl` (27 `rust-refinement-obligation/v1` rows — one per behaviour-affecting Verus obligation, with `PO-SC-V-23` split into `PO-SC-V-23a/b/c`).
 
 | Proof claim | Rust source ref | Independent behaviour test |
 |---|---|---|
@@ -285,7 +283,9 @@ The proof-writer will produce Verus specs and proptest properties. The bridge ag
 | PO-SC-V-20 | `from_strings` (lines 247–253) | Existing `test_empty_string_treated_as_none` (line 453). |
 | PO-SC-V-21 | `ScenarioField::new` (lines 277–284) | Existing `test_scenario_field_bullets_complete_but_holes_not` (line 558) covers the positive case; extend with all 3 fields explicit equality assertions. |
 | PO-SC-V-22 | `is_bullets_complete` (lines 300–304) | Existing `test_scenario_field_default_is_incomplete` (line 550) and `test_whitespace_treated_as_empty` (line 585). |
-| PO-SC-V-23 | `is_trigger_empty` etc. (lines 308–322) | Existing `test_individual_field_empty_checks` (line 599) and `test_whitespace_treated_as_empty` (line 585). |
+| PO-SC-V-23a | `ScenarioField::is_trigger_empty` (lines 308–310) | Existing `test_individual_field_empty_checks` (line 599) and `test_whitespace_treated_as_empty` (line 585). |
+| PO-SC-V-23b | `ScenarioField::is_value_moment_empty` (lines 314–316) | Existing `test_individual_field_empty_checks` (line 599) and `test_whitespace_treated_as_empty` (line 585). |
+| PO-SC-V-23c | `ScenarioField::is_feeling_empty` (lines 320–322) | Existing `test_individual_field_empty_checks` (line 599) and `test_whitespace_treated_as_empty` (line 585). |
 | PO-SC-V-24 | `is_complete` (lines 294–296) | Existing `test_scenario_field_complete_when_all_filled_and_holes_addressed` (line 569). |
 | PO-SC-V-25 | `ScenarioField::empty` (lines 288–290) | New `test_scenario_field_empty_equals_default`. |
 | PO-SC-P-01 | `HoleType` serde | Existing `test_hole_type_serialization` (line 375). |
@@ -303,10 +303,24 @@ The proof-writer must **not** modify any production function body. Verus `#[veri
 
 ## 9. Blockers for proof-writer
 
-1. **Contract ratification (BLOCKING).** `rust-contract` must author `contract.md` (or equivalent) for `clarity-web/src/domain/` and either ratify or correct the 26 clauses in §3. All 33 `planned` obligations carry `requires_contract: true` to make this gate visible (25 Verus + 8 proptest).
-2. **Open refinement decisions (NON-BLOCKING but recommended).** §3 lists five open questions. Defaulting them to "current source behaviour" yields the obligation set above. Defaulting them differently shrinks or grows the set; still tractable but not yet planned.
+1. **Contract ratification (RESOLVED).** `rust-contract` has authored `clarity-web/src/domain/scenario_contract.md` (status `AUTHORED`, 2026-06-21), ratifying the 26 clauses in §3 and deciding open questions Q1–Q5 (contract §7). The 33 contract-dependent obligations (25 Verus + 8 proptest) now carry `clause_origin: AUTHORED` and `requires_contract: false`; the gate is closed.
+2. **Open refinement decisions (Q1/Q2 BLOCKING — resolved; Q3–Q5 non-blocking).** Q1 ("addressed" semantics) and Q2 (bullet whitespace semantics) drive 7 clauses (REQ-SC-11, -12, -14, -15, -16, -21, -22) and change the proof shape, so they were BLOCKING; both are resolved by the ratified contract (Q1: `Some(s) ∧ !s.trim().is_empty()`, whitespace-only normalises to `None`; Q2: bullets stored verbatim, `trim()` used by `is_bullets_complete()` only — contract §7). Q3 (clamp range `[1, 5]` inclusive), Q4 (threshold `>= 4`), and Q5 (consumed-self `address` signature) are non-blocking and also ratified; their additive change paths remain documented in §7.
 3. **No tooling gaps for this plan.** Verus is installed (v0.2026.05.05); `cargo verus` is installed; proptest is bundled via `clarity-web/Cargo.toml`. Kani / cargo-fuzz gaps exist but do not block this module.
-4. **Clippy debt (`cl-2q6`) is independent of this plan.** `domain/scenario.rs` does **not** contribute to the 64-site lint baseline (verified against `formal-verification-report.md §4`). The `#[cfg(test)] mod tests` block opens `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, etc. (lines 326–340) so test additions are clippy-exempt from the workspace lint set. However, the **production function bodies must remain clippy-clean** under `cargo clippy --workspace --all-targets -- -D warnings`; the proptest additions added by `proof-writer` in `#[cfg(test)] mod tests_proptest` must also stay clippy-clean (use `#[allow(...)]` on the proptest submodule if necessary, mirroring the existing test module).
+4. **Clippy debt (`cl-2q6`) is independent of this plan.** `domain/scenario.rs` does **not** contribute to the 64-site lint baseline (verified against `formal-verification-report.md §4`). The `#[cfg(test)] mod tests` block opens `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, etc. (lines 326–340) so test additions are clippy-exempt from the workspace lint set. However, the **production function bodies must remain clippy-clean** under `cargo clippy --workspace --all-targets -- -D warnings`; the proptest additions added by `proof-writer` in `#[cfg(test)] mod tests_proptest` must also stay clippy-clean. The proptest submodule opens this explicit allow list (template: the existing test module's allow block at lines 326–340, which additionally permits `panic`, `option_if_let_else`, `manual_let_else`, `match_wild_err_arm`, `match_like_matches_macro`, `needless_collect`):
+
+  ```rust
+  #[cfg(test)]
+  #[allow(
+      clippy::unwrap_used,
+      clippy::expect_used,
+      clippy::needless_pass_by_value,
+      clippy::unnecessary_debug_formatting,
+      clippy::redundant_field_names
+  )]
+  mod tests_proptest { /* ... */ }
+  ```
+
+  Proptest idiom (e.g. `vec![HoleType::DiscoveryHole, HoleType::EdgeCaseHole]` in `arb_hole_type()`) trips pedantic-friction lints under the module-level `#![warn(clippy::pedantic)]` / `#![warn(clippy::nursery)]` (lines 1–5), so the allow list above is required, not optional.
 
 ---
 
@@ -325,7 +339,7 @@ Per `verification-targets.md §8`, the following are NOT in this plan:
 
 ## 11. Pre-flight checklist for landing this plan
 
-- [ ] `rust-contract` produces contract clauses for the 26 inferred items in §3 (or supersedes them).
+- [x] `rust-contract` has authored `clarity-web/src/domain/scenario_contract.md` (status `AUTHORED`), ratifying the 26 clauses in §3 and deciding open questions Q1–Q5 (contract §7).
 - [ ] `proof-plan-reviewer` reviews this file and the obligations JSONL (`scenario-obligations.planned.jsonl`) and writes `verifier-lane-review.jsonl` with independent disposition.
 - [ ] Verus invocation command confirmed: `cargo verus verify --manifest-path clarity-web/Cargo.toml --crate-type lib` from `/home/lewis/src/clarity`. (Alternative single-file form: `verus clarity-web/src/domain/scenario.rs` — to be confirmed by `formal-verifier` based on `cargo verus` integration tests.)
 - [ ] proptest invocation confirmed: `cargo test -p clarity-web --lib domain::scenario -- --nocapture` (or the specific `proptest_<name>` filter), with the new property functions added in `#[cfg(test)] mod tests_proptest`.
