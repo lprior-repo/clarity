@@ -16,14 +16,14 @@ All profiles currently share the same 17 prompts. A profile labels the draft. It
 | Code | Meaning |
 |------|--------|
 | 0 | Success; `/pause` stops the interview cleanly |
-| 1 | Unexpected end of input at an answer prompt |
-| 2 | CLI usage failure: malformed listing cursor (`InvalidPage`) or oversized input (`InputTooLarge`) |
-| 3 | Command not allowed in current state (`CommandNotAllowedInState`), stale question sequence (`StaleQuestion`), or skip limit exceeded (`SkipLimitExceeded`) |
+| 1 | Internal serialization failure (`SerializationFailed`) |
+| 2 | CLI usage failure: malformed listing cursor (`InvalidPage`), oversized input (`InputTooLarge`), blank/control-character answer (`InvalidAnswer`), or undecodable input encoding (`InputEncodingInvalid`) |
+| 3 | Command not allowed in current state (`CommandNotAllowedInState`), stale question sequence (`StaleQuestion`), skip limit exceeded (`SkipLimitExceeded`), or stdin closed before an answer was given (`StdinClosed`) |
 | 4 | Hard gate failure: release gates pending without `--draft` (`GateScoreBelowThreshold`), reviewer panel failure (`ReviewerFailed`) |
 | 5 | Schema or artifact validation failure (`SchemaValidationFailed`, `ArtifactGenerationIncomplete`) |
 | 6 | Lock/concurrency failure: database already open (`DatabaseAlreadyOpen`), session lock held, mismatched or expired |
-| 7 | CUE setup failure, unknown commit outcome (`CommitOutcomeUnknown`), or projection out of sync (`ProjectionOutOfSync`) |
-| 9 | Privacy/security failure: raw export or `beads emit` without a recorded consent event (`RawExportRequiresExplicitConsent`), unsafe export path (`UnsafePathRejected`) |
+| 7 | Storage/projection failure: session not found (`SessionNotFound`), Fjall commit failed (`FjallCommitFailed`), idempotency-key collision (`IdempotencyKeyCollision`), storage corruption detected (`StorageCorruptionDetected`), unknown commit outcome (`CommitOutcomeUnknown`), projection out of sync (`ProjectionOutOfSync`), or CUE review setup failure (`ReviewUnavailable`) |
+| 9 | Privacy/security failure: raw export or `beads emit` without a recorded consent event (`RawExportRequiresExplicitConsent`) |
 | 10 | `bd` emission failure: key collision (`BdKeyCollision`) or `bd` unavailable (`BdUnavailable`) |
 | 130 | Ctrl-C interrupted the run |
 
