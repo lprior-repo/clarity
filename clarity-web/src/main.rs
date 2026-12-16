@@ -690,6 +690,25 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),
     },
+    FjallStoreError::EventPayloadSchemaInvalid { seq, reason } => CliFailure {
+      command,
+      session_id: Some(id.into()),
+      state: None,
+      last_seq: *seq,
+      // §6A.2 row 7 + §17A.5/§17A.9.1: a closed-union violation (unknown
+      // event_type or payload.kind that does not match its #EventType branch)
+      // is a storage/event failure, not a generic commit failure.
+      exit_code: 7,
+      error_code: "EventPayloadSchemaInvalid",
+      message: format!(
+        "Event at sequence {seq} violates the closed event union (schemas/events.cue): {reason}."
+      ),
+      remediation: Some(
+        "The event_type/payload.kind pair is not a member of #EventType; repair the producer or the stored log before replaying.".into(),
+      ),
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),
+    },
     FjallStoreError::SessionLockConflict {
       owner_pid,
       owner_token_hash,
@@ -931,6 +950,25 @@ mod tests {
     assert!(failure
       .remediation
       .is_some_and(|msg| msg.contains("interview status")));
+  }
+
+  /// §6A.2 row 7 + §17A.9.1: a closed-union violation maps to exit code 7
+  /// with the named schema error code, never the generic commit fallback.
+  #[test]
+  fn closed_union_violation_maps_to_storage_exit_code() {
+    let failure = write_failure(
+      "interview answer",
+      "session-a",
+      &FjallStoreError::EventPayloadSchemaInvalid {
+        seq: 3,
+        reason: "payload.kind \"generic\" does not match event_type \"AiCallRequested\"".into(),
+      },
+    );
+    assert_eq!(failure.exit_code, 7);
+    assert_eq!(failure.error_code, "EventPayloadSchemaInvalid");
+    assert_eq!(failure.last_seq, 3);
+    assert!(failure.message.contains("closed event union"));
+    assert!(failure.remediation.is_some());
   }
 
   #[test]
