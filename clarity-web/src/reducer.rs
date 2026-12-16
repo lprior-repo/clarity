@@ -270,7 +270,7 @@ pub struct DerivedIndexUpdate {
   pub value: String,
 }
 
-/// §26.2–7: the six hard gates whose current validated pass is required before
+/// §26.2–7: the seven hard gates whose current validated pass is required before
 /// `SpecComplete`. Readiness consumes one `GatePassed` event per id.
 pub const REQUIRED_GATES: [&str; 7] = [
   "required-fields",
@@ -618,11 +618,11 @@ fn cmd_start(current: SessionState, ctx: &BuildCtx, sid: &str) -> ReducerDecisio
   d
 }
 
-const fn cmd_resume(
+fn cmd_resume(
   current: SessionState,
   input: &ValidatedInput,
-  _ctx: &BuildCtx,
-  _prefix: &[EventEnvelope],
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
 ) -> ReducerDecision {
   if current.is_terminal() {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
@@ -631,10 +631,36 @@ const fn cmd_resume(
   if input.projection_out_of_sync {
     return ReducerDecision::reject(current, ReducerError::ProjectionOutOfSync);
   }
-  // Resume is seq-neutral: it validates the state and projection and lets the
-  // shell acquire the Fjall lock (reducer_gate), but appends no interview event
-  // so the question-slot sequence stays contiguous for stale-seq checks.
-  ReducerDecision::accept(current, LockAction::Acquire)
+  // §8A.2 resume row: commit a lock lifecycle event so the resume is observable in
+  // the log. Refresh when the lock is already held (a trailing `SessionLockAcquired`
+  // with no matching `SessionLockReleased`), otherwise acquire fresh. Lock events
+  // are skipped by `state_bearing_head`, so the question-slot sequence stays
+  // contiguous for stale-seq checks.
+  let lock_held = prefix
+    .iter()
+    .rev()
+    .find(|e| {
+      matches!(
+        e.event_type.as_str(),
+        "SessionLockAcquired" | "SessionLockReleased"
+      )
+    })
+    .is_some_and(|e| e.event_type == "SessionLockAcquired");
+  let event_type = if lock_held {
+    "SessionLockRefreshed"
+  } else {
+    "SessionLockAcquired"
+  };
+  let mut d = ReducerDecision::accept(current, LockAction::Refresh);
+  let seq = next_base_seq(prefix);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    event_type,
+    current,
+    json!({ "resumed_at": ctx.now }),
+  ));
+  d
 }
 
 fn cmd_answer(
@@ -766,7 +792,7 @@ fn cmd_done(
     return d;
   }
 
-  // All six hard gates pass (§26.2–7 / §14A.3). Open the reviewer panel and emit
+  // All seven hard gates pass (§26.2–7 / §14A.3). Open the reviewer panel and emit
   // the full terminal chain (six named reviewer passes at the confidence floor
   // plus one GatePassed per required gate) from the same evidence, so readiness
   // can consume it whether or not artifacts are compiled yet.
