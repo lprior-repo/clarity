@@ -11,6 +11,22 @@ Choose a new directory under an existing parent for each draft. Omit `--output` 
 
 All profiles currently share the same 17 prompts. A profile labels the draft. It does not tailor the questions yet.
 
+## Exit codes
+
+| Code | Meaning |
+|------|--------|
+| 0 | Success; `/pause` stops the interview cleanly |
+| 1 | Unexpected end of input at an answer prompt |
+| 2 | CLI usage failure: malformed listing cursor (`InvalidPage`) or oversized input (`InputTooLarge`) |
+| 3 | Command not allowed in current state (`CommandNotAllowedInState`), stale question sequence (`StaleQuestion`), or skip limit exceeded (`SkipLimitExceeded`) |
+| 4 | Hard gate failure: release gates pending without `--draft` (`GateScoreBelowThreshold`), reviewer panel failure (`ReviewerFailed`) |
+| 5 | Schema or artifact validation failure (`SchemaValidationFailed`, `ArtifactGenerationIncomplete`) |
+| 6 | Lock/concurrency failure: database already open (`DatabaseAlreadyOpen`), session lock held, mismatched or expired |
+| 7 | CUE setup failure, unknown commit outcome (`CommitOutcomeUnknown`), or projection out of sync (`ProjectionOutOfSync`) |
+| 9 | Privacy/security failure: raw export or `beads emit` without a recorded consent event (`RawExportRequiresExplicitConsent`), unsafe export path (`UnsafePathRejected`) |
+| 10 | `bd` emission failure: key collision (`BdKeyCollision`) or `bd` unavailable (`BdUnavailable`) |
+| 130 | Ctrl-C interrupted the run |
+
 ## During the interview
 
 Each answer is one line of up to 8 KiB. The runner saves it before asking the next question. Enter `/pause` to stop. Find a session ID and continue with the following commands.
