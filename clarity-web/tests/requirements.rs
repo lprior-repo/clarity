@@ -59,10 +59,13 @@ async fn draft(root: &Path) -> Result<Value> {
   let sid = session["session_id"]
     .as_str()
     .context("missing session ID")?;
-  for seq in 1..=17 {
-    let answer = match seq {
-      9 => "The user starts a terminal.",
-      13 => "Disk full. Retry after freeing space.",
+    for seq in 1..=17 {
+      let answer = match seq {
+        5 => {
+          "Users are lazy and abandon the tracker after 2 failed runs because there is no clear error."
+        }
+        9 => "The user starts a terminal.",
+        13 => "Disk full. Retry after freeing space.",
       15 => "The service shall require authentication for every request.",
       16 => "When saving finishes, but only after sync, the CLI shall report success.",
       17 => {

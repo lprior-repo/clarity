@@ -130,7 +130,15 @@ fn relocated_runtime_preserves_original_after_revision() -> Result<()> {
       work.join("saved plan").to_str().context("path")?
     ]
   );
-  let input="A private test answer\n".repeat(13)+"The CLI shall persist each answer.\nWhen interrupted, the CLI shall retain progress.\nIf saving fails, the CLI shall not report success.\n";
+  // Q2-Q4 generic; Q5 carries a modeled human limitation ("lazy") with high
+  // specificity so the §12 straw-man gate passes (avg severity >= 0.3 and a
+  // limitation that contradicts the StoicMonk trap); Q6-Q14 generic; Q15-Q17
+  // match their EARS / event-driven / unwanted-behavior requirement patterns.
+  let mut input = String::new();
+  input.push_str(&"A private test answer\n".repeat(3));
+  input.push_str("Users are lazy and abandon the CLI after 2 failed runs because there is no clear error message.\n");
+  input.push_str(&"A private test answer\n".repeat(9));
+  input.push_str("The CLI shall persist each answer.\nWhen interrupted, the CLI shall retain progress.\nIf saving fails, the CLI shall not report success.\n");
   kit.run(
     &args.iter().skip(1).map(String::as_str).collect::<Vec<_>>(),
     &input,

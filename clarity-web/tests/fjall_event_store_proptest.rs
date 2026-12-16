@@ -72,8 +72,8 @@ fn envelope(session: &str, seq: u64, stamp: &str) -> EventEnvelope {
     session_id: session.to_string(),
     seq,
     event_id: format!("evt-{session}-{seq}"),
-    event_type: "clarity.proptest".to_string(),
-    payload: json!({ "seq": seq }),
+    event_type: "InterviewStarted".to_string(),
+    payload: json!({ "kind": "session", "seq": seq }),
     created_at: stamp.to_string(),
     idempotency_key: format!("idk-{session}-{seq}"),
     schema_version: "1".to_string(),
@@ -188,7 +188,10 @@ fn store_contiguous_batch_roundtrips() {
       idx as u64 + 1,
       "replay order must match seq order"
     );
-    assert_eq!(event.payload, json!({ "seq": idx as u64 + 1 }));
+    assert_eq!(
+      event.payload,
+      json!({ "kind": "session", "seq": idx as u64 + 1 })
+    );
   }
 }
 

@@ -14,6 +14,7 @@ package schema
 	"InterviewExhausted" |
 	"SpecCompleted" |
 	"InterviewAborted" |
+	"RepairQuestionsRequested" |
 	"RecoveredDegraded" |
 	"ArtifactCompileRequested" |
 	"BeadGenerationRequested" |
@@ -88,6 +89,7 @@ package schema
 	"InterviewExhausted" |
 	"SpecCompleted" |
 	"InterviewAborted" |
+	"RepairQuestionsRequested" |
 	"RecoveredDegraded" |
 	"ArtifactCompileRequested" |
 	"BeadGenerationRequested"
@@ -214,6 +216,8 @@ package schema
 	revision_of?: string
 	source_seq?: int & >=0
 	changed_question?: string
+	repair_budget?: int & >=0
+	failed_gates?: [...string]
 }
 
 #AnswerPayload: {

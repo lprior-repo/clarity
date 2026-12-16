@@ -62,8 +62,16 @@ impl Interview {
     let bundle = root.path().join("saved plan");
     let source = root.path().join("review.json");
     let mut answers = tempfile::tempfile()?;
-    for _ in 0..14 {
-      writeln!(answers, "{PRIVATE}")?;
+    for index in 0..14 {
+      // Q5 (index 4) must model human friction so the straw-man gate passes:
+      // the friction keyword plus "because" drives calculate_specificity above
+      // MIN_REALISM_SEVERITY, and Impatient contradicts the StoicMonk trap.
+      let text = if index == 4 {
+        "impatient teams abandon half-built workflows because the payoff is too far away and friction compounds quickly"
+      } else {
+        PRIVATE
+      };
+      writeln!(answers, "{text}")?;
     }
     writeln!(answers, "The CLI shall preserve local drafts.")?;
     writeln!(answers, "When resumed, the CLI shall show progress.")?;

@@ -736,7 +736,7 @@ pub fn emit(id: &str, consent: bool) -> Output {
     bd_existing_branch(&mut ctx, state_str, &bundle, &matches)?
   };
   let mut data = emit_terminal(&mut ctx, state_str, &counts);
-  let _ = store.release_session_lock(id);
+  let _ = store.release_session_lock_force(id);
   if let Some(m) = data.as_object_mut() {
     m.insert("local_bead_id".into(), json!(bundle.local_bead_id));
     m.insert("content_hash".into(), json!(bundle.content_hash));
