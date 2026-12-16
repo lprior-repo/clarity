@@ -1,0 +1,2 @@
+{"schema_version":"verifier-lane-review/v1","decision_id":"OB-LQ-V-12","reviewer_role":"proof-plan-reviewer","review_state":"accepted","reviewed_at":"2026-12-16","disposition":"accept_lane_as_decided","notes":"lattice cl-dv5 V lane accepted; verus 15/0; spec simplification documented TB-LQ-1."}
+{"schema_version":"verifier-lane-review/v1","decision_id":"OB-LQ-P-01","reviewer_role":"proof-plan-reviewer","review_state":"accepted","reviewed_at":"2026-12-16","disposition":"accept_lane_as_decided","notes":"lattice cl-dv5 P lane accepted; covers production end-to-end."}
