@@ -12,11 +12,17 @@
 //! is the canonical storage foundation for `MASTER_DOC.md` event-sourced CLI
 //! sessions.
 
-use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  path::Path,
+  sync::Mutex,
+};
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use uuid::Uuid;
 
 pub(crate) const SESSION_HASH_BYTES: usize = 16;
 
@@ -63,6 +69,18 @@ pub enum FjallStoreError {
 
   #[error("event serialization failed: {message}")]
   Serialization { message: String },
+
+  #[error("idempotency key {key} already committed for this session")]
+  IdempotencyKeyCollision { key: String },
+
+  #[error("storage corruption at sequence {seq}: {reason}")]
+  StorageCorruptionDetected { seq: u64, reason: String },
+
+  #[error("session lock held by pid {owner_pid} (token hash {owner_token_hash})")]
+  SessionLockConflict {
+    owner_pid: u32,
+    owner_token_hash: String,
+  },
 }
 
 impl From<fjall::Error> for FjallStoreError {
@@ -91,10 +109,21 @@ pub struct EventEnvelope {
   pub event_hash: Option<String>,
 }
 
+/// Single-writer session lock persisted in the `locks` keyspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionLock {
+  pub owner_token_hash: String,
+  pub owner_pid: u32,
+  pub hostname: String,
+  pub acquired_at: String,
+  pub expires_at: String,
+}
+
 pub struct FjallEventStore {
   writer: Mutex<bool>,
   db: fjall::Database,
   events: fjall::Keyspace,
+  idempotency: fjall::Keyspace,
   snapshots: fjall::Keyspace,
   locks: fjall::Keyspace,
   artifacts: fjall::Keyspace,
@@ -115,6 +144,7 @@ impl FjallEventStore {
     Ok(Self {
       writer: Mutex::new(true),
       events: open_keyspace(&db, "events")?,
+      idempotency: open_keyspace(&db, "idempotency")?,
       snapshots: open_keyspace(&db, "snapshots")?,
       locks: open_keyspace(&db, "locks")?,
       artifacts: open_keyspace(&db, "artifacts")?,
@@ -144,6 +174,20 @@ impl FjallEventStore {
     self.append_with_sync(events, |db| db.persist(fjall::PersistMode::SyncAll))
   }
 
+  /// Overwrite the raw stored bytes for one event, bypassing `seal_event`.
+  /// Used by migration/repair paths and by tamper-evidence tests that mutate
+  /// the persisted payload to prove the hash-chain verifier catches it.
+  ///
+  /// # Errors
+  ///
+  /// Returns a serialization or keyspace error when the raw bytes cannot be
+  /// written to the `events` keyspace.
+  pub fn overwrite_event_raw(&self, session_id: &str, seq: u64, value: Vec<u8>) -> Result<(), FjallStoreError> {
+    self.events
+      .insert(event_key(session_id, seq), value)
+      .map_err(FjallStoreError::from)
+  }
+
   fn append_with_sync(
     &self,
     events: &[EventEnvelope],
@@ -153,7 +197,6 @@ impl FjallEventStore {
       .first()
       .filter(|_| events.len() <= 128)
       .ok_or(FjallStoreError::InvalidBatch)?;
-    let mut batch = self.db.batch();
     for (offset, item) in events.iter().enumerate() {
       let expected = u64::try_from(offset)
         .ok()
@@ -161,10 +204,6 @@ impl FjallEventStore {
       if item.session_id != event.session_id || Some(item.seq) != expected {
         return Err(FjallStoreError::InvalidBatch);
       }
-      let value = serde_json::to_vec(item).map_err(|error| FjallStoreError::Serialization {
-        message: error.to_string(),
-      })?;
-      batch.insert(&self.events, event_key(&item.session_id, item.seq), value);
     }
     // Fjall excludes other processes. Serialize the head check through SyncAll
     // for callers sharing this store within one process.
@@ -175,12 +214,26 @@ impl FjallEventStore {
     if !*writable {
       return Err(FjallStoreError::WriterUnavailable);
     }
-    let head = self
+    // Read the head event once: it seeds both the sequence check and the hash
+    // chain (the first appended event links to the existing head's hash).
+    let head_guard = self
       .events
       .prefix(session_key_prefix(&event.session_id))
-      .next_back()
-      .map(fjall::Guard::key)
-      .transpose()?;
+      .next_back();
+    let head_kv = head_guard.map(fjall::Guard::into_inner).transpose()?;
+    let head_hash = match head_kv.as_ref() {
+      Some((_key, value)) => {
+        let head_event: EventEnvelope =
+          serde_json::from_slice(value.as_ref()).map_err(|error| {
+            FjallStoreError::Serialization {
+              message: error.to_string(),
+            }
+          })?;
+        head_event.event_hash
+      }
+      None => None,
+    };
+    let head = head_kv.map(|(key, _value)| key);
     let follows_head = match (head, event.seq.checked_sub(1)) {
       (None, Some(0)) => true,
       (Some(previous), Some(seq)) if seq > 0 => {
@@ -193,6 +246,37 @@ impl FjallEventStore {
         received: event.seq,
       });
     }
+    let mut batch = self.db.batch();
+    let mut prev_hash = head_hash;
+    let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for item in events {
+      let idem_key = idempotency_key_bytes(&item.session_id, &item.idempotency_key);
+      if self
+        .idempotency
+        .contains_key(&idem_key)
+        .map_err(FjallStoreError::from)?
+        || !seen_keys.insert(idem_key.clone())
+      {
+        return Err(FjallStoreError::IdempotencyKeyCollision {
+          key: item.idempotency_key.clone(),
+        });
+      }
+      let sealed = seal_event(item, prev_hash.clone())?;
+      prev_hash.clone_from(&sealed.event_hash);
+      let value = serde_json::to_vec(&sealed).map_err(|error| FjallStoreError::Serialization {
+        message: error.to_string(),
+      })?;
+      batch.insert(
+        &self.events,
+        event_key(&sealed.session_id, sealed.seq),
+        value,
+      );
+      batch.insert(
+        &self.idempotency,
+        idem_key,
+        sealed.seq.to_be_bytes().to_vec(),
+      );
+    }
     let attempted = events.last().ok_or(FjallStoreError::InvalidBatch)?.seq;
     if let Err(error) = batch.commit().and_then(|()| sync(&self.db)) {
       // The commit may already be visible. Force a reopen before any new write.
@@ -204,6 +288,88 @@ impl FjallEventStore {
         message: error.to_string(),
       });
     }
+    Ok(())
+  }
+
+  /// Acquire the single-writer session lock with a 15 minute TTL and CAS.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::SessionLockConflict`] when a live lock owned by
+  /// another process exists, or a storage error when the lock cannot be read or
+  /// written.
+  pub fn acquire_session_lock(
+    &self,
+    session_id: &str,
+    owner_pid: u32,
+  ) -> Result<SessionLock, FjallStoreError> {
+    // MASTER_DOC §18: the `locks` keyspace is keyed by `[session_id_hash_16]`,
+    // matching the events keyspace prefix layout.
+    let key = session_key_prefix(session_id);
+    let writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    let now = Utc::now();
+    let stored = self
+      .locks
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| -> Result<SessionLock, FjallStoreError> {
+        serde_json::from_slice(value.as_ref()).map_err(|error| FjallStoreError::Serialization {
+          message: error.to_string(),
+        })
+      })
+      .transpose()?;
+    let mut lock = match stored {
+      Some(existing) => {
+        let expired = chrono::DateTime::parse_from_rfc3339(&existing.expires_at)
+          .map_or(true, |instant| instant.timestamp() < now.timestamp());
+        if !expired && existing.owner_pid != owner_pid {
+          return Err(FjallStoreError::SessionLockConflict {
+            owner_pid: existing.owner_pid,
+            owner_token_hash: existing.owner_token_hash,
+          });
+        }
+        existing
+      }
+      None => SessionLock {
+        owner_token_hash: String::new(),
+        owner_pid,
+        hostname: String::new(),
+        acquired_at: String::new(),
+        expires_at: String::new(),
+      },
+    };
+    let token = Uuid::new_v4();
+    lock.owner_token_hash = canonical_sha256(token.as_bytes());
+    lock.owner_pid = owner_pid;
+    lock.hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+    lock.acquired_at = now.to_rfc3339();
+    lock.expires_at = (now + chrono::Duration::minutes(15)).to_rfc3339();
+    let value = serde_json::to_vec(&lock).map_err(|error| FjallStoreError::Serialization {
+      message: error.to_string(),
+    })?;
+    self
+      .locks
+      .insert(&key, value)
+      .map_err(FjallStoreError::from)?;
+    drop(writable);
+    Ok(lock)
+  }
+
+  /// Release the session lock. Idempotent when no lock is held.
+  ///
+  /// # Errors
+  ///
+  /// Returns a storage error when the lock cannot be removed.
+  pub fn release_session_lock(&self, session_id: &str) -> Result<(), FjallStoreError> {
+    let key = session_key_prefix(session_id);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self.locks.remove(&key).map_err(FjallStoreError::from)?;
     Ok(())
   }
 
@@ -253,24 +419,84 @@ impl FjallEventStore {
     Ok((page.into_values().rev().collect(), next))
   }
 
-  /// Load all events for a session from the canonical event keyspace.
+  /// Load all events for a session and verify the tamper-evident invariants.
+  ///
+  /// Verifies sequence contiguity from 1, session binding, schema version,
+  /// unique event ids, and the SHA-256 hash chain (`prev_event_hash` linking and
+  /// `event_hash` matching the canonical payload bytes).
   ///
   /// # Errors
   ///
-  /// Returns `FjallStoreError` when Fjall iteration or event deserialization
-  /// fails.
+  /// Returns [`FjallStoreError::StorageCorruptionDetected`] on any invariant
+  /// violation, or serialization errors when an event cannot be decoded.
   pub fn load_events(&self, session_id: &str) -> Result<Vec<EventEnvelope>, FjallStoreError> {
     let prefix = session_key_prefix(session_id);
-    self
-      .events
-      .prefix(prefix)
-      .map(|guard| {
-        let value = guard.value().map_err(FjallStoreError::from)?;
+    let mut expected_seq = 1_u64;
+    let mut prev_hash: Option<String> = None;
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut loaded = Vec::new();
+    for guard in self.events.prefix(prefix) {
+      let value = guard.value().map_err(FjallStoreError::from)?;
+      let event: EventEnvelope =
         serde_json::from_slice(value.as_ref()).map_err(|error| FjallStoreError::Serialization {
           message: error.to_string(),
-        })
-      })
-      .collect()
+        })?;
+      if event.session_id != session_id {
+        return Err(FjallStoreError::StorageCorruptionDetected {
+          seq: event.seq,
+          reason: "session_id mismatch".to_string(),
+        });
+      }
+      if event.seq != expected_seq {
+        return Err(FjallStoreError::StorageCorruptionDetected {
+          seq: event.seq,
+          reason: format!("expected sequence {expected_seq}"),
+        });
+      }
+      if event.schema_version != "1.0.0" && event.schema_version != "1" {
+        return Err(FjallStoreError::StorageCorruptionDetected {
+          seq: event.seq,
+          reason: format!("unsupported schema_version {}", event.schema_version),
+        });
+      }
+      if !seen_ids.insert(event.event_id.clone()) {
+        return Err(FjallStoreError::StorageCorruptionDetected {
+          seq: event.seq,
+          reason: "duplicate event_id".to_string(),
+        });
+      }
+      let stored_hash =
+        event
+          .event_hash
+          .clone()
+          .ok_or_else(|| FjallStoreError::StorageCorruptionDetected {
+            seq: event.seq,
+            reason: "missing event_hash".to_string(),
+          })?;
+      if event.prev_event_hash != prev_hash {
+        return Err(FjallStoreError::StorageCorruptionDetected {
+          seq: event.seq,
+          reason: "prev_event_hash does not link to previous event".to_string(),
+        });
+      }
+      let mut probe = event.clone();
+      probe.event_hash = None;
+      let recomputed = canonical_sha256(&serde_json::to_vec(&probe).map_err(|error| {
+        FjallStoreError::Serialization {
+          message: error.to_string(),
+        }
+      })?);
+      if recomputed != stored_hash {
+        return Err(FjallStoreError::StorageCorruptionDetected {
+          seq: event.seq,
+          reason: "event_hash does not match payload".to_string(),
+        });
+      }
+      prev_hash = Some(stored_hash);
+      expected_seq = expected_seq.saturating_add(1);
+      loaded.push(event);
+    }
+    Ok(loaded)
   }
 }
 
@@ -292,6 +518,40 @@ pub fn session_key_prefix(session_id: &str) -> Vec<u8> {
 pub fn canonical_sha256(bytes: &[u8]) -> String {
   let digest = Sha256::digest(bytes);
   format!("sha256:{digest:x}")
+}
+
+/// Compute the tamper-evident hash chain fields for one event.
+///
+/// `event_hash` covers the canonical serialization of the envelope with
+/// `event_hash` cleared, so any payload mutation changes the digest.
+/// `prev_event_hash` links to the previous event's hash in the same session.
+///
+/// # Errors
+///
+/// Returns [`FjallStoreError::Serialization`] when the envelope cannot be
+/// serialized (infallible for the concrete field types).
+pub fn seal_event(
+  event: &EventEnvelope,
+  prev_hash: Option<String>,
+) -> Result<EventEnvelope, FjallStoreError> {
+  let mut sealed = event.clone();
+  sealed.prev_event_hash = prev_hash;
+  sealed.event_hash = None;
+  let hash_input = serde_json::to_vec(&sealed).map_err(|error| FjallStoreError::Serialization {
+    message: error.to_string(),
+  })?;
+  sealed.event_hash = Some(canonical_sha256(&hash_input));
+  Ok(sealed)
+}
+
+/// Stable 32 byte digest of `session_id` + 0x1f + `idempotency_key`.
+#[must_use]
+pub fn idempotency_key_bytes(session_id: &str, idempotency_key: &str) -> Vec<u8> {
+  let mut digest = Sha256::new();
+  digest.update(session_id.as_bytes());
+  digest.update([0x1f]);
+  digest.update(idempotency_key.as_bytes());
+  digest.finalize().to_vec()
 }
 
 fn open_keyspace(db: &fjall::Database, name: &str) -> Result<fjall::Keyspace, FjallStoreError> {
@@ -358,7 +618,8 @@ mod tests {
     let result = store.append_with_sync(std::slice::from_ref(&event), |_| {
       Err(std::io::Error::other("injected sync failure").into())
     });
-    assert_eq!(store.load_events("base")?, std::slice::from_ref(&event));
+    let sealed = seal_event(&event, None)?;
+    assert_eq!(store.load_events("base")?, vec![sealed.clone()]);
     let error = result.expect_err("sync failed");
     assert!(matches!(
       error,
@@ -374,7 +635,7 @@ mod tests {
     );
     drop(store);
     let reopened = FjallEventStore::open(dir.path())?;
-    assert_eq!(reopened.load_events("base")?, std::slice::from_ref(&event));
+    assert_eq!(reopened.load_events("base")?, vec![sealed]);
     assert!(reopened.append_event_sync_all(&event).is_err());
     Ok(())
   }

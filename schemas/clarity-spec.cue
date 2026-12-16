@@ -31,5 +31,7 @@ package schema
 	metadata: {
 		generated_at: string
 		source_event_prefix_hash: string & =~"^sha256:[a-f0-9]{64}$"
+		ai_provider?: string
+		model?: string
 	}
 }

@@ -248,10 +248,12 @@ impl KirkContract16 {
 
   /// Check if all required sections are filled.
   ///
-  /// Required sections are 0-13 (all except EARS and metadata).
+  /// Per `MASTER_DOC` section 26.8 the KIRK16 gate passes only when every section
+  /// 0 through 15 has content, including section 14 (EARS Requirements) and
+  /// section 15 (Compilation Metadata).
   #[must_use]
   pub fn is_complete(&self) -> bool {
-    self.sections.iter().take(14).all(KirkSection::has_content)
+    self.sections.iter().all(KirkSection::has_content)
   }
 
   /// Get list of sections that are empty.
@@ -782,7 +784,7 @@ mod tests {
     assert!(!contract.is_complete());
 
     let mut contract = contract;
-    for i in 0..14 {
+    for i in 0..16 {
       contract = contract
         .with_section_content(i, format!("Content {i}"))
         .ok_or("Should set section content")?;

@@ -69,13 +69,15 @@ package schema
 	seq: int & >=1
 	event_id: string
 	event_type: #EventType
+	payload: #EventPayload
 	created_at: string
 	idempotency_key: string
 	schema_version: string
 	actor: #Actor
 	prev_event_hash: string | null
 	event_hash?: string
-	...
+	ai_provider?: string
+	model?: string
 }
 
 #SessionEventType:
@@ -208,6 +210,10 @@ package schema
 	command: string
 	source_state?: string
 	destination_state?: string
+	profile?: string
+	revision_of?: string
+	source_seq?: int & >=0
+	changed_question?: string
 }
 
 #AnswerPayload: {

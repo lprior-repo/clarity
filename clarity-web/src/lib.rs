@@ -35,6 +35,8 @@ pub mod kirk;
 pub mod lattice;
 pub mod pme;
 pub mod providers;
+pub mod redaction;
+pub mod reducer;
 pub mod server;
 pub mod storage;
 pub mod types;

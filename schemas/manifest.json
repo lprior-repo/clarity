@@ -12,14 +12,14 @@
     {
       "path": "schemas/kirk.cue",
       "semantic_version": "1.0.0",
-      "sha256": "764f3fe5f32e4a37d489b9b0ac767b2e003b8b07d025396d442ff441a7da392b",
+      "sha256": "5df21bcfc75792b1900f93f681981d3ec2f03c24077a1e6a85b848c097500fd8",
       "required_definitions": ["#KirkContract16", "#KirkSection", "#KirkMetadata"],
       "validation_command": "cue vet schemas/kirk.cue"
     },
     {
       "path": "schemas/enhanced-bead.cue",
       "semantic_version": "1.0.0",
-      "sha256": "6c974506f3bd255caadb39b754433e357a71b3e28524ab9fc181a1b4b621b83b",
+      "sha256": "2050587bc06c1048f851f7a846eaed8f3d82643a48fdc6f552bce5706fbdfa46",
       "required_definitions": ["#ClarityEnhancedBead", "#BeadEvidence", "#BeadVerificationLane"],
       "validation_command": "cue vet schemas/enhanced-bead.cue"
     },
@@ -33,14 +33,14 @@
     {
       "path": "schemas/events.cue",
       "semantic_version": "1.0.0",
-      "sha256": "0f79ed1dc63429b10d4f9944824d78a97dd856c231700fbff6500f7e5086a353",
+      "sha256": "fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd",
       "required_definitions": ["#EventEnvelope", "#EventPayload"],
       "validation_command": "cue vet schemas/events.cue"
     },
     {
       "path": "schemas/clarity-spec.cue",
       "semantic_version": "1.0.0",
-      "sha256": "b6baebcb262011c814bf634eea401601c8ebcc57eb5a9c79315cbd582fa89585",
+      "sha256": "0c39219bc39162d0966b5a787554ed924daa0680d910e3a7dca851237bd0c6c8",
       "required_definitions": ["#ClaritySpec", "#RustRequirement", "#GateResult"],
       "validation_command": "cue vet schemas/clarity-spec.cue"
     }

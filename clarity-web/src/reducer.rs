@@ -1,0 +1,1584 @@
+//! §8A Command-State-Event Reducer Contract (`MASTER_DOC.md`).
+//!
+//! The reducer is the executable heart of Clarity and is normative over the
+//! informal transition prose elsewhere in the doc. It is a pure function over
+//! trusted domain types:
+//!
+//! ```text
+//! reduce(current_state, command, validated_input, current_time, committed_event_prefix)
+//!   -> ReducerDecision
+//! ```
+//!
+//! §8A.1 invariants enforced here:
+//! - never performs I/O (pure computation only),
+//! - never inspects the sanitized JSONL projection,
+//! - never trusts AI/reviewer prose directly (only typed evidence is read),
+//! - rejects unknown states, unknown commands, unknown event types, unknown
+//!   schema versions, and non-contiguous event sequences,
+//! - does not reach `SpecComplete` unless every §8A.4 readiness event is present
+//!   in the same committed prefix.
+
+use crate::storage::EventEnvelope;
+use serde_json::{json, Value};
+
+/// §8A.2 typed session state. Unknown strings are rejected by `lookup`
+/// (§8A.1: "reject unknown states").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+  New,
+  Interviewing,
+  NormalQuestioningFrozen,
+  Reviewing,
+  RepairQuestioning,
+  SpecComplete,
+  InterviewExhausted,
+  Aborted,
+  RecoveredDegraded,
+}
+
+impl SessionState {
+  /// Canonical state lookup; `None` for unknown strings (§8A.1).
+  #[must_use]
+  pub fn lookup(value: &str) -> Option<Self> {
+    match value {
+      "New" => Some(Self::New),
+      "Interviewing" => Some(Self::Interviewing),
+      "NormalQuestioningFrozen" => Some(Self::NormalQuestioningFrozen),
+      "Reviewing" => Some(Self::Reviewing),
+      "RepairQuestioning" => Some(Self::RepairQuestioning),
+      "SpecComplete" => Some(Self::SpecComplete),
+      "InterviewExhausted" => Some(Self::InterviewExhausted),
+      "Aborted" => Some(Self::Aborted),
+      "RecoveredDegraded" => Some(Self::RecoveredDegraded),
+      _ => None,
+    }
+  }
+
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::New => "New",
+      Self::Interviewing => "Interviewing",
+      Self::NormalQuestioningFrozen => "NormalQuestioningFrozen",
+      Self::Reviewing => "Reviewing",
+      Self::RepairQuestioning => "RepairQuestioning",
+      Self::SpecComplete => "SpecComplete",
+      Self::InterviewExhausted => "InterviewExhausted",
+      Self::Aborted => "Aborted",
+      Self::RecoveredDegraded => "RecoveredDegraded",
+    }
+  }
+
+  /// Terminal states accept no further product mutation commands.
+  #[must_use]
+  pub const fn is_terminal(self) -> bool {
+    matches!(
+      self,
+      Self::SpecComplete | Self::InterviewExhausted | Self::Aborted
+    )
+  }
+
+  /// §8A.2 canonical event-type -> session-state derivation. The CLI shells
+  /// delegate to this so the reducer is the single source of truth for state
+  /// derivation (§8A.0 reducer-first rule). Unknown event types yield `None` so
+  /// callers can reject them (§8A.1).
+  #[must_use]
+  pub fn after_event(event_type: &str) -> Option<Self> {
+    match event_type {
+      "InterviewStarted"
+      | "UserAnswerRecorded"
+      | "AiQuestionRecorded"
+      | "AiCallRequested"
+      | "AiCallFailed"
+      | "AiExtractionSucceeded"
+      | "PhaseCompleted"
+      | "GatePassed"
+      | "GateFailed"
+      | "GateRecheckRequested"
+      | "SkipAttempted"
+      | "SessionLockAcquired"
+      | "SessionLockRefreshed"
+      | "SessionLockReleased"
+      | "KirkCompiled"
+      | "CueSpecCompiled"
+      | "CueSpecValidated"
+      | "ArtifactCompileRequested"
+      | "RawExportRequested"
+      | "RawExportWritten"
+      | "SanitizedExportWritten"
+      | "JsonlProjectionWritten"
+      | "JsonlProjectionFailed"
+      | "BeadsGenerated" => Some(Self::Interviewing),
+      "NormalQuestioningFrozen" => Some(Self::NormalQuestioningFrozen),
+      "ReviewerPanelStarted"
+      | "ReviewerPassed"
+      | "ReviewerFailed"
+      | "BeadGenerationRequested"
+      | "BdCreateRequested"
+      | "EnhancedBeadsGenerated"
+      | "EnhancedBeadsValidated"
+      | "BdEmitStarted" => Some(Self::Reviewing),
+      "RepairQuestionsRequested" => Some(Self::RepairQuestioning),
+      "InterviewExhausted" => Some(Self::InterviewExhausted),
+      "SpecCompleted"
+      | "BdBeadCreated"
+      | "BdBeadSkippedExisting"
+      | "BdEmitPartial"
+      | "BdEmitCompleted"
+      | "BdEmitFailed" => Some(Self::SpecComplete),
+      "InterviewAborted" => Some(Self::Aborted),
+      "RecoveredDegraded" => Some(Self::RecoveredDegraded),
+      _ => None,
+    }
+  }
+}
+
+/// §8A.2 command surface. The CLI shells parse user input into one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+  InterviewStart,
+  InterviewResume,
+  UserAnswer,
+  Done,
+  Skip,
+  GatesRun,
+  SpecCompile,
+  BeadsGenerate,
+  BeadsEmit,
+  InterviewAbort,
+  InterviewExport,
+}
+
+impl Command {
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::InterviewStart => "interview start",
+      Self::InterviewResume => "interview resume",
+      Self::UserAnswer => "interview answer",
+      Self::Done => "/done",
+      Self::Skip => "/skip",
+      Self::GatesRun => "gates run",
+      Self::SpecCompile => "spec compile",
+      Self::BeadsGenerate => "beads generate",
+      Self::BeadsEmit => "beads emit",
+      Self::InterviewAbort => "interview abort",
+      Self::InterviewExport => "interview export",
+    }
+  }
+}
+
+/// §8A.0 rejection error variants (subset of the §8A.2 rejection column plus the
+/// §8A.3 stuck-case errors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReducerError {
+  CommandNotAllowedInState,
+  SessionLockAlreadyHeld,
+  SessionLockOwnerMismatch,
+  SessionLockExpiredDuringCommand,
+  SchemaValidationFailed,
+  InputTooLarge,
+  GateScoreBelowThreshold,
+  ReviewerFailed,
+  SkipLimitExceeded,
+  ArtifactGenerationIncomplete,
+  RawExportRequiresExplicitConsent,
+  BdKeyCollision,
+  BdUnavailable,
+  UnsafePathRejected,
+  ProjectionOutOfSync,
+}
+
+impl ReducerError {
+  #[must_use]
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::CommandNotAllowedInState => "CommandNotAllowedInState",
+      Self::SessionLockAlreadyHeld => "SessionLockAlreadyHeld",
+      Self::SessionLockOwnerMismatch => "SessionLockOwnerMismatch",
+      Self::SessionLockExpiredDuringCommand => "SessionLockExpiredDuringCommand",
+      Self::SchemaValidationFailed => "SchemaValidationFailed",
+      Self::InputTooLarge => "InputTooLarge",
+      Self::GateScoreBelowThreshold => "GateScoreBelowThreshold",
+      Self::ReviewerFailed => "ReviewerFailed",
+      Self::SkipLimitExceeded => "SkipLimitExceeded",
+      Self::ArtifactGenerationIncomplete => "ArtifactGenerationIncomplete",
+      Self::RawExportRequiresExplicitConsent => "RawExportRequiresExplicitConsent",
+      Self::BdKeyCollision => "BdKeyCollision",
+      Self::BdUnavailable => "BdUnavailable",
+      Self::UnsafePathRejected => "UnsafePathRejected",
+      Self::ProjectionOutOfSync => "ProjectionOutOfSync",
+    }
+  }
+
+  /// §6A.2 stable exit code for this rejection variant. Keeps the reducer path
+  /// and the direct `failure(...)` sites in the shell on the same taxonomy.
+  #[must_use]
+  pub const fn exit_code(self) -> u8 {
+    match self {
+      // §6A.2 row 3 — command not allowed in current state.
+      Self::CommandNotAllowedInState | Self::SkipLimitExceeded => 3,
+      // §6A.2 row 2 — CLI usage / oversized input.
+      Self::InputTooLarge => 2,
+      // §6A.2 row 5 — schema / artifact validation failure.
+      Self::SchemaValidationFailed | Self::ArtifactGenerationIncomplete => 5,
+      // §6A.2 row 4 — hard gate failure (gate threshold, reviewer panel, missing evidence).
+      Self::GateScoreBelowThreshold | Self::ReviewerFailed => 4,
+      // §6A.2 row 6 — lock / concurrency failure.
+      Self::SessionLockAlreadyHeld
+      | Self::SessionLockOwnerMismatch
+      | Self::SessionLockExpiredDuringCommand => 6,
+      // §6A.2 row 9 — security / privacy failure (raw consent, unsafe export path).
+      Self::RawExportRequiresExplicitConsent | Self::UnsafePathRejected => 9,
+      // §6A.2 row 10 — `bd` emission failure.
+      Self::BdKeyCollision | Self::BdUnavailable => 10,
+      // §6A.2 row 7 — storage / event / projection failure.
+      Self::ProjectionOutOfSync => 7,
+    }
+  }
+}
+
+/// Required lock action (§8A.0 decision field 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockAction {
+  Acquire,
+  Refresh,
+  Release,
+  None,
+}
+
+/// Shell effects executed after the request events commit (§8A.0 field 4). The
+/// reducer names the effect; the shell performs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellEffect {
+  ProviderCall,
+  GateCalculation,
+  ReviewerPanel,
+  ArtifactCompile,
+  BeadGeneration,
+  BdCreate(String),
+  ExportWrite,
+}
+
+/// Derived index update applied in the same Fjall batch as the appended events
+/// (§8A.0 field 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedIndexUpdate {
+  pub index: String,
+  pub key: String,
+  pub value: String,
+}
+
+/// §26.2–7: the six hard gates whose current validated pass is required before
+/// `SpecComplete`. Readiness consumes one `GatePassed` event per id.
+pub const REQUIRED_GATES: [&str; 7] = [
+  "required-fields",
+  "vorp",
+  "straw-man",
+  "antithesis",
+  "hole-punching",
+  "ears",
+  "kirk16",
+];
+
+/// §14A.6 reviewer↔evidence-family matrix, reduced to one owning gate per
+/// reviewer so a failing gate drives its owning reviewer's confidence below the
+/// §14A.3 0.75 floor. The local compile flow has no live LLM panel; confidence is
+/// derived deterministically from the gate evidence each reviewer owns.
+const REVIEWER_GATE: [(&str, &str); 6] = [
+  ("wardley", "vorp"),
+  ("munger", "hole-punching"),
+  ("security", "straw-man"),
+  ("test", "ears"),
+  ("architect", "required-fields"),
+  ("sre", "antithesis"),
+];
+/// Confidence recorded for a reviewer whose owning gate passed / failed.
+const REVIEWER_CONF_PASS: f64 = 0.92;
+const REVIEWER_CONF_FAIL: f64 = 0.40;
+/// §14A.3 rule 2: a reviewer pass is valid only at or above this confidence.
+const REVIEWER_CONF_FLOOR: f64 = 0.75;
+
+/// One hard-gate outcome with the event ids that prove it (§14A.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateResult {
+  pub gate_id: String,
+  pub passed: bool,
+  pub evidence_event_ids: Vec<String>,
+}
+
+/// Validated command input plus the typed evidence the reducer needs for §8A.3
+/// stuck cases. The reducer never reads free-form AI/reviewer prose; it reads
+/// only these typed fields.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // §8A.3 stuck-case evidence is inherently boolean.
+pub struct ValidatedInput {
+  pub session_id: String,
+  /// Non-empty trimmed answer for `UserAnswer`.
+  pub answer: Option<String>,
+  /// Explicit consent for a raw export (§8A.2 `interview export` row).
+  pub raw_export_consent: bool,
+  /// The caller requested a raw export (as opposed to the sanitized default).
+  pub raw_requested: bool,
+  /// Remaining reviewer-repair question budget (§9).
+  pub repair_budget_remaining: u32,
+  /// Per-canonical-gate outcomes (§26.2–7). Readiness requires a current pass for
+  /// every id in [`REQUIRED_GATES`]; reviewer confidence derives from these.
+  pub gates: Vec<GateResult>,
+  /// Gate id targeted by a `Skip` command (§8A.2), carried on `SkipAttempted`.
+  pub skip_gate: Option<String>,
+  /// Kirk + CUE artifacts compiled and validated.
+  pub artifacts_validated: bool,
+  /// Number of KIRK16 sections in the compiled artifact (§26.8). Readiness
+  /// requires exactly 16, stamped onto the committed `KirkCompiled` event.
+  pub kirk_section_count: usize,
+  /// Canonical schema version accepted on append/replay.
+  pub schema_version_ok: bool,
+  /// JSONL projection marked out of sync after a canonical commit (§8A.3).
+  pub projection_out_of_sync: bool,
+}
+
+impl Default for ValidatedInput {
+  fn default() -> Self {
+    Self {
+      session_id: String::new(),
+      answer: None,
+      raw_export_consent: false,
+      raw_requested: false,
+      repair_budget_remaining: 0,
+      gates: Vec::new(),
+      skip_gate: None,
+      artifacts_validated: false,
+      kirk_section_count: 0,
+      schema_version_ok: true,
+      projection_out_of_sync: false,
+    }
+  }
+}
+
+impl ValidatedInput {
+  /// Current pass for one canonical gate id.
+  #[must_use]
+  pub fn gate_passed(&self, gate_id: &str) -> bool {
+    self
+      .gates
+      .iter()
+      .any(|g| g.gate_id == gate_id && g.passed)
+  }
+
+  /// True when every required gate has a current pass (§8A.4).
+  #[must_use]
+  pub fn all_required_gates_pass(&self) -> bool {
+    REQUIRED_GATES.iter().all(|g| self.gate_passed(g))
+  }
+
+  /// Required gate ids without a current pass, in canonical order.
+  #[must_use]
+  pub fn failed_gates(&self) -> Vec<&'static str> {
+    REQUIRED_GATES
+      .iter()
+      .copied()
+      .filter(|g| !self.gate_passed(g))
+      .collect()
+  }
+
+  /// §14A.3 confidence for one reviewer, derived from the gate they own.
+  #[must_use]
+  pub fn reviewer_confidence(&self, reviewer: &str) -> f64 {
+    let gate = REVIEWER_GATE
+      .iter()
+      .find(|(name, _)| *name == reviewer)
+      .map_or("", |(_, gate)| *gate);
+    if self.gate_passed(gate) {
+      REVIEWER_CONF_PASS
+    } else {
+      REVIEWER_CONF_FAIL
+    }
+  }
+}
+
+/// §8A.0 reducer decision: all eight mandated fields.
+#[derive(Debug, Clone)]
+pub struct ReducerDecision {
+  /// (1) Accepted or rejected command.
+  pub accepted: bool,
+  /// (2) Required lock action.
+  pub lock_action: LockAction,
+  /// (3) Events appended before any shell side effect.
+  pub pre_effect_events: Vec<EventEnvelope>,
+  /// (4) Shell effects to execute after request events commit.
+  pub shell_effects: Vec<ShellEffect>,
+  /// (5) Events appended after shell effect completion.
+  pub post_effect_events: Vec<EventEnvelope>,
+  /// (6) Derived indexes to update in the same Fjall batch.
+  pub derived_index_updates: Vec<DerivedIndexUpdate>,
+  /// (7) Resulting session state.
+  pub result_state: SessionState,
+  /// (8) Error variant when rejected.
+  pub error: Option<ReducerError>,
+}
+
+impl ReducerDecision {
+  const fn reject(state: SessionState, error: ReducerError) -> Self {
+    Self {
+      accepted: false,
+      lock_action: LockAction::None,
+      pre_effect_events: Vec::new(),
+      shell_effects: Vec::new(),
+      post_effect_events: Vec::new(),
+      derived_index_updates: Vec::new(),
+      result_state: state,
+      error: Some(error),
+    }
+  }
+
+  const fn accept(state: SessionState, lock: LockAction) -> Self {
+    Self {
+      accepted: true,
+      lock_action: lock,
+      pre_effect_events: Vec::new(),
+      shell_effects: Vec::new(),
+      post_effect_events: Vec::new(),
+      derived_index_updates: Vec::new(),
+      result_state: state,
+      error: None,
+    }
+  }
+}
+
+/// Build context shared by the per-command reducers.
+struct BuildCtx<'a> {
+  session_id: &'a str,
+  command: Command,
+  current_time: &'a str,
+}
+
+const SCHEMA_VERSION: &str = "1.0.0";
+
+fn build_event(
+  ctx: &BuildCtx,
+  seq: u64,
+  event_type: &str,
+  destination_state: SessionState,
+  payload_extra: Value,
+) -> EventEnvelope {
+  let mut payload = json!({
+    "kind": "session",
+    "command": ctx.command.as_str(),
+    "destination_state": destination_state.as_str(),
+  });
+  if let (Value::Object(base), Value::Object(extra)) = (&mut payload, payload_extra) {
+    for (k, v) in extra {
+      base.insert(k, v);
+    }
+  }
+  EventEnvelope {
+    session_id: ctx.session_id.to_string(),
+    seq,
+    event_id: uuid::Uuid::now_v7().to_string(),
+    event_type: event_type.to_string(),
+    payload,
+    created_at: ctx.current_time.to_string(),
+    idempotency_key: format!("{}:{}:{seq}", ctx.command.as_str(), ctx.session_id),
+    schema_version: SCHEMA_VERSION.to_string(),
+    actor: "System".to_string(),
+    prev_event_hash: None,
+    event_hash: None,
+  }
+}
+
+/// §8A.4: `SpecComplete` is reachable only when the same committed prefix
+/// carries per-gate evidence for every required gate (§26.2–7) and six distinct
+/// named reviewer passes each at or above the §14A.3 confidence floor.
+#[must_use]
+fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
+  let has_artifact = |t: &str| prefix.iter().any(|e| e.event_type == t);
+  if !(has_artifact("KirkCompiled")
+    && has_artifact("CueSpecCompiled")
+    && has_artifact("CueSpecValidated")
+    && has_artifact("EnhancedBeadsGenerated")
+    && has_artifact("EnhancedBeadsValidated"))
+  {
+    return false;
+  }
+  // §8A.3 / §26.9: existence alone is not validation. The committed
+  // `CueSpecValidated` event must carry a real `validated: true` payload and the
+  // `KirkCompiled` event must carry all 16 sections, so a fabricated or
+  // unvalidated compile cannot satisfy readiness.
+  let cue_validated = prefix.iter().any(|e| {
+    e.event_type == "CueSpecValidated"
+      && e.payload.get("validated").and_then(serde_json::Value::as_bool) == Some(true)
+  });
+  let kirk_sections = prefix.iter().any(|e| {
+    e.event_type == "KirkCompiled"
+      && e.payload
+        .get("section_count")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|n| n == 16)
+  });
+  if !cue_validated || !kirk_sections {
+    return false;
+  }
+  // §26.2–7: one current `GatePassed` per required gate id.
+  let gate_passed = |gid: &str| {
+    prefix.iter().any(|e| {
+      e.event_type == "GatePassed"
+        && e.payload.get("gate_id").and_then(serde_json::Value::as_str) == Some(gid)
+    })
+  };
+  if !REQUIRED_GATES.iter().all(|gid| gate_passed(gid)) {
+    return false;
+  }
+  // §14A.3: six distinct named reviewers, each confidence >= 0.75.
+  let reviewer_passed = |name: &str| {
+    prefix.iter().any(|e| {
+      e.event_type == "ReviewerPassed"
+        && e.payload.get("reviewer").and_then(serde_json::Value::as_str) == Some(name)
+        && e.payload
+          .get("confidence")
+          .and_then(serde_json::Value::as_f64)
+          .is_some_and(|c| c >= REVIEWER_CONF_FLOOR)
+    })
+  };
+  REVIEWER_GATE
+    .iter()
+    .all(|(name, _)| reviewer_passed(name))
+}
+
+/// §8A.1: contiguous sequence enforcement. Prefix seqs must be exactly
+/// 1..=n with no gaps.
+#[must_use]
+fn prefix_is_contiguous(prefix: &[EventEnvelope]) -> bool {
+  // §8A.1 contiguity is relative: each event's seq must be exactly the
+  // previous event's seq + 1. The first event sets the base (the interview
+  // start appends `SessionLockAcquired` at seq 1, which the compile-artifact
+  // filter strips, so `InterviewStarted` can legitimately begin at seq 2).
+  let mut prev: Option<u64> = None;
+  for e in prefix {
+    if let Some(p) = prev {
+      if e.seq != p + 1 {
+        return false;
+      }
+    }
+    prev = Some(e.seq);
+  }
+  true
+}
+
+fn next_base_seq(prefix: &[EventEnvelope]) -> u64 {
+  prefix.last().map_or(1, |e| e.seq + 1)
+}
+
+fn cmd_start(current: SessionState, ctx: &BuildCtx, sid: &str) -> ReducerDecision {
+  if current != SessionState::New {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(SessionState::Interviewing, LockAction::Acquire);
+  let mut seq = next_base_seq(&[]);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    "SessionLockAcquired",
+    SessionState::New,
+    json!({}),
+  ));
+  seq += 1;
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    "InterviewStarted",
+    SessionState::Interviewing,
+    json!({}),
+  ));
+  d.derived_index_updates.push(DerivedIndexUpdate {
+    index: "session_state".into(),
+    key: sid.to_string(),
+    value: SessionState::Interviewing.as_str().into(),
+  });
+  d
+}
+
+fn cmd_resume(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  if current.is_terminal() {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  // §8A.3: projection out of sync blocks resume until rebuilt.
+  if input.projection_out_of_sync {
+    return ReducerDecision::reject(current, ReducerError::ProjectionOutOfSync);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::Acquire);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    next_base_seq(prefix),
+    "SessionLockAcquired",
+    current,
+    json!({}),
+  ));
+  d
+}
+
+fn cmd_answer(current: SessionState, input: &ValidatedInput, ctx: &BuildCtx, prefix: &[EventEnvelope]) -> ReducerDecision {
+  if !matches!(
+    current,
+    SessionState::Interviewing | SessionState::RepairQuestioning
+  ) {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let answer = input.answer.clone().unwrap_or_default();
+  if answer.trim().is_empty() {
+    return ReducerDecision::reject(current, ReducerError::InputTooLarge);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    next_base_seq(prefix),
+    "UserAnswerRecorded",
+    current,
+    json!({ "answer": answer.trim() }),
+  ));
+  d.shell_effects.push(ShellEffect::GateCalculation);
+  d.derived_index_updates.push(DerivedIndexUpdate {
+    index: "answer_count".into(),
+    key: input.session_id.clone(),
+    value: (prefix.iter().filter(|e| e.event_type == "UserAnswerRecorded").count() + 1)
+      .to_string(),
+  });
+  d
+}
+
+fn cmd_done(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  if !matches!(
+    current,
+    SessionState::Interviewing | SessionState::RepairQuestioning
+  ) {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  // Freeze normal questioning when leaving Interviewing; otherwise record phase completion.
+  let freeze = current == SessionState::Interviewing;
+  let freeze_type = if freeze {
+    "NormalQuestioningFrozen"
+  } else {
+    "PhaseCompleted"
+  };
+  let mut seq = next_base_seq(prefix);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    freeze_type,
+    current,
+    json!({}),
+  ));
+  seq += 1;
+  d.shell_effects.push(ShellEffect::GateCalculation);
+  d.shell_effects.push(ShellEffect::ReviewerPanel);
+
+  // §26.2–7: route on per-gate evidence. A failing gate emits one `GateFailed`
+  // carrying its id so the failure is attributable and readiness cannot pass.
+  let failed = input.failed_gates();
+  if !failed.is_empty() {
+    for gid in &failed {
+      d.post_effect_events.push(build_event(
+        ctx,
+        seq,
+        "GateFailed",
+        current,
+        json!({ "gate_id": gid }),
+      ));
+      seq += 1;
+      // §297: a failing gate drives its owning reviewer below the §14A.3 floor;
+      // record the reviewer failure explicitly so it blocks SpecComplete and is
+      // attributable, rather than silently self-certifying a pass.
+      if let Some((reviewer, _)) = REVIEWER_GATE.iter().find(|(_, g)| g == gid) {
+        d.post_effect_events.push(build_event(
+          ctx,
+          seq,
+          "ReviewerFailed",
+          current,
+          json!({
+            "reviewer": reviewer,
+            "confidence": REVIEWER_CONF_FAIL,
+            "gate_id": gid
+          }),
+        ));
+        seq += 1;
+      }
+    }
+    if input.repair_budget_remaining > 0 {
+      // §8A.3: recoverable failure routes to repair questioning with the failed
+      // gate ids as the repair target.
+      d.result_state = SessionState::RepairQuestioning;
+      d.post_effect_events.push(build_event(
+        ctx,
+        seq,
+        "RepairQuestionsRequested",
+        SessionState::RepairQuestioning,
+        json!({ "failed_gates": failed }),
+      ));
+    } else {
+      // §9: budget exhausted, unrecoverable for this session revision.
+      d.result_state = SessionState::InterviewExhausted;
+      d.post_effect_events.push(build_event(
+        ctx,
+        seq,
+        "InterviewExhausted",
+        SessionState::InterviewExhausted,
+        json!({ "failed_gates": failed }),
+      ));
+    }
+    return d;
+  }
+
+  // All six hard gates pass. Artifacts not yet compiled/validated: the user must
+  // run `spec compile` and `beads generate` explicitly (§8A.4 last paragraph).
+  // The reviewer panel still runs over the compiled draft, so emit its start and
+  // park in Reviewing rather than fabricating the terminal chain.
+  if !input.artifacts_validated {
+    d.result_state = SessionState::Reviewing;
+    d.post_effect_events.push(build_event(
+      ctx,
+      seq,
+      "ReviewerPanelStarted",
+      SessionState::Reviewing,
+      json!({}),
+    ));
+    return d;
+  }
+
+  // §8A.4 readiness requires per-gate passes and six named reviewer passes in
+  // the committed prefix; emit the full terminal chain from the same evidence.
+  emit_terminal_chain(&mut d, ctx, current, &mut seq, input);
+
+  // §8A.4: SpecComplete only when the combined prefix carries full readiness.
+  let mut combined = prefix.to_vec();
+  combined.extend(d.pre_effect_events.iter().cloned());
+  combined.extend(d.post_effect_events.iter().cloned());
+  if prefix_has_spec_complete_readiness(&combined) {
+    d.result_state = SessionState::SpecComplete;
+    // Append `SpecCompleted` to the END of the post chain so it is the last
+    // state-bearing event; otherwise `EnhancedBeadsValidated` (which derives
+    // `Reviewing`) would sit after it and mask the terminal state head.
+    d.post_effect_events.push(build_event(
+      ctx,
+      seq,
+      "SpecCompleted",
+      SessionState::SpecComplete,
+      json!({}),
+    ));
+  } else {
+    d.result_state = SessionState::Reviewing;
+  }
+  d
+}
+
+/// Emit six named reviewer passes (each with §14A.3 confidence), one
+/// `GatePassed` per required gate id with its proving evidence, and the
+/// artifact/bead terminal chain onto `d.post_effect_events`, advancing `seq`.
+fn emit_terminal_chain(
+  d: &mut ReducerDecision,
+  ctx: &BuildCtx,
+  current: SessionState,
+  seq: &mut u64,
+  input: &ValidatedInput,
+) {
+  // §14A.3: six distinct named reviewers, confidence derived from the gate each
+  // owns; readiness only accepts passes at or above the 0.75 floor.
+  for (reviewer, gate_id) in REVIEWER_GATE {
+    d.post_effect_events.push(build_event(
+      ctx,
+      *seq,
+      "ReviewerPassed",
+      current,
+      json!({
+        "reviewer": reviewer,
+        "confidence": input.reviewer_confidence(reviewer),
+        "gate_id": gate_id,
+      }),
+    ));
+    *seq += 1;
+  }
+  // §26.2–7: one current `GatePassed` per required gate id, citing its evidence.
+  for gid in REQUIRED_GATES {
+    let evidence = input
+      .gates
+      .iter()
+      .find(|g| g.gate_id == gid)
+      .map_or_else(Vec::new, |g| g.evidence_event_ids.clone());
+    d.post_effect_events.push(build_event(
+      ctx,
+      *seq,
+      "GatePassed",
+      current,
+      json!({ "gate_id": gid, "evidence_event_ids": evidence }),
+    ));
+    *seq += 1;
+  }
+
+  d.shell_effects.push(ShellEffect::ArtifactCompile);
+  // Stamp the readiness-bearing payloads onto the committed artifact events so
+  // `prefix_has_spec_complete_readiness` sees real validation evidence rather than
+  // bare existence (§8A.3). `enrich_reducer_event` later overlays hashes.
+  for t in ["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"] {
+    let payload = match t {
+      "KirkCompiled" => json!({
+        "validated": input.artifacts_validated,
+        "section_count": input.kirk_section_count
+      }),
+      "CueSpecValidated" => json!({ "validated": input.artifacts_validated }),
+      _ => json!({}),
+    };
+    d.post_effect_events.push(build_event(ctx, *seq, t, current, payload));
+    *seq += 1;
+  }
+  d.shell_effects.push(ShellEffect::BeadGeneration);
+  for t in ["EnhancedBeadsGenerated", "EnhancedBeadsValidated"] {
+    d.post_effect_events.push(build_event(ctx, *seq, t, current, json!({})));
+    *seq += 1;
+  }
+}
+
+fn cmd_skip(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  if !matches!(
+    current,
+    SessionState::Interviewing | SessionState::RepairQuestioning
+  ) {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  if input.repair_budget_remaining == 0 && current == SessionState::RepairQuestioning {
+    return ReducerDecision::reject(current, ReducerError::SkipLimitExceeded);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  // §8A.2 `/skip` row and §26 criterion 14: the attempted gate is carried on the
+  // event so readiness can require a later resolution for the same gate id.
+  let gate_id = input.skip_gate.clone().unwrap_or_default();
+  d.pre_effect_events.push(build_event(
+    ctx,
+    next_base_seq(prefix),
+    "SkipAttempted",
+    current,
+    json!({ "gate_id": gate_id }),
+  ));
+  d
+}
+
+fn cmd_gates(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  if current == SessionState::Aborted {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  d.shell_effects.push(ShellEffect::GateCalculation);
+  // §19A.3: one gate event per canonical gate id carrying the id and evidence,
+  // not a single anonymous event whose meaning depends on caller flags.
+  let base_seq = next_base_seq(prefix);
+  for (idx, gate) in input.gates.iter().enumerate() {
+    let event_type = if gate.passed { "GatePassed" } else { "GateFailed" };
+    d.post_effect_events.push(build_event(
+      ctx,
+      base_seq + idx as u64,
+      event_type,
+      current,
+      json!({
+        "gate_id": gate.gate_id,
+        "evidence_event_ids": gate.evidence_event_ids,
+      }),
+    ));
+  }
+  d
+}
+
+fn cmd_spec_compile(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  // §8A.2 spec-compile row: valid from Reviewing, RepairQuestioning, Interviewing
+  // only after `/done` froze normal questioning, and SpecComplete (re-compile is
+  // idempotent — the shell drops prior compile artifacts before building the draft);
+  // not degraded.
+  let interviewing_after_done = current == SessionState::Interviewing
+    && prefix
+      .iter()
+      .any(|e| matches!(e.event_type.as_str(), "NormalQuestioningFrozen" | "PhaseCompleted"));
+  let valid = matches!(
+    current,
+    SessionState::Reviewing | SessionState::RepairQuestioning | SessionState::SpecComplete
+  ) || interviewing_after_done;
+  if !valid {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  let mut seq = next_base_seq(prefix);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    "ArtifactCompileRequested",
+    current,
+    json!({}),
+  ));
+  seq += 1;
+  d.shell_effects.push(ShellEffect::ArtifactCompile);
+  if !input.artifacts_validated {
+    // §8A.3: artifact compiles but validation fails -> stay, report failure while
+    // retaining the ArtifactCompileRequested evidence.
+    let mut rejected = d;
+    rejected.error = Some(ReducerError::SchemaValidationFailed);
+    rejected.accepted = false;
+    return rejected;
+  }
+  for t in ["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"] {
+    d.post_effect_events.push(build_event(ctx, seq, t, current, json!({})));
+    seq += 1;
+  }
+  // §8A.3: a re-compile must route on gate evidence exactly like `/done`, so a
+  // session whose gates fail parks in RepairQuestioning rather than drifting to
+  // Reviewing on the second pass. This keeps the derived assessment state stable
+  // across the plan-time compile and the review-time replay re-compile, so the
+  // saved and replayed drafts are byte-identical.
+  let failed = input.failed_gates();
+  if !failed.is_empty() {
+    if input.repair_budget_remaining > 0 {
+      d.result_state = SessionState::RepairQuestioning;
+      d.post_effect_events.push(build_event(
+        ctx,
+        seq,
+        "RepairQuestionsRequested",
+        SessionState::RepairQuestioning,
+        json!({ "failed_gates": failed }),
+      ));
+    } else {
+      d.result_state = SessionState::InterviewExhausted;
+      d.post_effect_events.push(build_event(
+        ctx,
+        seq,
+        "InterviewExhausted",
+        SessionState::InterviewExhausted,
+        json!({ "failed_gates": failed }),
+      ));
+    }
+  }
+  d
+}
+
+fn cmd_beads_generate(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  // Not degraded, not already terminal-exhausted/aborted. New is allowed only
+  // once artifacts are validated (the caller gates on that below).
+  if matches!(
+    current,
+    SessionState::Aborted | SessionState::InterviewExhausted | SessionState::RecoveredDegraded
+  ) {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  let mut seq = next_base_seq(prefix);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    "BeadGenerationRequested",
+    current,
+    json!({}),
+  ));
+  seq += 1;
+  d.shell_effects.push(ShellEffect::BeadGeneration);
+  if !input.artifacts_validated {
+    let mut rejected = d;
+    rejected.error = Some(ReducerError::ArtifactGenerationIncomplete);
+    rejected.accepted = false;
+    return rejected;
+  }
+  d.post_effect_events
+    .push(build_event(ctx, seq, "EnhancedBeadsGenerated", current, json!({})));
+  seq += 1;
+  d.post_effect_events
+    .push(build_event(ctx, seq, "EnhancedBeadsValidated", current, json!({})));
+  // §8A.4 readiness evaluated against the combined prefix (committed + this
+  // arm's own post-effect batch) so a first-pass `/done` -> compile -> generate
+  // flow can reach SpecComplete.
+  let mut combined = prefix.to_vec();
+  combined.extend(d.pre_effect_events.iter().cloned());
+  combined.extend(d.post_effect_events.iter().cloned());
+  if input.all_required_gates_pass() && prefix_has_spec_complete_readiness(&combined) {
+    d.result_state = SessionState::SpecComplete;
+    d.post_effect_events
+      .push(build_event(ctx, seq, "SpecCompleted", SessionState::SpecComplete, json!({})));
+  }
+  d
+}
+
+fn cmd_beads_emit(current: SessionState, ctx: &BuildCtx, prefix: &[EventEnvelope]) -> ReducerDecision {
+  if current != SessionState::SpecComplete {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  let mut seq = next_base_seq(prefix);
+  d.pre_effect_events
+    .push(build_event(ctx, seq, "BdEmitStarted", current, json!({})));
+  seq += 1;
+  d.shell_effects.push(ShellEffect::BdCreate("clarity".into()));
+  d.post_effect_events
+    .push(build_event(ctx, seq, "BdEmitCompleted", current, json!({})));
+  d.result_state = SessionState::SpecComplete;
+  d
+}
+
+fn cmd_abort(current: SessionState, ctx: &BuildCtx, sid: &str, prefix: &[EventEnvelope]) -> ReducerDecision {
+  if current.is_terminal() {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  let mut d = ReducerDecision::accept(SessionState::Aborted, LockAction::Release);
+  let mut seq = next_base_seq(prefix);
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    "InterviewAborted",
+    current,
+    json!({}),
+  ));
+  seq += 1;
+  d.pre_effect_events.push(build_event(
+    ctx,
+    seq,
+    "SessionLockReleased",
+    SessionState::Aborted,
+    json!({}),
+  ));
+  d.derived_index_updates.push(DerivedIndexUpdate {
+    index: "session_state".into(),
+    key: sid.to_string(),
+    value: SessionState::Aborted.as_str().into(),
+  });
+  d
+}
+
+fn cmd_export(
+  current: SessionState,
+  input: &ValidatedInput,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  if prefix.is_empty() {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  // §8A.2 export row: a raw export requires explicit consent; without it the
+  // reducer rejects with the named variant rather than silently downgrading.
+  if input.raw_requested && !input.raw_export_consent {
+    return ReducerDecision::reject(
+      current,
+      ReducerError::RawExportRequiresExplicitConsent,
+    );
+  }
+  let raw = input.raw_requested && input.raw_export_consent;
+  let mut d = ReducerDecision::accept(current, LockAction::None);
+  let mut seq = next_base_seq(prefix);
+  if raw {
+    d.pre_effect_events
+      .push(build_event(ctx, seq, "RawExportRequested", current, json!({})));
+    seq += 1;
+    d.shell_effects.push(ShellEffect::ExportWrite);
+    d.post_effect_events
+      .push(build_event(ctx, seq, "RawExportWritten", current, json!({})));
+  } else {
+    d.shell_effects.push(ShellEffect::ExportWrite);
+    d.post_effect_events.push(build_event(
+      ctx,
+      seq,
+      "SanitizedExportWritten",
+      current,
+      json!({}),
+    ));
+  }
+  d
+}
+
+/// The pure reducer. Never performs I/O, never inspects the JSONL projection,
+/// never trusts reviewer prose. All transitions follow the §8A.2 command-state
+/// table and the §8A.3 stuck-case rules.
+#[must_use]
+pub fn reduce(
+  current_state: SessionState,
+  command: Command,
+  input: &ValidatedInput,
+  current_time: &str,
+  prefix: &[EventEnvelope],
+) -> ReducerDecision {
+  // §8A.1: reject non-contiguous committed prefix before computing anything.
+  if !prefix_is_contiguous(prefix) {
+    return ReducerDecision::reject(current_state, ReducerError::SchemaValidationFailed);
+  }
+  // §8A.1: reject unknown schema versions.
+  if !input.schema_version_ok {
+    return ReducerDecision::reject(current_state, ReducerError::SchemaValidationFailed);
+  }
+
+  let ctx = BuildCtx {
+    session_id: &input.session_id,
+    command,
+    current_time,
+  };
+  let sid = input.session_id.clone();
+
+  match command {
+    Command::InterviewStart => cmd_start(current_state, &ctx, &sid),
+    Command::InterviewResume => cmd_resume(current_state, input, &ctx, prefix),
+    Command::UserAnswer => cmd_answer(current_state, input, &ctx, prefix),
+    Command::Done => cmd_done(current_state, input, &ctx, prefix),
+    Command::Skip => cmd_skip(current_state, input, &ctx, prefix),
+    Command::GatesRun => cmd_gates(current_state, input, &ctx, prefix),
+    Command::SpecCompile => cmd_spec_compile(current_state, input, &ctx, prefix),
+    Command::BeadsGenerate => cmd_beads_generate(current_state, input, &ctx, prefix),
+    Command::BeadsEmit => cmd_beads_emit(current_state, &ctx, prefix),
+    Command::InterviewAbort => cmd_abort(current_state, &ctx, &sid, prefix),
+    Command::InterviewExport => cmd_export(current_state, input, &ctx, prefix),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn state(s: &str) -> SessionState {
+    SessionState::lookup(s).unwrap_or(SessionState::New)
+  }
+
+  fn input() -> ValidatedInput {
+    ValidatedInput {
+      session_id: "sess-1".into(),
+      kirk_section_count: 16,
+      ..ValidatedInput::default()
+    }
+  }
+
+  /// All six canonical gates passing, each citing one piece of evidence.
+  fn all_pass_gates() -> Vec<GateResult> {
+    REQUIRED_GATES
+      .iter()
+      .map(|gid| GateResult {
+        gate_id: (*gid).to_string(),
+        passed: true,
+        evidence_event_ids: vec!["ev-1".to_string()],
+      })
+      .collect()
+  }
+
+  /// All canonical gates passing except one named failure.
+  fn gates_with_failure(failed_id: &str) -> Vec<GateResult> {
+    REQUIRED_GATES
+      .iter()
+      .map(|gid| GateResult {
+        gate_id: (*gid).to_string(),
+        passed: *gid != failed_id,
+        evidence_event_ids: vec![],
+      })
+      .collect()
+  }
+
+  /// Full canonical readiness prefix: five artifact events, six named reviewer
+  /// passes at confidence >= 0.75, and six per-gate `GatePassed` events.
+  fn full_readiness_prefix(ctx: &BuildCtx) -> Vec<EventEnvelope> {
+    let mut prefix = Vec::new();
+    let mut seq = 1u64;
+    for t in [
+      "KirkCompiled",
+      "CueSpecCompiled",
+      "CueSpecValidated",
+      "EnhancedBeadsGenerated",
+      "EnhancedBeadsValidated",
+    ] {
+      // Stamp the readiness-bearing payloads so existence alone is not enough
+      // (§8A.3): KirkCompiled carries all 16 sections, CueSpecValidated is
+      // validated.
+      let payload = match t {
+        "KirkCompiled" => json!({ "validated": true, "section_count": 16 }),
+        "CueSpecValidated" => json!({ "validated": true }),
+        _ => json!({}),
+      };
+      prefix.push(build_event(ctx, seq, t, SessionState::Reviewing, payload));
+      seq += 1;
+    }
+    for (reviewer, gate_id) in REVIEWER_GATE {
+      prefix.push(build_event(
+        ctx,
+        seq,
+        "ReviewerPassed",
+        SessionState::Reviewing,
+        json!({ "reviewer": reviewer, "confidence": 0.92, "gate_id": gate_id }),
+      ));
+      seq += 1;
+    }
+    for gid in REQUIRED_GATES {
+      prefix.push(build_event(
+        ctx,
+        seq,
+        "GatePassed",
+        SessionState::Reviewing,
+        json!({ "gate_id": gid, "evidence_event_ids": [] }),
+      ));
+      seq += 1;
+    }
+    prefix
+  }
+
+  #[test]
+  fn unknown_state_rejected() {
+    assert!(SessionState::lookup("Bogus").is_none());
+    assert_eq!(state("Interviewing"), SessionState::Interviewing);
+  }
+
+  #[test]
+  fn start_from_new_appends_lock_then_started() {
+    let d = reduce(
+      SessionState::New,
+      Command::InterviewStart,
+      &input(),
+      "2026-12-16T00:00:00Z",
+      &[],
+    );
+    assert!(d.accepted);
+    assert_eq!(d.result_state, SessionState::Interviewing);
+    assert_eq!(d.lock_action, LockAction::Acquire);
+    let types: Vec<&str> = d
+      .pre_effect_events
+      .iter()
+      .map(|e| e.event_type.as_str())
+      .collect();
+    assert_eq!(types, vec!["SessionLockAcquired", "InterviewStarted"]);
+    assert_eq!(d.pre_effect_events[0].seq, 1);
+    assert_eq!(d.pre_effect_events[1].seq, 2);
+  }
+
+  #[test]
+  fn start_rejected_when_not_new() {
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::InterviewStart,
+      &input(),
+      "t",
+      &[],
+    );
+    assert!(!d.accepted);
+    assert_eq!(d.error, Some(ReducerError::CommandNotAllowedInState));
+  }
+
+  #[test]
+  fn non_contiguous_prefix_rejected() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::InterviewStart,
+      current_time: "t",
+    };
+    let first = build_event(&ctx, 1, "InterviewStarted", SessionState::Interviewing, json!({}));
+    let mut gap = build_event(&ctx, 2, "UserAnswerRecorded", SessionState::Interviewing, json!({}));
+    gap.seq = 5; // gap: 5 != 1 + 1
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &input(),
+      "t",
+      &[first, gap],
+    );
+    assert_eq!(d.error, Some(ReducerError::SchemaValidationFailed));
+  }
+
+  #[test]
+  fn unknown_schema_version_rejected() {
+    let mut i = input();
+    i.schema_version_ok = false;
+    let d = reduce(SessionState::New, Command::InterviewStart, &i, "t", &[]);
+    assert_eq!(d.error, Some(ReducerError::SchemaValidationFailed));
+  }
+
+  #[test]
+  fn user_answer_requires_interviewing() {
+    let d = reduce(
+      SessionState::SpecComplete,
+      Command::UserAnswer,
+      &input(),
+      "t",
+      &[],
+    );
+    assert_eq!(d.error, Some(ReducerError::CommandNotAllowedInState));
+
+    let mut i = input();
+    i.answer = Some("a real answer".into());
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &[],
+    );
+    assert!(d.accepted);
+    assert_eq!(d.pre_effect_events[0].event_type, "UserAnswerRecorded");
+    assert!(d.shell_effects.contains(&ShellEffect::GateCalculation));
+  }
+
+  #[test]
+  fn empty_answer_rejected_input_too_large() {
+    let mut i = input();
+    i.answer = Some("   ".into());
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &[],
+    );
+    assert_eq!(d.error, Some(ReducerError::InputTooLarge));
+  }
+
+  #[test]
+  fn done_freezes_and_starts_reviewers_when_not_done() {
+    let mut i = input();
+    // All gates pass but artifacts are not yet compiled/validated: `/done` parks
+    // in Reviewing and starts the reviewer panel rather than fabricating the
+    // terminal chain.
+    i.gates = all_pass_gates();
+    let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
+    assert!(d.accepted);
+    assert_eq!(d.pre_effect_events[0].event_type, "NormalQuestioningFrozen");
+    assert!(d
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "ReviewerPanelStarted"));
+    assert_eq!(d.result_state, SessionState::Reviewing);
+  }
+
+  #[test]
+  fn done_hard_gate_fails_routes_to_repair_or_exhausted() {
+    // A failing gate is attributable: one `GateFailed` carries its id.
+    let mut i = input();
+    i.gates = gates_with_failure("ears");
+    i.repair_budget_remaining = 5;
+    let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
+    assert_eq!(d.result_state, SessionState::RepairQuestioning);
+    assert!(d
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "GateFailed"));
+
+    // Budget exhausted routes to InterviewExhausted instead.
+    let mut i2 = input();
+    i2.gates = gates_with_failure("ears");
+    i2.repair_budget_remaining = 0;
+    let d2 = reduce(SessionState::Interviewing, Command::Done, &i2, "t", &[]);
+    assert_eq!(d2.result_state, SessionState::InterviewExhausted);
+  }
+
+  #[test]
+  fn spec_complete_requires_full_readiness_prefix() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::Done,
+      current_time: "t",
+    };
+    let prefix = full_readiness_prefix(&ctx);
+    assert!(prefix_has_spec_complete_readiness(&prefix));
+
+    let mut i = input();
+    i.gates = all_pass_gates();
+    i.artifacts_validated = true;
+    // `/done` is valid from Interviewing; readiness prefix carries all §8A.4 events.
+    let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &prefix);
+    assert_eq!(d.result_state, SessionState::SpecComplete);
+    // `SpecCompleted` must be the terminal event (last in the post chain) so the
+    // derived state head resolves to `SpecComplete` rather than being masked by
+    // the trailing artifact events (`EnhancedBeadsValidated` -> `Reviewing`).
+    assert!(d.post_effect_events.iter().any(|e| e.event_type == "SpecCompleted"));
+    assert_eq!(
+      d.post_effect_events.last().map(|e| e.event_type.as_str()),
+      Some("SpecCompleted")
+    );
+
+    // `/done` synthesizes the evidence chain from the validated input, so even an
+    // empty prefix reaches SpecComplete when all gates pass and artifacts validate.
+    let d2 = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
+    assert_eq!(d2.result_state, SessionState::SpecComplete);
+
+    // Negative: with artifacts not validated, `/done` parks in Reviewing and
+    // cannot fabricate SpecComplete.
+    let mut i_nart = input();
+    i_nart.gates = all_pass_gates();
+    i_nart.artifacts_validated = false;
+    let d3 = reduce(SessionState::Interviewing, Command::Done, &i_nart, "t", &prefix);
+    assert_eq!(d3.result_state, SessionState::Reviewing);
+    assert!(!d3.post_effect_events.iter().any(|e| e.event_type == "SpecCompleted"));
+  }
+
+  #[test]
+  fn spec_compile_rejects_unvalidated_artifacts() {
+    let mut i = input();
+    i.artifacts_validated = false;
+    let d = reduce(
+      SessionState::Reviewing,
+      Command::SpecCompile,
+      &i,
+      "t",
+      &[],
+    );
+    assert_eq!(d.error, Some(ReducerError::SchemaValidationFailed));
+  }
+
+  #[test]
+  fn beads_emit_only_from_spec_complete() {
+    let d = reduce(
+      SessionState::Reviewing,
+      Command::BeadsEmit,
+      &input(),
+      "t",
+      &[],
+    );
+    assert_eq!(d.error, Some(ReducerError::CommandNotAllowedInState));
+    let d2 = reduce(
+      SessionState::SpecComplete,
+      Command::BeadsEmit,
+      &input(),
+      "t",
+      &[],
+    );
+    assert!(d2.accepted);
+    assert_eq!(d2.result_state, SessionState::SpecComplete);
+  }
+
+  #[test]
+  fn abort_releases_lock_and_sets_aborted() {
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::InterviewAbort,
+      &input(),
+      "t",
+      &[],
+    );
+    assert!(d.accepted);
+    assert_eq!(d.result_state, SessionState::Aborted);
+    assert_eq!(d.lock_action, LockAction::Release);
+    let types: Vec<&str> = d
+      .pre_effect_events
+      .iter()
+      .map(|e| e.event_type.as_str())
+      .collect();
+    assert_eq!(types, vec!["InterviewAborted", "SessionLockReleased"]);
+  }
+
+  #[test]
+  fn export_raw_requires_consent_path() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::InterviewExport,
+      current_time: "t",
+    };
+    let prefix = vec![build_event(
+      &ctx,
+      1,
+      "InterviewStarted",
+      SessionState::Interviewing,
+      json!({}),
+    )];
+    let mut i = input();
+    i.raw_export_consent = false;
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::InterviewExport,
+      &i,
+      "t",
+      &prefix,
+    );
+    assert!(d.accepted);
+    assert!(d
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "SanitizedExportWritten"));
+
+    let mut i2 = input();
+    i2.raw_requested = true;
+    i2.raw_export_consent = true;
+    let d2 = reduce(
+      SessionState::Interviewing,
+      Command::InterviewExport,
+      &i2,
+      "t",
+      &prefix,
+    );
+    assert!(d2
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "RawExportWritten"));
+
+    // Raw requested without explicit consent -> named rejection (§8A.2).
+    let mut i3 = input();
+    i3.raw_requested = true;
+    i3.raw_export_consent = false;
+    let d3 = reduce(
+      SessionState::Interviewing,
+      Command::InterviewExport,
+      &i3,
+      "t",
+      &prefix,
+    );
+    assert_eq!(
+      d3.error,
+      Some(ReducerError::RawExportRequiresExplicitConsent)
+    );
+  }
+
+  #[test]
+  fn resume_blocked_when_projection_out_of_sync() {
+    let mut i = input();
+    i.projection_out_of_sync = true;
+    let d = reduce(
+      SessionState::Interviewing,
+      Command::InterviewResume,
+      &i,
+      "t",
+      &[],
+    );
+    assert_eq!(d.error, Some(ReducerError::ProjectionOutOfSync));
+  }
+
+  #[test]
+  fn gates_run_rejected_when_aborted() {
+    let d = reduce(SessionState::Aborted, Command::GatesRun, &input(), "t", &[]);
+    assert_eq!(d.error, Some(ReducerError::CommandNotAllowedInState));
+  }
+
+  #[test]
+  fn after_event_derives_canonical_state_and_rejects_unknown() {
+    assert_eq!(
+      SessionState::after_event("InterviewStarted"),
+      Some(SessionState::Interviewing)
+    );
+    assert_eq!(
+      SessionState::after_event("SpecCompleted"),
+      Some(SessionState::SpecComplete)
+    );
+    assert_eq!(
+      SessionState::after_event("InterviewAborted"),
+      Some(SessionState::Aborted)
+    );
+    assert_eq!(SessionState::after_event("BogusEvent"), None);
+  }
+}

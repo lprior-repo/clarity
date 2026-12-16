@@ -41,7 +41,9 @@ pub use transcript_store::{
 pub use types::{tables, AnswerRecord, Confidence, ExtractionCache, LatticeCache, ProjectMetadata};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use fjall_event_store::{canonical_sha256, event_key, EventEnvelope, FjallEventStore};
+pub use fjall_event_store::{
+  canonical_sha256, event_key, seal_event, EventEnvelope, FjallEventStore, FjallStoreError,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use redb_transcript_store::RedbTranscriptStore;

@@ -1,7 +1,7 @@
 //! Compile one private, reviewable task from the interview's single EARS scenario.
 use super::{
-  canonical_sha256, complete_answers, failure, json, summary, CliFailure, EventEnvelope, Output,
-  Value,
+  canonical_sha256, complete_answers, failure, json, summary, without_compile_artifacts,
+  CliFailure, EventEnvelope, Output, Value,
 };
 
 const CMD: &str = "beads generate";
@@ -239,8 +239,37 @@ fn hash(value: &Value) -> Result<String, CliFailure> {
 }
 
 pub fn generate(id: &str) -> Output {
-  let events = complete_answers(CMD, id)?;
+  let all = complete_answers(CMD, id)?;
+  // Exclude compile/export artifacts so `bead_evidence` cites exactly the
+  // interview answers (matching the interview-coverage gate) even when
+  // `spec compile` ran first.
+  let events = without_compile_artifacts(&all);
   let mut out = summary(CMD, id, &events)?;
+  // §8A.0: gate `beads generate` through the pure reducer. Bead generation is
+  // itself the artifact-producing step, so artifacts are treated as validated;
+  // the reducer rejects only terminal/degraded states.
+  // Carry the canonical per-gate results into the reducer so §8A.4 readiness
+  // can keep the terminal `SpecComplete` state when `beads generate` runs after
+  // `spec compile`. Without this, the empty default gate set fails readiness and
+  // the trailing `EnhancedBeadsValidated` event regresses the state head.
+  let bead_gates = super::canonical_gate_results(&events);
+  let bead_input = clarity_web::reducer::ValidatedInput {
+    session_id: id.to_string(),
+    artifacts_validated: true,
+    gates: bead_gates,
+    ..clarity_web::reducer::ValidatedInput::default()
+  };
+  let bead_state = super::reducer_gate(
+    &all,
+    &super::ReducerCall {
+      cmd: CMD,
+      id,
+      command: clarity_web::reducer::Command::BeadsGenerate,
+      input: bead_input,
+      artifacts: None,
+    },
+  )?;
+  out.state = Some(bead_state.as_str());
   let invalid = || {
     failure(
       CMD,
@@ -253,6 +282,27 @@ pub fn generate(id: &str) -> Output {
   let s = scenario(&events).ok_or_else(invalid)?;
   let ids: Vec<_> = events.iter().skip(1).map(|e| e.event_id.as_str()).collect();
   let mut bead = payload(&s, &ids).ok_or_else(invalid)?;
+  // §22A.4: full enhanced bead content is redacted before emission. If a raw
+  // secret survives in the emitted bead, emission fails with
+  // RedactionPolicyViolation.
+  let redaction_findings = clarity_web::redaction::redact_value(&mut bead);
+  let redacted_blob = serde_json::to_string(&bead).unwrap_or_default();
+  if redaction_findings.iter().any(|f| redacted_blob.contains(f.value.as_str())) {
+    return Err(failure(
+      CMD,
+      id,
+      5,
+      "RedactionPolicyViolation",
+      "A raw secret survived redaction in the emitted bead content.",
+    ));
+  }
+  let redaction_by_class: std::collections::BTreeMap<u8, usize> =
+    redaction_findings
+      .iter()
+      .fold(std::collections::BTreeMap::new(), |mut acc, f| {
+        *acc.entry(f.class.index()).or_default() += 1;
+        acc
+      });
   let schema = canonical_sha256(SCHEMA);
   let digest = hash(&bead)?;
   let key = canonical_sha256(format!("{id}{TASK}{schema}{digest}").as_bytes());
@@ -266,11 +316,15 @@ pub fn generate(id: &str) -> Output {
     .ok_or_else(invalid)?
     .insert("id".into(), json!(name));
   let content_hash = hash(&json!({"bead":bead,"schema_hash":schema}))?;
+  let redact_str = |t: &str| clarity_web::redaction::redact(t).text;
   out.data = json!({"draft":true,"count":1,"schema_hash":schema,"bead_artifact_ids":[name],
-    "local_bead_id":key,"content_hash":content_hash,"beads":[bead]});
+    "local_bead_id":key,"content_hash":content_hash,"beads":[bead],
+    "redaction":{"policy_version":clarity_web::redaction::REDACTION_POLICY_VERSION,
+      "secrets_redacted":redaction_findings.len(),
+      "by_class":redaction_by_class.into_iter().collect::<std::collections::BTreeMap<_,_>>()}});
   out.human = format!(
     "Private task draft {name}\n{}\n\nProposed change\n{}\n\nAcceptance criteria\n- {}\n- {}\n- {}\n\nReview permissions, scope and estimates before implementation. Use --json for the full task.",
-    s.scope, s.solution, s.invariant, s.event, s.unwanted
+    redact_str(s.scope), redact_str(s.solution), redact_str(s.invariant), redact_str(s.event), redact_str(s.unwanted)
   );
   out.warnings.push(
     "Private draft. Use clarity-plan --output for CUE validation. No external issue created."

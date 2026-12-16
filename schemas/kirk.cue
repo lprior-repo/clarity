@@ -114,6 +114,8 @@ package intent
 	generated_at: string
 	event_log_last_seq: int & >=0
 	event_log_hash: string & =~"^sha256:[a-f0-9]{64}$"
+	ai_provider?: string
+	model?: string
 	reviewer_panel_results: [...{
 		reviewer: "sre" | "architect" | "wardley" | "munger" | "security" | "test"
 		verdict: "Pass" | "Fail"

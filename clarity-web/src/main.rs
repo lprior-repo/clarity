@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
-use clarity_web::storage::{EventEnvelope, FjallEventStore};
+use clarity_web::storage::{canonical_sha256, EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -176,15 +176,37 @@ struct CliFailure {
   error_code: &'static str,
   message: String,
   remediation: Option<&'static str>,
+  // §6A.1 item 6 / §6A.3: errors carry the events supporting the failure (when
+  // applicable) and the warning list, so machine consumers need no human prose.
+  evidence_event_ids: Vec<String>,
+  warnings: Vec<String>,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
   let cli = Cli::parse();
   let json_mode = cli.json;
-  match run_cli(cli) {
-    Ok(output) => print_success(&output, json_mode),
-    Err(failure) => print_failure(&failure, json_mode),
+  let command = command_label(&cli.command);
+  let session_id = session_id_of(&cli.command);
+  // §6A.2 row 130: a SIGINT must leave committed events untouched and exit 130.
+  // The command runs on a blocking thread (interactive stdin is synchronous), so
+  // we race it against the interrupt signal and emit a stable envelope on exit.
+  match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+    Ok(mut interrupts) => tokio::select! {
+      result = tokio::task::spawn_blocking(move || run_cli(cli)) => match result {
+        Ok(Ok(output)) => print_success(&output, json_mode),
+        Ok(Err(failure)) => print_failure(&failure, json_mode),
+        Err(join_error) => print_failure(
+          &serialization_failure(format!("command task failed: {join_error}")),
+          json_mode,
+        ),
+      },
+      _ = interrupts.recv() => print_failure(&interrupted_failure(command, session_id), json_mode),
+    },
+    Err(_) => match run_cli(cli) {
+      Ok(output) => print_success(&output, json_mode),
+      Err(failure) => print_failure(&failure, json_mode),
+    },
   }
 }
 
@@ -195,6 +217,79 @@ fn run_cli(cli: Cli) -> Result<CliOutput, CliFailure> {
     Commands::Spec { command } => run_spec(command),
     Commands::Beads { command } => run_beads(command),
     Commands::Sessions { command } => run_sessions(command),
+  }
+}
+
+/// Stable §6A.3 `command` label for the interrupt envelope, independent of the
+/// move of `Cli` into the blocking task.
+const fn command_label(command: &Commands) -> &'static str {
+  match command {
+    Commands::Interview { command } => match command {
+      InterviewCommand::Start { .. } => "interview start",
+      InterviewCommand::Answer { .. } => "interview answer",
+      InterviewCommand::Revise { .. } => "interview revise",
+      InterviewCommand::Resume { .. } => "interview resume",
+      InterviewCommand::Status { .. } => "interview status",
+      InterviewCommand::Export { .. } => "interview export",
+      InterviewCommand::Abort { .. } => "interview abort",
+    },
+    Commands::Gates { command } => match command {
+      GatesCommand::Run { .. } => "gates run",
+    },
+    Commands::Spec { command } => match command {
+      SpecCommand::Compile { .. } => "spec compile",
+    },
+    Commands::Beads { command } => match command {
+      BeadsCommand::Generate { .. } => "beads generate",
+      BeadsCommand::Emit { .. } => "beads emit",
+    },
+    Commands::Sessions { command } => match command {
+      SessionsCommand::List { .. } => "sessions list",
+    },
+  }
+}
+
+/// Best-effort session id for the interrupt envelope when the command carries one.
+fn session_id_of(command: &Commands) -> Option<String> {
+  match command {
+    Commands::Interview { command } => match command {
+      InterviewCommand::Start { .. } => None,
+      InterviewCommand::Answer { session_id, .. }
+      | InterviewCommand::Revise { session_id, .. }
+      | InterviewCommand::Resume { session_id, .. }
+      | InterviewCommand::Status { session_id, .. }
+      | InterviewCommand::Export { session_id, .. }
+      | InterviewCommand::Abort { session_id, .. } => Some(session_id.clone()),
+    },
+    Commands::Gates { command } => match command {
+      GatesCommand::Run { session_id, .. } => Some(session_id.clone()),
+    },
+    Commands::Spec { command } => match command {
+      SpecCommand::Compile { session_id } => Some(session_id.clone()),
+    },
+    Commands::Beads { command } => match command {
+      BeadsCommand::Generate { session_id, .. } | BeadsCommand::Emit { session_id, .. } => {
+        Some(session_id.clone())
+      }
+    },
+    Commands::Sessions { .. } => None,
+  }
+}
+
+/// §6A.2 row 130: SIGINT exit. Committed events are untouched; the envelope
+/// reports the interrupt so machine consumers see a stable code, not a signal death.
+fn interrupted_failure(command: &'static str, session_id: Option<String>) -> CliFailure {
+  CliFailure {
+    command,
+    session_id,
+    state: None,
+    last_seq: 0,
+    exit_code: 130,
+    error_code: "Interrupted",
+    message: "SIGINT received; exiting with state preserved at the last committed event.".to_string(),
+    remediation: Some("resume the session to continue from the last committed event"),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
   }
 }
 
@@ -235,7 +330,9 @@ fn run_beads(command: BeadsCommand) -> Result<CliOutput, CliFailure> {
     BeadsCommand::Emit { session_id } => Err(foundation_pending(
       "beads emit",
       Some(session_id),
-      "RawExportRequiresExplicitConsent",
+      // §1846: bd emission privacy consent is distinct from raw export consent,
+      // so machine consumers can tell the two failures apart.
+      "BdPrivacyConsentRequired",
       "bd emission requires validated local beads and explicit privacy consent",
       9,
     )),
@@ -249,13 +346,24 @@ fn run_sessions(command: SessionsCommand) -> Result<CliOutput, CliFailure> {
 }
 
 fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
+  const CMD: &str = "interview start";
   let session_id = format!("clarity-{}", Uuid::new_v4());
-  let store = open_store("interview start", None)?;
-  let event = interview_started_event(&session_id, profile);
+  let store = open_store(CMD, None)?;
   store
+    .acquire_session_lock(&session_id, std::process::id())
+    .map_err(|error| write_failure(CMD, &session_id, &error))?;
+  // §8A.2 row 1: interview start appends SessionLockAcquired before InterviewStarted.
+  let lock = lock_event(&session_id, 1, "SessionLockAcquired", CMD);
+  store
+    .append_event_sync_all(&lock)
+    .map_err(|error| write_failure(CMD, &session_id, &error))?;
+  let event = interview_started_event(&session_id, profile, 2);
+  let result = store
     .append_event_sync_all(&event)
-    .map_err(|error| write_failure("interview start", &session_id, &error))?;
-  interview::summary("interview start", &session_id, &[event])
+    .map_err(|error| write_failure(CMD, &session_id, &error));
+  let _ = store.release_session_lock(&session_id);
+  result?;
+  interview::summary(CMD, &session_id, &[event])
 }
 
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {
@@ -265,35 +373,45 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
 }
 
 fn abort_session(session_id: &str) -> Result<CliOutput, CliFailure> {
-  let store = open_store("interview abort", Some(session_id.to_string()))?;
-  let events = interview::load(&store, "interview abort", session_id)?;
+  const CMD: &str = "interview abort";
+  let store = open_store(CMD, Some(session_id.to_string()))?;
+  store
+    .acquire_session_lock(session_id, std::process::id())
+    .map_err(|error| write_failure(CMD, session_id, &error))?;
+  let events = interview::load(&store, CMD, session_id)?;
   let next_seq = interview::next_seq(&events)?;
-  let event = session_event(
-    session_id,
-    next_seq,
-    "InterviewAborted",
-    "interview abort",
-    "Aborted",
-  );
+  let event = session_event(session_id, next_seq, "InterviewAborted", CMD, "Aborted");
   store
     .append_event_sync_all(&event)
-    .map_err(|error| write_failure("interview abort", session_id, &error))?;
+    .map_err(|error| write_failure(CMD, session_id, &error))?;
+  // §8A.2 row abort: append SessionLockReleased after InterviewAborted.
+  let release = lock_event(session_id, next_seq + 1, "SessionLockReleased", CMD);
+  let result = store
+    .append_event_sync_all(&release)
+    .map_err(|error| write_failure(CMD, session_id, &error));
+  let _ = store.release_session_lock(session_id);
+  result?;
   Ok(CliOutput {
-    command: "interview abort",
+    command: CMD,
     session_id: Some(session_id.to_string()),
     state: Some("Aborted"),
-    last_seq: next_seq,
-    data: json!({"session_id": session_id, "state": "Aborted", "last_seq": next_seq}),
+    last_seq: next_seq + 1,
+    data: json!({
+      "session_id": session_id,
+      "state": "Aborted",
+      "last_seq": next_seq + 1,
+      "aborted_at": event.created_at
+    }),
     warnings: Vec::new(),
     human: "Session aborted.".to_string(),
   })
 }
 
-fn interview_started_event(session_id: &str, profile: RustProfile) -> EventEnvelope {
+fn interview_started_event(session_id: &str, profile: RustProfile, seq: u64) -> EventEnvelope {
   EventEnvelope {
     session_id: session_id.to_string(),
-    seq: 1,
-    event_id: Uuid::new_v4().to_string(),
+    seq,
+    event_id: Uuid::now_v7().to_string(),
     event_type: "InterviewStarted".to_string(),
     payload: json!({
       "kind": "session",
@@ -321,7 +439,7 @@ fn session_event(
   EventEnvelope {
     session_id: session_id.to_string(),
     seq,
-    event_id: Uuid::new_v4().to_string(),
+    event_id: Uuid::now_v7().to_string(),
     event_type: event_type.to_string(),
     payload: json!({"kind": "session", "command": command, "destination_state": destination_state}),
     created_at: Utc::now().to_rfc3339(),
@@ -333,17 +451,42 @@ fn session_event(
   }
 }
 
-fn state_after_event(event_type: &str) -> &'static str {
-  match event_type {
-    "NormalQuestioningFrozen" => "NormalQuestioningFrozen",
-    "ReviewerPanelStarted" => "Reviewing",
-    "InterviewExhausted" => "InterviewExhausted",
-    "SpecCompleted" => "SpecComplete",
-    "InterviewAborted" => "Aborted",
-    "RecoveredDegraded" => "RecoveredDegraded",
-    // "InterviewStarted" and unknown event types default to "Interviewing".
-    _ => "Interviewing",
+/// Session lock lifecycle event matching `MASTER_DOC` `events.cue` `#LockPayload`.
+fn lock_event(session_id: &str, seq: u64, event_type: &str, command: &str) -> EventEnvelope {
+  let expires_at = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+  EventEnvelope {
+    session_id: session_id.to_string(),
+    seq,
+    event_id: Uuid::now_v7().to_string(),
+    event_type: event_type.to_string(),
+    payload: json!({
+      "kind": "lock",
+      "owner_token_hash": canonical_sha256(
+        format!("{command}:{session_id}:{}", std::process::id()).as_bytes()
+      ),
+      "expires_at": expires_at,
+      "compare_and_set_result": "accepted"
+    }),
+    created_at: Utc::now().to_rfc3339(),
+    idempotency_key: format!("{event_type}:{session_id}:{seq}"),
+    schema_version: "1.0.0".to_string(),
+    actor: "System".to_string(),
+    prev_event_hash: None,
+    event_hash: None,
   }
+}
+
+/// Derive the session state implied by a head event (`MASTER_DOC` §8 transition
+/// rules). Per `§8A.1` an unknown event type is rejected rather than silently
+/// mapped to a default state, so corrupt heads surface instead of hiding.
+/// Compile/export/lock artifacts occur mid-interview and imply `Interviewing`;
+/// §8A.0 reducer-first: the pure reducer (`clarity_web::reducer`) is the single
+/// source of truth for event-type -> session-state derivation. Unknown event
+/// types are rejected (§8A.1).
+fn state_after_event(event_type: &str) -> Result<&'static str, String> {
+  clarity_web::reducer::SessionState::after_event(event_type)
+    .map(clarity_web::reducer::SessionState::as_str)
+    .ok_or_else(|| event_type.to_string())
 }
 
 fn open_store(
@@ -359,6 +502,8 @@ fn open_store(
     error_code: "FjallCommitFailed",
     message,
     remediation: Some("set CLARITY_FJALL_ROOT or fix local data directory permissions"),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
   })?;
   std::fs::create_dir_all(&db_root).map_err(|error| CliFailure {
     command,
@@ -369,7 +514,19 @@ fn open_store(
     error_code: "FjallCommitFailed",
     message: error.to_string(),
     remediation: Some("fix local data directory permissions"),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
   })?;
+  // MASTER_DOC §22: raw transcripts and the event log are private; keep the
+  // database root owner-only (0700) so sibling accounts cannot read answers.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(
+      &db_root,
+      std::fs::Permissions::from_mode(0o700),
+    );
+  }
   FjallEventStore::open(&db_root).map_err(|error| match error {
     FjallStoreError::DatabaseAlreadyOpen => CliFailure {
       command,
@@ -385,6 +542,8 @@ fn open_store(
       remediation: Some(
         "Wait for the other command to finish, then check interview status before retrying.",
       ),
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),
     },
     other => storage_failure(command, session_id, other.to_string()),
   })
@@ -411,9 +570,74 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
     return CliFailure{command,session_id:Some(id.into()),state:None,last_seq:*previous,exit_code:7,
       error_code:"CommitOutcomeUnknown",
       message:format!("Session {id} may already contain sequence {attempted}. The last confirmed sequence was {previous}."),
-      remediation:Some("Reopen the session with interview status before retrying. Do not repeat a write that already advanced the sequence.")};
+      remediation:Some("Reopen the session with interview status before retrying. Do not repeat a write that already advanced the sequence."),
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),};
   }
-  storage_failure(command, Some(id.into()), error.to_string())
+  match error {
+    FjallStoreError::SequenceConflict { received } => CliFailure {
+      command,
+      session_id: Some(id.into()),
+      state: None,
+      last_seq: received.saturating_sub(1),
+      exit_code: 3,
+      error_code: "StaleQuestion",
+      message: format!(
+        "Session {id} head sequence mismatch: the next write expected to continue after {received}."
+      ),
+      remediation: Some(
+        "Run interview status to see the current prompt, then retry with the correct --expected-seq.",
+      ),
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),
+    },
+    FjallStoreError::IdempotencyKeyCollision { key } => CliFailure {
+      command,
+      session_id: Some(id.into()),
+      state: None,
+      last_seq: 0,
+      exit_code: 7,
+      error_code: "IdempotencyKeyCollision",
+      message: format!(
+        "Idempotency key {key} is already committed for session {id}; this write would duplicate it."
+      ),
+      remediation: Some("The answer was already recorded. Run interview status before retrying."),
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),
+    },
+    FjallStoreError::StorageCorruptionDetected { seq, reason } => CliFailure {
+      command,
+      session_id: Some(id.into()),
+      state: None,
+      last_seq: *seq,
+      exit_code: 7,
+      error_code: "StorageCorruptionDetected",
+      message: format!("Storage corruption at sequence {seq}: {reason}."),
+      remediation: Some(
+        "Inspect the Fjall event log for this session; the tamper-evident hash chain is broken.",
+      ),
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),
+    },
+    FjallStoreError::SessionLockConflict {
+      owner_pid,
+      owner_token_hash,
+    } => CliFailure {
+      command,
+      session_id: Some(id.into()),
+      state: None,
+      last_seq: 0,
+      exit_code: 6,
+      error_code: "SessionLockAlreadyHeld",
+      message: format!(
+        "Session {id} write lock is held by pid {owner_pid} (token {owner_token_hash})."
+      ),
+      remediation: Some("Wait for the other writer to finish, then retry."),
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),
+    },
+    _ => storage_failure(command, Some(id.into()), error.to_string()),
+  }
 }
 
 const fn storage_failure(
@@ -430,6 +654,8 @@ const fn storage_failure(
     error_code: "FjallCommitFailed",
     message,
     remediation: Some("inspect the Fjall database path and retry the command"),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
   }
 }
 
@@ -449,6 +675,8 @@ fn foundation_pending(
     error_code,
     message: message.to_string(),
     remediation: Some("complete the corresponding foundation bead from MASTER_DOC.md"),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
   }
 }
 
@@ -502,9 +730,9 @@ fn failure_envelope(failure: &CliFailure) -> Value {
       "error_code": failure.error_code,
       "message": failure.message,
       "remediation": failure.remediation,
-      "evidence_event_ids": []
+      "evidence_event_ids": failure.evidence_event_ids
     },
-    "warnings": []
+    "warnings": failure.warnings
   })
 }
 
@@ -518,6 +746,8 @@ const fn serialization_failure(message: String) -> CliFailure {
     error_code: "SerializationFailed",
     message,
     remediation: Some("report this bug with the command that produced invalid JSON output"),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
   }
 }
 
@@ -566,5 +796,114 @@ mod tests {
     assert_eq!(envelope["ok"], true);
     assert_eq!(envelope["command"], "interview status");
     assert_eq!(envelope["state"], "Interviewing");
+  }
+
+  /// §6A.3 success envelope: every required top-level field present with the
+  /// correct shape, and no `error` object leaking into a success.
+  #[test]
+  fn success_envelope_carries_all_6a3_fields() {
+    let output = CliOutput {
+      command: "spec compile",
+      session_id: Some("clarity-test".to_string()),
+      state: Some("SpecComplete"),
+      last_seq: 12,
+      data: json!({"kirk": {}}),
+      warnings: vec!["heuristic".to_string()],
+      human: "ok".to_string(),
+    };
+    let env = success_envelope(&output);
+    let obj = env.as_object().expect("envelope is an object");
+    for field in ["ok", "command", "session_id", "state", "last_seq", "data", "warnings"] {
+      assert!(obj.contains_key(field), "success envelope missing `{field}`");
+    }
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["command"], "spec compile");
+    assert_eq!(env["session_id"], "clarity-test");
+    assert_eq!(env["state"], "SpecComplete");
+    assert!(env["last_seq"].is_u64());
+    assert_eq!(env["last_seq"], 12);
+    assert!(env["data"].is_object());
+    assert_eq!(env["warnings"], json!(["heuristic"]));
+    assert!(env.get("error").is_none());
+  }
+
+  /// §6A.3 failure envelope: every required top-level field plus the nested
+  /// `error` object's four required subfields, and no top-level `data`.
+  #[test]
+  fn failure_envelope_carries_all_6a3_fields() {
+    let failure = CliFailure {
+      command: "interview answer",
+      session_id: Some("clarity-test".to_string()),
+      state: Some("Interviewing"),
+      last_seq: 7,
+      exit_code: 3,
+      error_code: "StaleQuestion",
+      message: "Question changed.".to_string(),
+      remediation: Some("Resume the session."),
+      evidence_event_ids: vec!["ev-1".to_string(), "ev-2".to_string()],
+      warnings: vec!["w".to_string()],
+    };
+    let env = failure_envelope(&failure);
+    let obj = env.as_object().expect("envelope is an object");
+    for field in ["ok", "command", "session_id", "state", "last_seq", "error", "warnings"] {
+      assert!(obj.contains_key(field), "failure envelope missing `{field}`");
+    }
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["command"], "interview answer");
+    assert_eq!(env["session_id"], "clarity-test");
+    assert_eq!(env["state"], "Interviewing");
+    assert!(env["last_seq"].is_u64());
+    assert_eq!(env["last_seq"], 7);
+    let err = &env["error"];
+    for field in ["error_code", "message", "remediation", "evidence_event_ids"] {
+      assert!(err[field].is_string() || err[field].is_array() || !err[field].is_null(),
+        "error missing `{field}`");
+    }
+    assert_eq!(err["error_code"], "StaleQuestion");
+    assert_eq!(err["message"], "Question changed.");
+    assert_eq!(err["remediation"], "Resume the session.");
+    assert_eq!(err["evidence_event_ids"], json!(["ev-1", "ev-2"]));
+    assert_eq!(env["warnings"], json!(["w"]));
+    assert!(env.get("data").is_none());
+  }
+
+  /// §6A.2 row 130: a SIGINT failure envelope must carry exit code 130 and the
+  /// stable `Interrupted` code, with the command label and session preserved.
+  #[test]
+  fn interrupt_failure_uses_exit_130_and_stable_code() {
+    let failure = interrupted_failure("interview answer", Some("clarity-test".to_string()));
+    assert_eq!(failure.exit_code, 130);
+    assert_eq!(failure.error_code, "Interrupted");
+    assert_eq!(failure.command, "interview answer");
+    assert_eq!(failure.session_id.as_deref(), Some("clarity-test"));
+    let env = failure_envelope(&failure);
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["error_code"], "Interrupted");
+    assert_eq!(env["session_id"], "clarity-test");
+  }
+
+  /// §6A.3 null contract: `session_id`, `state`, and `remediation` are
+  /// `string|null` — a failure with no session/state/remediation must still emit
+  /// them as explicit JSON null rather than dropping the keys.
+  #[test]
+  fn failure_envelope_preserves_null_fields() {
+    let failure = CliFailure {
+      command: "sessions list",
+      session_id: None,
+      state: None,
+      last_seq: 0,
+      exit_code: 1,
+      error_code: "StorageUnavailable",
+      message: "store offline".to_string(),
+      remediation: None,
+      evidence_event_ids: Vec::new(),
+      warnings: Vec::new(),
+    };
+    let env = failure_envelope(&failure);
+    assert_eq!(env["session_id"], Value::Null);
+    assert_eq!(env["state"], Value::Null);
+    assert_eq!(env["error"]["remediation"], Value::Null);
+    assert_eq!(env["error"]["evidence_event_ids"], json!([]));
+    assert_eq!(env["warnings"], json!([]));
   }
 }

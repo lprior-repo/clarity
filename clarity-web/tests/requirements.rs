@@ -76,8 +76,10 @@ async fn draft(root: &Path) -> Result<Value> {
         "interview",
         "answer",
         sid,
+        // SessionLockAcquired occupies seq 1, so the interview head trails
+        // the loop counter by one.
         "--expected-seq",
-        &seq.to_string(),
+        &(seq + 1).to_string(),
       ],
       answer,
     )

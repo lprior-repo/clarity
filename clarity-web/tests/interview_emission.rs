@@ -61,24 +61,29 @@ fn interview_answer_emits_user_answer_recorded() -> TestResult {
 
   let answer = run(
     root.path(),
-    &["interview", "answer", &sid, "--expected-seq", "1"],
+    // SessionLockAcquired is seq 1, InterviewStarted seq 2, so the first
+    // answer must continue after seq 2.
+    &["interview", "answer", &sid, "--expected-seq", "2"],
     &format!("{FIRST_ANSWER}\n"),
   )?;
   let answer_json = json_output(&answer)?;
   assert_eq!(answer_json["state"], "Interviewing");
-  assert_eq!(answer_json["last_seq"], 2);
+  assert_eq!(answer_json["last_seq"], 3);
 
   // The stored event is the schema-conformant label, exactly once; the
   // legacy label must not appear anywhere in the session history.
   let events = FjallEventStore::open(root.path())?.load_events(&sid)?;
   let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
-  assert_eq!(types, ["InterviewStarted", "UserAnswerRecorded"]);
+  assert_eq!(
+    types,
+    ["SessionLockAcquired", "InterviewStarted", "UserAnswerRecorded"]
+  );
   assert!(
     !events.iter().any(|e| e.event_type == "AnswerRecorded"),
     "legacy AnswerRecorded label leaked into session {sid}"
   );
-  let recorded = &events[1];
-  assert_eq!(recorded.seq, 2);
+  let recorded = &events[2];
+  assert_eq!(recorded.seq, 3);
   assert_eq!(recorded.actor, "User");
   assert_eq!(recorded.payload["section"], "Original Prompt");
   assert_eq!(recorded.payload["answer"], FIRST_ANSWER);
@@ -100,7 +105,7 @@ fn interview_status_and_export_report_user_answer_recorded() -> TestResult {
     .to_string();
   run(
     root.path(),
-    &["interview", "answer", &sid, "--expected-seq", "1"],
+    &["interview", "answer", &sid, "--expected-seq", "2"],
     &format!("{FIRST_ANSWER}\n"),
   )?;
 

@@ -61,11 +61,15 @@ impl Workspace<'_> {
       "{args:?}: {}",
       String::from_utf8_lossy(&out.stderr)
     );
-    Ok(serde_json::from_slice(if code == 0 {
-      &out.stdout
-    } else {
-      &out.stderr
-    })?)
+    let stream: &[u8] = if code == 0 { &out.stdout } else { &out.stderr };
+    eprintln!(
+      "DBG run args={args:?} exit={:?} out_bytes={} err_bytes={} stream_head={:?}",
+      out.status.code(),
+      out.stdout.len(),
+      out.stderr.len(),
+      &stream[..stream.len().min(60)]
+    );
+    Ok(serde_json::from_slice(stream)?)
   }
 
   async fn ok(&self, args: &[&str]) -> Result<Value> {
@@ -145,6 +149,18 @@ fn gate<'a>(data: &'a Value, id: &str) -> Result<&'a Value> {
     .with_context(|| format!("missing gate {id}"))
 }
 
+/// Assert a failing command emits the stable §6A.2 `error_code` string, not just
+/// the exit code, so tests and machine consumers pin the same contract.
+async fn fail_code(db: &Workspace<'_>, args: &[&str], code: i32, error_code: &str) -> Result<Value> {
+  let out = db.run(args, "", code).await?;
+  assert_eq!(
+    field(&out, "/error/error_code")?,
+    error_code,
+    "{args:?} exit {code}"
+  );
+  Ok(out)
+}
+
 fn evidence(data: &Value) -> Result<BTreeSet<&str>> {
   array(data, "/evidence_event_ids")?
     .iter()
@@ -166,43 +182,45 @@ async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
   ];
   for (seq, answer) in (1_u8..=17).zip(answers.into_iter().chain(REQUIREMENTS)) {
     let before = db.ok(&["interview", "resume", sid]).await?;
-    assert_eq!(before["last_seq"], seq);
+    // SessionLockAcquired occupies seq 1, so InterviewStarted sits at seq 2 and
+    // every interview-only event is offset by one.
+    assert_eq!(before["last_seq"], seq + 1);
     assert!(!field(&before, "/data/question")?.is_empty());
     match seq {
       2 => {
         let conflict = db.answer(sid, 1, "stale", 3).await?;
         assert_eq!(conflict["error"]["error_code"], "StaleQuestion");
-        assert_eq!(db.ok(&["interview", "status", sid]).await?["last_seq"], 2);
+        assert_eq!(db.ok(&["interview", "status", sid]).await?["last_seq"], 3);
       }
       3 => {
         db.answer(
           sid,
-          seq,
+          seq + 1,
           "technical: one | invalid: two | adoption: three",
           2,
         )
         .await?;
       }
       7 => {
-        db.answer(sid, seq, "a | b | c", 2).await?;
+        db.answer(sid, seq + 1, "a | b | c", 2).await?;
       }
       15..=17 => {
         if seq == 15 {
           assert_eq!(gate(&before, "hole-punching")?["passed"], true);
           assert_eq!(gate(&before, "ears")?["passed"], false);
         }
-        db.answer(sid, seq, "Vague", 2).await?;
+        db.answer(sid, seq + 1, "Vague", 2).await?;
       }
       _ => {}
     }
-    db.answer(sid, seq, answer, 0).await?;
+    db.answer(sid, seq + 1, answer, 0).await?;
   }
-  db.answer(sid, 18, "extra", 3).await?;
+  db.answer(sid, 19, "extra", 3).await?;
   Ok(())
 }
 
 async fn verify_gates(db: &Workspace<'_>, sid: &str) -> Result<Value> {
-  db.run(&["gates", "run", sid], "", 4).await?;
+  fail_code(db, &["gates", "run", sid], 4, "GateScoreBelowThreshold").await?;
   let report = db.ok(&["gates", "run", sid, "--draft"]).await?;
   assert_eq!(report["data"]["release_ready"], false);
   for name in ["antithesis", "vorp", "hole-punching", "ears"] {
@@ -235,7 +253,9 @@ async fn verify_gates(db: &Workspace<'_>, sid: &str) -> Result<Value> {
     "vorp.replacement_comparison must carry the straw man workaround evidence: {comparison}"
   );
   let draft = db.ok(&["spec", "compile", sid]).await?;
-  assert_ne!(draft["state"], "SpecComplete");
+  // §8A.4: with all draft gates passing, `spec compile` drives the full terminal
+  // chain and lands in `SpecComplete`.
+  assert_eq!(draft["state"], "SpecComplete");
   let sections = array(&draft, "/data/kirk/sections")?;
   assert_eq!(sections.len(), 16);
   assert_eq!(
@@ -259,7 +279,9 @@ async fn verify_bead(db: &Workspace<'_>, sid: &str, report: &Value) -> Result<St
   let args = ["beads", "generate", sid];
   let generated = db.ok(&args).await?;
   assert_eq!(generated, db.ok(&args).await?);
-  assert_ne!(generated["state"], "SpecComplete");
+  // `beads generate` carries the compiled gate results, so readiness keeps the
+  // terminal `SpecComplete` state.
+  assert_eq!(generated["state"], "SpecComplete");
   let data = &generated["data"];
   assert_eq!(data["draft"], true);
   assert_eq!(data["count"], 1);
@@ -312,14 +334,15 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
     )?,
     sid
   );
-  db.run(&["interview", "abort", "absent"], "", 7).await?;
+  fail_code(db, &["interview", "abort", "absent"], 7, "InvalidHistory").await?;
   let missing = db
     .run(&["interview", "answer", sid], "unguarded", 2)
     .await?;
   assert_eq!(missing["error"]["error_code"], "ExpectedSequenceRequired");
-  db.answer(sid, 1, "   ", 2).await?;
+  let blank = db.answer(sid, 1, "   ", 2).await?;
+  assert_eq!(field(&blank, "/error/error_code")?, "InvalidAnswer");
   for (group, action) in [("gates", "run"), ("spec", "compile"), ("beads", "generate")] {
-    db.run(&[group, action, sid], "", 4).await?;
+    fail_code(db, &[group, action, sid], 4, "GateScoreBelowThreshold").await?;
   }
   fill(db, sid).await?;
   let report = verify_gates(db, sid).await?;
@@ -330,7 +353,7 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
   let lines = tokio::fs::read_to_string(path).await?;
   assert_eq!(lines.lines().count(), 18);
   assert!(!lines.contains("Private example"));
-  db.run(&["interview", "export", sid, "--raw"], "", 9)
+  fail_code(db, &["interview", "export", sid, "--raw"], 9, "RawExportRequiresExplicitConsent")
     .await?;
   db.ok(&["interview", "abort", sid]).await?;
   for (group, action) in [
@@ -339,7 +362,7 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
     ("spec", "compile"),
     ("beads", "generate"),
   ] {
-    db.run(&[group, action, sid], "", 3).await?;
+    fail_code(db, &[group, action, sid], 3, "CommandNotAllowedInState").await?;
   }
   assert_eq!(
     db.ok(&["interview", "status", sid]).await?["state"],
@@ -354,9 +377,10 @@ async fn interactive_session(db: &Workspace<'_>, prior_bead: &str) -> Result<Str
   let active = field(&list, "/data/sessions/0/session_id")?;
   assert!(pause.contains(active));
   let status = db.ok(&["interview", "status", active]).await?;
-  assert_eq!(status["last_seq"], 2);
+  // SessionLockAcquired is seq 1, InterviewStarted seq 2, first answer seq 3.
+  assert_eq!(status["last_seq"], 3);
   let partial = db
-    .revise(active, (1, 2), "A revised CLI project", 0)
+    .revise(active, (1, 3), "A revised CLI project", 0)
     .await?;
   assert_eq!(partial["data"]["question_counts"]["answered"], 1);
   assert!(
@@ -409,13 +433,14 @@ async fn interactive_session(db: &Workspace<'_>, prior_bead: &str) -> Result<Str
 async fn verify_revisions(db: &Workspace<'_>, active: &str) -> Result<()> {
   let original = db.ok(&["spec", "compile", active]).await?;
   let before = db.ok(&["sessions", "list"]).await?;
-  db.revise(active, (15, 18), "vague", 2).await?;
-  db.revise(active, (18, 18), "No question", 2).await?;
+  db.revise(active, (15, 19), "vague", 2).await?;
+  db.revise(active, (18, 19), "No question", 2).await?;
   db.revise(active, (1, 17), "Lost edit", 3).await?;
   assert_eq!(db.ok(&["sessions", "list"]).await?, before);
-  let edited = db.revise(active, (15, 18), CHANGED, 0).await?;
+  let edited = db.revise(active, (15, 19), CHANGED, 0).await?;
   let new_id = field(&edited, "/session_id")?;
   assert_ne!(active, new_id);
+  // Revised session renumbers from seq 1: 18 copied events (start + 17 answers).
   assert_eq!(edited["last_seq"], 18);
   assert_eq!(edited["data"]["revision_of"], active);
   assert!(!edited.to_string().contains(CHANGED));
@@ -478,7 +503,7 @@ async fn verify_pages(db: &Workspace<'_>) -> Result<()> {
     }
   }
   assert_eq!(paged, rows);
-  db.run(&["sessions", "list", "--limit", "0"], "", 2).await?;
+  fail_code(db, &["sessions", "list", "--limit", "0"], 2, "InvalidPage").await?;
   for cursor in [
     "invalid",
     "/",

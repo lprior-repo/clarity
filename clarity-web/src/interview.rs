@@ -9,6 +9,7 @@ use bead::validate_requirement;
 use clarity_web::domain::HolePunchingResults;
 use clarity_web::storage::canonical_sha256;
 use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
 
 type Output = Result<CliOutput, CliFailure>;
 const QUESTIONS: [(&str, &str); 17] = [
@@ -86,6 +87,8 @@ fn failure(
     error_code,
     message: message.into(),
     remediation: Some("Check sessions list and interview status before retrying."),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
   }
 }
 
@@ -97,36 +100,35 @@ pub fn load(
   let events = store
     .load_events(id)
     .map_err(|e| storage_failure(cmd, Some(id.into()), e.to_string()))?;
-  let first = events
-    .first()
-    .ok_or_else(|| failure(cmd, id, 7, "SessionNotFound", "Unknown session"))?;
-  if first.event_type != "InterviewStarted"
-    || first
-      .payload
-      .get("profile")
-      .and_then(Value::as_str)
-      .is_none()
+  // §8A.2 row 1: start appends SessionLockAcquired then InterviewStarted, so the
+  // start event may sit at index 0 (legacy) or index 1 (lock event present).
+  let started_pos = events
+    .iter()
+    .position(|event| event.event_type == "InterviewStarted")
+    .ok_or_else(|| failure(cmd, id, 7, "InvalidHistory", "Missing session start"))?;
+  if started_pos > 1 {
+    return Err(failure(cmd, id, 7, "InvalidHistory", "Missing session start"));
+  }
+  if events[started_pos]
+    .payload
+    .get("profile")
+    .and_then(Value::as_str)
+    .is_none()
   {
-    return Err(failure(
-      cmd,
-      id,
-      7,
-      "InvalidHistory",
-      "Missing session start",
-    ));
+    return Err(failure(cmd, id, 7, "InvalidHistory", "Missing session start"));
   }
   for (index, event) in events.iter().enumerate() {
     let expected = u64::try_from(index).ok().and_then(|n| n.checked_add(1));
     if event.session_id != id || Some(event.seq) != expected {
       return Err(failure(cmd, id, 7, "InvalidHistory", "Invalid event order"));
     }
-    if index == 0 {
+    if index <= started_pos {
       continue;
     }
     match event.event_type.as_str() {
       "UserAnswerRecorded"
         if index
-          .checked_sub(1)
+          .checked_sub(started_pos + 1)
           .and_then(|n| QUESTIONS.get(n))
           .is_some_and(|(label, _)| {
             event.payload.get("section").and_then(Value::as_str) == Some(*label)
@@ -136,7 +138,21 @@ pub fn load(
             .get("answer")
             .and_then(Value::as_str)
             .is_some_and(|answer| !answer.trim().is_empty()) => {}
-      "InterviewAborted" if Some(events.len()) == index.checked_add(1) => {
+      "InterviewAborted" => {
+        // The abort appends SessionLockReleased immediately after; anything else
+        // trailing the abort is invalid history.
+        if events
+          .get(index + 1..)
+          .is_some_and(|tail| tail.iter().any(|e| e.event_type != "SessionLockReleased"))
+        {
+          return Err(failure(
+            cmd,
+            id,
+            7,
+            "InvalidHistory",
+            "Invalid event order after abort",
+          ));
+        }
         if !matches!(cmd, "interview status" | "interview export") {
           return Err(failure(
             cmd,
@@ -147,6 +163,7 @@ pub fn load(
           ));
         }
       }
+      artifact if is_loadable_artifact(artifact) => {}
       _ => {
         return Err(failure(
           cmd,
@@ -161,6 +178,55 @@ pub fn load(
   Ok(events)
 }
 
+/// §8A.2 loadable vocabulary: compile/export/lock artifacts and the reducer's
+/// emitted events are all legal mid-interview history (they do not move the
+/// session to a terminal state). Anything else is rejected as corrupt.
+fn is_loadable_artifact(event_type: &str) -> bool {
+  matches!(
+    event_type,
+    "KirkCompiled"
+      | "CueSpecValidated"
+      | "CueSpecCompiled"
+      | "ArtifactCompileRequested"
+      | "SpecCompleted"
+      | "ReviewerPanelStarted"
+      | "RepairQuestionsRequested"
+      | "SessionLockAcquired"
+      | "SessionLockReleased"
+      | "SessionLockRefreshed"
+      | "RawExportRequested"
+      | "RawExportWritten"
+      | "SanitizedExportWritten"
+      | "JsonlProjectionWritten"
+      | "JsonlProjectionFailed"
+      // §8A.2 reducer-emitted vocabulary (spec compile / gates / beads / done).
+      | "PhaseCompleted"
+      | "NormalQuestioningFrozen"
+      | "GatePassed"
+      | "GateFailed"
+      | "GateRecheckRequested"
+      | "SkipAttempted"
+      | "AiCallRequested"
+      | "AiQuestionRecorded"
+      | "AiCallFailed"
+      | "AiExtractionSucceeded"
+      | "ReviewerPassed"
+      | "ReviewerFailed"
+      | "BeadGenerationRequested"
+      | "BdCreateRequested"
+      | "EnhancedBeadsGenerated"
+      | "EnhancedBeadsValidated"
+      | "BdEmitStarted"
+      | "BdEmitCompleted"
+      | "BdEmitPartial"
+      | "BdEmitFailed"
+      | "BdBeadCreated"
+      | "BdBeadSkippedExisting"
+      | "InterviewExhausted"
+      | "RecoveredDegraded"
+  )
+}
+
 pub fn next_seq(events: &[EventEnvelope]) -> Result<u64, CliFailure> {
   events
     .last()
@@ -169,14 +235,39 @@ pub fn next_seq(events: &[EventEnvelope]) -> Result<u64, CliFailure> {
 }
 
 pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output {
+  // The last state-bearing event drives session state: lock acquire/release and
+  // pure compile/export artifacts do not change interview state, so they are
+  // skipped when locating the state head (e.g. `SessionLockReleased` after
+  // `InterviewAborted` must not mask `Aborted`). Derived views (question count,
+  // assessment, gates) still strip compile artifacts so `last_seq` matches what
+  // `revise` validates.
+  let true_head = state_bearing_head(events)
+    .ok_or_else(|| failure(cmd, id, 7, "SessionNotFound", "Missing session"))?;
+  let state = state_after_event(&true_head.event_type).map_err(|event_type| {
+    failure(
+      cmd,
+      id,
+      7,
+      "InvalidHistory",
+      &format!("Unknown head event type {event_type}"),
+    )
+  })?;
+  let events = without_compile_artifacts(events);
   let head = events
     .last()
     .ok_or_else(|| failure(cmd, id, 7, "SessionNotFound", "Missing session"))?;
-  let state = state_after_event(&head.event_type);
   let count = events
     .iter()
     .filter(|e| e.event_type == "UserAnswerRecorded")
     .count();
+  // MASTER_DOC §9 question budget: once the normal question bank is exhausted,
+  // normal questioning freezes (§8 Interviewing -> NormalQuestioningFrozen) and
+  // the reviewer panel takes over on the next `spec compile`.
+  let state = if state == "Interviewing" && count >= QUESTIONS.len() {
+    "NormalQuestioningFrozen"
+  } else {
+    state
+  };
   let profile = events.first().and_then(|e| e.payload.get("profile"));
   let question = QUESTIONS
     .get(count)
@@ -188,6 +279,36 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
     .map(|(name, prompt)| json!({"title":name,"prompt":prompt}))
     .collect();
   let revision_of = events.first().and_then(|e| e.payload.get("revision_of"));
+  // §6A.4 start/resume/status data contract: derive the lock expiry, current lock
+  // state, projection status, artifact inventory, and gate summary from the
+  // committed log so the shared summary satisfies every command's matrix row.
+  let gates = draft_gates(&events);
+  let lock_expires_at = events
+    .iter()
+    .rev()
+    .find(|e| e.event_type == "SessionLockAcquired")
+    .and_then(|e| e.payload.get("expires_at"))
+    .cloned();
+  let lock_held = events
+    .iter()
+    .rev()
+    .find(|e| matches!(e.event_type.as_str(), "SessionLockAcquired" | "SessionLockReleased"))
+    .is_some_and(|e| e.event_type == "SessionLockAcquired");
+  let lock = json!({"held":lock_held,"expires_at":lock_expires_at});
+  let projection_status = events
+    .iter()
+    .rev()
+    .find(|e| e.event_type == "JsonlProjectionWritten")
+    .map_or_else(
+      || json!({"status":"pending"}),
+      |e| json!({"status":"written","last_seq":e.seq,"written_at":e.created_at}),
+    );
+  let artifacts = artifact_inventory(&events);
+  let gate_summary = json!({
+    "total":gates.len(),
+    "passed":gates.iter().filter(|g| g.passed).count(),
+    "failed":gates.iter().filter(|g| !g.passed).count(),
+  });
   let action = match (state, question) {
     ("Aborted", _) => "Session aborted.".to_string(),
     (_, Some(q)) => format!(
@@ -203,13 +324,17 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
     last_seq: head.seq,
     data: json!({
       "revision_of":revision_of,"answered_questions":answered,
-      "assessment":Assessment::from_events(events),"gates":draft_gates(events),
+      "assessment":Assessment::from_events(&events),"gates":&gates,
+      "gate_summary":gate_summary,"lock_expires_at":lock_expires_at,"lock":lock,
+      "artifacts":artifacts,"projection_status":projection_status,
       "release_ready":false,"session_id":id,"profile":profile,"state":state,
       "question":question,"next_action":action,"last_seq":head.seq,
       "event_count":events.len(),"storage":"fjall",
       "question_counts":{"answered":count,"total":QUESTIONS.len()}
     }),
-    warnings: Vec::new(),
+    warnings: vec![
+      "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).".to_string(),
+    ],
     human: format!(
       "{id}  {state}  {count}/{} answered\n{action}",
       QUESTIONS.len()
@@ -217,23 +342,70 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   })
 }
 
-fn read_answer(cmd: &'static str, id: &str) -> Result<String, CliFailure> {
+fn read_answer(cmd: &'static str, id: &str, state: &'static str) -> Result<String, CliFailure> {
+  // MASTER_DOC §6A.5: max single answer is 64 KiB after UTF-8 decoding; EOF
+  // before an answer yields StdinClosed (exit 3) with no partial answer; bad
+  // UTF-8 yields InputEncodingInvalid (exit 2). Every failure carries the
+  // session state so the §6A.3 error envelope can report it.
+  const MAX_ANSWER_BYTES: usize = 64 * 1024;
+  let with_state = |mut f: CliFailure| {
+    f.state = Some(state);
+    f
+  };
   let mut text = String::new();
-  std::io::stdin()
+  let bytes_read = std::io::stdin()
     .lock()
-    .take(8193)
+    .take((MAX_ANSWER_BYTES + 1) as u64)
     .read_line(&mut text)
-    .map_err(|e| failure(cmd, id, 2, "InvalidAnswer", &e.to_string()))?;
-  if text.len() > 8192 || text.trim().is_empty() || text.trim().chars().any(char::is_control) {
-    return Err(failure(
+    .map_err(|e| with_state(failure(cmd, id, 2, "InputEncodingInvalid", &e.to_string())))?;
+  if bytes_read == 0 {
+    return Err(with_state(failure(
+      cmd,
+      id,
+      3,
+      "StdinClosed",
+      "stdin reached EOF before an answer was provided; no partial answer was recorded",
+    )));
+  }
+  if text.len() > MAX_ANSWER_BYTES {
+    return Err(with_state(failure(
+      cmd,
+      id,
+      2,
+      "InputTooLarge",
+      &format!("Answer exceeds {MAX_ANSWER_BYTES} bytes after UTF-8 decoding"),
+    )));
+  }
+  if text.trim().is_empty() || text.trim().chars().any(char::is_control) {
+    return Err(with_state(failure(
       cmd,
       id,
       2,
       "InvalidAnswer",
-      "Enter one nonempty line of at most 8192 bytes including newline",
-    ));
+      "Enter one nonempty line without control characters",
+    )));
   }
   Ok(text.trim().to_owned())
+}
+
+/// Derive a best-effort current state from the committed log for stdin failures
+/// that need to report `state` before the full reducer state machine runs.
+fn derive_state(events: &[EventEnvelope]) -> &'static str {
+  if events.iter().any(|e| e.event_type == "InterviewAborted") {
+    return "Aborted";
+  }
+  if events.iter().any(|e| e.event_type == "SpecCompleted") {
+    return "SpecComplete";
+  }
+  let count = events
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded")
+    .count();
+  if count >= QUESTIONS.len() {
+    "NormalQuestioningFrozen"
+  } else {
+    "Interviewing"
+  }
 }
 
 fn validate_answer(
@@ -260,9 +432,12 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
       "Pass --expected-seq with the last_seq of the prompt you answered.",
     )
   })?;
-  let text = read_answer(CMD, id)?;
+  // §6A.5: load the session before reading stdin so StdinClosed and the other
+  // stdin failures can carry the session's current state.
   let store = open_store(CMD, Some(id.into()))?;
   let mut events = load(&store, CMD, id)?;
+  let state = derive_state(&events);
+  let text = read_answer(CMD, id, state)?;
   if events.last().is_none_or(|e| e.seq != expected_seq) {
     return Err(failure(
       CMD,
@@ -272,7 +447,12 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
       "Question changed. Resume the session to see the current prompt.",
     ));
   }
-  let index = events.len().saturating_sub(1);
+  // Question position = number of answers already recorded, independent of any
+  // leading lock/start events that do not consume a question slot.
+  let index = events
+    .iter()
+    .filter(|event| event.event_type == "UserAnswerRecorded")
+    .count();
   let (section, _) = QUESTIONS.get(index).ok_or_else(|| {
     failure(
       CMD,
@@ -291,7 +471,19 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     "Interviewing",
   );
   event.actor = "User".into();
-  event.payload = json!({"section":section,"answer":text.trim()});
+  // MASTER_DOC §19A.3: answer events carry question_id, question_kind,
+  // normalized_answer_hash and supported gate IDs. The legacy `section` and
+  // `answer` fields stay so draft gates and compile can read them.
+  let normalized = text.trim().to_lowercase();
+  event.payload = json!({
+    "kind": "answer",
+    "question_id": question_slug(index),
+    "question_kind": "normal",
+    "normalized_answer_hash": canonical_sha256(normalized.as_bytes()),
+    "supported_gate_ids": supported_gates(index),
+    "section": section,
+    "answer": text.trim(),
+  });
   store
     .append_event_sync_all(&event)
     .map_err(|e| super::write_failure(CMD, id, &e))?;
@@ -302,9 +494,14 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
 /// Copy the answered prefix into a separate session. The source remains replayable.
 pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
   const CMD: &str = "interview revise";
-  let text = read_answer(CMD, id)?;
+  // §6A.5: load the source session before reading stdin so stdin failures carry state.
   let store = open_store(CMD, Some(id.into()))?;
-  let source = load(&store, CMD, id)?;
+  // Revise copies the interview prefix only: compile/export artifacts appended
+  // by an earlier `spec compile` must not shift the stale-sequence head or
+  // leak into the revised session.
+  let source = without_compile_artifacts(&load(&store, CMD, id)?);
+  let state = derive_state(&source);
+  let text = read_answer(CMD, id, state)?;
   if source.last().is_none_or(|head| head.seq != expected_seq) {
     return Err(failure(
       CMD,
@@ -331,14 +528,17 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
   let events: Vec<_> = source
     .iter()
     .enumerate()
-    .map(|(position, original)| {
-      let mut event = session_event(
-        &new_id,
-        original.seq,
-        &original.event_type,
-        CMD,
-        "Interviewing",
-      );
+      .map(|(position, original)| {
+        // The revised session is fresh: renumber contiguously from 1 so the
+        // store's "first event must be seq 1" head check passes, independent of
+        // the source session's lock/start offset.
+        let mut event = session_event(
+          &new_id,
+          position as u64 + 1,
+          &original.event_type,
+          CMD,
+          "Interviewing",
+        );
       event.actor.clone_from(&original.actor);
       event.payload = if position == 0 {
         json!({
@@ -394,14 +594,15 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
       storage_failure(CMD, None, e.to_string())
     }
   })?;
-  let rows:Vec<_>=heads.iter().map(|e|json!({"session_id":e.session_id,"state":state_after_event(&e.event_type),"last_seq":e.seq,"updated_at":e.created_at})).collect();
+  // Bulk view must not fail on a single corrupt head; surface it as "Unknown".
+  let rows:Vec<_>=heads.iter().map(|e|json!({"session_id":e.session_id,"state":state_after_event(&e.event_type).unwrap_or("Unknown"),"last_seq":e.seq,"updated_at":e.created_at})).collect();
   let mut human = heads
     .iter()
     .map(|e| {
       format!(
         "{}  {}  {}",
         e.session_id,
-        state_after_event(&e.event_type),
+        state_after_event(&e.event_type).unwrap_or("Unknown"),
         e.created_at
       )
     })
@@ -438,17 +639,73 @@ pub fn export(id: &str, raw: bool) -> Output {
     ));
   }
   let store = open_store(CMD, Some(id.into()))?;
-  let events = load(&store, CMD, id)?;
-  let mut out = summary(CMD, id, &events)?;
+  let all = load(&store, CMD, id)?;
+  // The sanitized export carries the interview itself: drop compile/export
+  // artifacts so the line count equals the recorded interview events.
+  let events = without_compile_artifacts(&all);
+  let mut out = summary(CMD, id, &all)?;
   let root = super::default_db_root().map_err(|e| storage_failure(CMD, Some(id.into()), e))?;
   let path = root.join(format!("clarity-export-{}.jsonl", Uuid::new_v4()));
+  let temp = root.join(format!("clarity-export-{}.jsonl.tmp", Uuid::new_v4()));
   let write = || -> std::io::Result<()> {
-    let mut file = std::fs::File::create_new(&path)?;
+    let mut file = std::fs::File::create_new(&temp)?;
     events.iter().try_for_each(|e|writeln!(file,"{}",json!({"session_id":e.session_id,"seq":e.seq,"event_id":e.event_id,"event_type":e.event_type,"created_at":e.created_at})))?;
     file.sync_all()
   };
   write().map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
-  out.data = json!({"export_path":path,"source_seq":out.last_seq,"raw":false,"redaction_summary":{"payloads_removed":events.len()}});
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+      .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
+  }
+  std::fs::rename(&temp, &path)
+    .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
+  store
+    .acquire_session_lock(id, std::process::id())
+    .map_err(|e| super::write_failure(CMD, id, &e))?;
+  // §8A.2: sanitized export appends the SanitizedExportWritten terminal event;
+  // RawExportRequested is reserved for raw export. Both map to #ProjectionPayload.
+  let export_event = session_event(id, next_seq(&all)?, "SanitizedExportWritten", CMD, "Exporting");
+  let export_prefix_hash = canonical_sha256(
+    &serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?,
+  );
+  // §22A.3: sanitized exports run the redaction policy. Payloads are dropped, but
+  // the policy version and any secrets present in the dropped text are reported.
+  let export_redaction = {
+    let mut total = 0usize;
+    let mut by_class: std::collections::BTreeMap<u8, usize> =
+      std::collections::BTreeMap::default();
+    for e in &events {
+      let blob = serde_json::to_string(&e.payload).unwrap_or_default();
+      for f in clarity_web::redaction::scan(&blob) {
+        total += 1;
+        *by_class.entry(f.class.index()).or_default() += 1;
+      }
+    }
+    json!({
+      "policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+      "secrets_redacted": total,
+      "by_class": by_class,
+      "payloads_removed": events.len()
+    })
+  };
+  let export_event = EventEnvelope {
+    payload: json!({
+      "kind": "projection",
+      "destination_path_hash": canonical_sha256(path.to_string_lossy().as_bytes()),
+      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+      "source_seq": out.last_seq,
+      "source_event_prefix_hash": export_prefix_hash,
+      "mode": "sanitized"
+    }),
+    ..export_event
+  };
+  store
+    .append_event_sync_all(&export_event)
+    .map_err(|e| super::write_failure(CMD, id, &e))?;
+  let _ = store.release_session_lock(id);
+  out.data = json!({"export_path":path,"source_seq":out.last_seq,"raw":false,"redaction_summary":export_redaction});
   out.human = format!(
     "Saved {} events without payloads to {}",
     events.len(),
@@ -460,7 +717,11 @@ pub fn export(id: &str, raw: bool) -> Output {
 fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, CliFailure> {
   let store = open_store(cmd, Some(id.into()))?;
   let events = load(&store, cmd, id)?;
-  if events.len() <= QUESTIONS.len() {
+  let answered = events
+    .iter()
+    .filter(|event| event.event_type == "UserAnswerRecorded")
+    .count();
+  if answered < QUESTIONS.len() {
     return Err(failure(
       cmd,
       id,
@@ -473,7 +734,7 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
     !gate.passed
       && matches!(
         gate.gate_id,
-        "interview-coverage" | "hole-punching" | "ears"
+        "interview-coverage" | "hole-punching" | "straw-man" | "ears"
       )
   }) {
     return Err(failure(
@@ -492,6 +753,94 @@ struct DraftGate<'a> {
   gate_id: &'static str,
   passed: bool,
   evidence_event_ids: Vec<&'a str>,
+}
+
+/// Interview-core event types that define the session's answers. Every other
+/// event — gates, reviewer panel, compile artifacts, beads, export and lock
+/// lifecycle — is bookkeeping appended by derived commands (`gates run`,
+/// `spec compile`, `beads generate`, `export`) and is excluded from derived
+/// outputs so repeated runs stay idempotent and mutually consistent.
+fn is_interview_core(event_type: &str) -> bool {
+  matches!(
+    event_type,
+    "InterviewStarted" | "UserAnswerRecorded" | "InterviewAborted"
+  )
+}
+
+/// Event types appended by derived commands that must not leak into derived
+/// views. Everything that is not interview-core is bookkeeping.
+fn is_compile_artifact(event_type: &str) -> bool {
+  !is_interview_core(event_type)
+}
+
+/// Drop compile/export artifact events so every derived view (gates, compile,
+/// beads, export) reports the same interview-only event log and the same
+/// `last_seq`, keeping repeated runs idempotent and mutually consistent.
+fn without_compile_artifacts(all: &[EventEnvelope]) -> Vec<EventEnvelope> {
+  all
+    .iter()
+    .filter(|event| !is_compile_artifact(&event.event_type))
+    .cloned()
+    .collect()
+}
+
+/// Locate the last event that actually carries interview state, walking backwards
+/// past lock lifecycle events and pure compile/export artifacts (which
+/// `state_after_event` maps to the generic `Interviewing`). This keeps a trailing
+/// `SessionLockReleased` after `InterviewAborted` from masking the terminal state.
+fn state_bearing_head(events: &[EventEnvelope]) -> Option<&EventEnvelope> {
+  events.iter().rev().find(|event| {
+    !matches!(
+      event.event_type.as_str(),
+      "SessionLockAcquired"
+        | "SessionLockRefreshed"
+        | "SessionLockReleased"
+        | "KirkCompiled"
+        | "CueSpecCompiled"
+        | "CueSpecValidated"
+        | "ArtifactCompileRequested"
+        | "BeadsGenerated"
+        | "GatePassed"
+        | "GateFailed"
+        | "RawExportRequested"
+        | "RawExportWritten"
+        | "SanitizedExportWritten"
+        | "JsonlProjectionWritten"
+        | "JsonlProjectionFailed"
+    )
+  })
+}
+
+/// Stable question id for §19A.3 answer payloads: slug of the section title.
+fn question_slug(index: usize) -> String {
+  QUESTIONS
+    .get(index)
+    .map_or("", |(title, _)| *title)
+    .chars()
+    .map(|c| {
+      if c.is_ascii_alphanumeric() {
+        c.to_ascii_lowercase()
+      } else {
+        '-'
+      }
+    })
+    .collect::<String>()
+    .trim_matches('-')
+    .to_string()
+}
+
+/// Gates a given question index feeds, matching `draft_gates` evidence ranges.
+fn supported_gates(index: usize) -> Vec<String> {
+  let mut gates = vec!["interview-coverage".to_string()];
+  match index {
+    2 => gates.push("antithesis".to_string()),
+    4 => gates.push("straw-man".to_string()),
+    6 => gates.push("vorp".to_string()),
+    11..=13 => gates.push("hole-punching".to_string()),
+    14..=16 => gates.push("ears".to_string()),
+    _ => {}
+  }
+  gates
 }
 
 fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
@@ -518,6 +867,10 @@ fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
     edge_case_hole: answer(12).map(str::to_owned),
     motivation_dropoff: answer(13).map(str::to_owned),
   };
+  // `answers` is filtered to `UserAnswerRecorded` only, so `answer(i)` is the
+  // answer to question `i` directly. Validate each requirement with its own
+  // pattern (14 EARS "The ... shall", 15 event "When ..., ... shall", 16 unwanted
+  // "If ..., ... shall not"), matching `validate_answer`'s index>=14 check.
   let ears = (14..=16).all(|i| answer(i).is_some_and(|s| validate_requirement(i, s).is_ok()));
   let mut gates = vec![
     DraftGate {
@@ -529,6 +882,11 @@ fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
       gate_id: "hole-punching",
       passed: holes.is_complete(),
       evidence_event_ids: evidence(11, 3),
+    },
+    DraftGate {
+      gate_id: "straw-man",
+      passed: answer(4).is_some_and(|s| !s.trim().is_empty()),
+      evidence_event_ids: evidence(4, 1),
     },
     DraftGate {
       gate_id: "ears",
@@ -551,13 +909,71 @@ fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
       evidence_event_ids: evidence(6, 1),
     });
   }
+  // §26.8: the KIRK16 gate passes when the interview produced the full answer
+  // set (14 zipped sections + EARS + metadata = 16 KIRK16 sections). Shared by
+  // `spec compile` and `gates run` so both sides of the readiness comparison
+  // carry the same gate.
+  gates.push(DraftGate {
+    gate_id: "kirk16",
+    passed: answers.len() == QUESTIONS.len(),
+    evidence_event_ids: evidence(0, QUESTIONS.len()),
+  });
   gates
+}
+
+/// Map the draft gate results onto the six canonical §26.2–7 gate ids and ensure
+/// every required gate is present — `interview-coverage` is the draft name for
+/// `required-fields`, and `antithesis`/`vorp` fail explicitly when no score was
+/// parsed — so the reducer's readiness consumes complete per-gate evidence rather
+/// than a single aggregate boolean.
+fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer::GateResult> {
+  let draft = draft_gates(events);
+  clarity_web::reducer::REQUIRED_GATES
+    .iter()
+    .map(|gid| {
+      // `required-fields` and `kirk16` are both satisfied by a complete answer
+      // set (14 zipped sections + EARS + metadata = 16), so they resolve against
+      // the interview-coverage draft gate.
+      let draft_id = if *gid == "required-fields" || *gid == "kirk16" {
+        "interview-coverage"
+      } else {
+        gid
+      };
+      let found = draft.iter().find(|g| g.gate_id == draft_id);
+      clarity_web::reducer::GateResult {
+        gate_id: (*gid).to_string(),
+        passed: found.is_some_and(|g| g.passed),
+        evidence_event_ids: found
+          .map(|g| g.evidence_event_ids.iter().map(|s| (*s).to_string()).collect())
+          .unwrap_or_default(),
+      }
+    })
+    .collect()
 }
 
 pub fn gates(id: &str, draft: bool) -> Output {
   const CMD: &str = "gates run";
-  let events = complete_answers(CMD, id)?;
+  let all = complete_answers(CMD, id)?;
+  let events = without_compile_artifacts(&all);
   let mut out = summary(CMD, id, &events)?;
+  // §8A.0: gate `gates run` through the pure reducer (rejected only from a
+  // terminal/degraded state); the reducer owns state derivation.
+  let gates_input = clarity_web::reducer::ValidatedInput {
+    session_id: id.to_string(),
+    gates: canonical_gate_results(&events),
+    ..clarity_web::reducer::ValidatedInput::default()
+  };
+    let gates_state = reducer_gate(
+      &all,
+      &ReducerCall {
+        cmd: CMD,
+        id,
+        command: clarity_web::reducer::Command::GatesRun,
+        input: gates_input,
+        artifacts: None,
+      },
+    )?;
+  out.state = Some(gates_state.as_str());
   if !draft {
     let mut pending = failure(
       CMD,
@@ -586,9 +1002,258 @@ pub fn gates(id: &str, draft: bool) -> Output {
   Ok(out)
 }
 
+/// Derive the current session state from the committed prefix via the reducer's
+/// canonical event-type derivation (§8A.0 reducer-first).
+fn reducer_current_state(events: &[EventEnvelope]) -> clarity_web::reducer::SessionState {
+  state_bearing_head(events)
+    .and_then(|e| clarity_web::reducer::SessionState::after_event(&e.event_type))
+    .unwrap_or(clarity_web::reducer::SessionState::New)
+}
+
+/// Bundled arguments for one reducer gate invocation: the command routing and
+/// validated input, plus the compile artifacts (when present) used to enrich
+/// the reducer's decision events.
+struct ReducerCall<'a> {
+  cmd: &'static str,
+  id: &'a str,
+  command: clarity_web::reducer::Command,
+  input: clarity_web::reducer::ValidatedInput,
+  artifacts: Option<CompiledArtifacts<'a>>,
+}
+
+/// Run the pure reducer (§8A.0) for a command against the committed prefix and
+/// return the resulting state, or the named rejection as a `CliFailure`. The
+/// shell executes effects afterwards; the reducer owns the state transition.
+fn compile_reducer_gate(
+  cmd: &'static str,
+  id: &str,
+  all: &[EventEnvelope],
+  out: &mut CliOutput,
+  artifacts: &CompiledArtifacts<'_>,
+) -> Result<clarity_web::reducer::SessionState, CliFailure> {
+  let events = without_compile_artifacts(all);
+  let gate_results = canonical_gate_results(&events);
+  // Derive the entry state from the FULL committed log (§8A.1/§8A.2): a session
+  // already at a terminal state must not re-run `/done` and re-fabricate a second
+  // terminal chain. `spec compile` from SpecComplete is the idempotent re-compile
+  // path.
+  let current = reducer_current_state(all);
+  let input = clarity_web::reducer::ValidatedInput {
+    session_id: id.to_string(),
+    artifacts_validated: artifacts.validated,
+    kirk_section_count: artifacts.kirk_sections,
+    gates: gate_results,
+    repair_budget_remaining: 30,
+    ..clarity_web::reducer::ValidatedInput::default()
+  };
+  // From `Interviewing` the reducer's `/done` transition freezes normal
+  // questioning and opens the reviewer panel; otherwise compile proceeds from
+  // the current state.
+  let command = if matches!(current, clarity_web::reducer::SessionState::Interviewing) {
+    clarity_web::reducer::Command::Done
+  } else {
+    clarity_web::reducer::Command::SpecCompile
+  };
+  let call = ReducerCall {
+    cmd,
+    id,
+    command,
+    input,
+    artifacts: Some(*artifacts),
+  };
+  let result_state = reducer_gate(all, &call)?;
+  out.state = Some(result_state.as_str());
+  if let Some(data) = out.data.as_object_mut() {
+    data.insert("state".into(), json!(result_state.as_str()));
+  }
+  Ok(result_state)
+}
+
+fn reducer_gate(
+  full: &[EventEnvelope],
+  call: &ReducerCall<'_>,
+) -> Result<clarity_web::reducer::SessionState, CliFailure> {
+  // State derivation and the reducer prefix both use the full contiguous
+  // committed log so the §8A.1 contiguity check and state head stay consistent.
+  // The entry state is derived from the FULL log so terminal states (SpecComplete,
+  // InterviewExhausted) are seen and re-running a compile does not re-fabricate a
+  // second terminal chain (§8A.2).
+  let current = reducer_current_state(full);
+  let now = chrono::Utc::now().to_rfc3339();
+  let decision = clarity_web::reducer::reduce(current, call.command, &call.input, &now, full);
+  if !decision.accepted {
+    let err = decision
+      .error
+      .unwrap_or(clarity_web::reducer::ReducerError::CommandNotAllowedInState);
+    // §6A.2: map the reducer rejection to its stable exit code (not a blanket 3)
+    // and surface the known state per §6A.1.
+    let mut failure = failure(
+      call.cmd,
+      call.id,
+      err.exit_code(),
+      err.as_str(),
+      &format!(
+        "{} rejected in state {}",
+        call.command.as_str(),
+        current.as_str()
+      ),
+    );
+    failure.state = Some(current.as_str());
+    // §6A.1 item 6: surface the events supporting the rejection (the recent
+    // committed tail that established the current state) as evidence.
+    failure.evidence_event_ids = full
+      .iter()
+      .rev()
+      .take(3)
+      .map(|e| e.event_id.clone())
+      .collect();
+    return Err(failure);
+  }
+  // §8A.0: append the reducer's decision events so the committed log reflects the
+  // reducer's transitions, re-sequenced after the committed prefix and enriched
+  // with artifact hashes where applicable.
+  let seq_base = next_seq(full)?;
+  let store = open_store(call.cmd, Some(call.id.into()))?;
+  store
+    .acquire_session_lock(call.id, std::process::id())
+    .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+  // Compile commands open the reviewer panel and request repair on a hard gate
+  // failure. The reducer emits ReviewerPanelStarted itself only on the `/done`
+  // not-yet-reviewed path; otherwise the shell appends it with full gate results.
+  let reducer_emitted_review = decision
+    .post_effect_events
+    .iter()
+    .any(|e| e.event_type == "ReviewerPanelStarted");
+  let mut seq = seq_base;
+  for ev in decision.pre_effect_events.into_iter().chain(decision.post_effect_events) {
+    let mut enriched = enrich_reducer_event(call.id, ev, call.artifacts.as_ref());
+    enriched.seq = seq;
+    // Re-derive the idempotency key from the committed seq so it always matches
+    // the position the event actually lands at. `build_event` can capture a stale
+    // `seq` (e.g. `SpecCompleted` built before the counter advances), which would
+    // otherwise collide with the previous event's key.
+    enriched.idempotency_key = format!("{}:{}:{seq}", call.command.as_str(), call.id);
+    store
+      .append_event_sync_all(&enriched)
+      .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+    seq += 1;
+  }
+  // Only open the reviewer panel when the reducer genuinely landed in
+  // `Reviewing`. If §8A.4 readiness already reached `SpecComplete`, appending
+  // `ReviewerPanelStarted` would overwrite the terminal state head with
+  // `Reviewing` (after_event maps it back), masking the completed spec.
+  if matches!(
+    call.command,
+    clarity_web::reducer::Command::SpecCompile | clarity_web::reducer::Command::Done
+  ) && !reducer_emitted_review
+    && matches!(
+      decision.result_state,
+      clarity_web::reducer::SessionState::Reviewing
+    )
+  {
+    if let Some(art) = call.artifacts {
+      let mut review = session_event(call.id, seq, "ReviewerPanelStarted", call.cmd, current.as_str());
+      review.payload = json!({
+        "kind": "review",
+        "panel_size": 6,
+        "gate_results": art.gates.iter().map(|g| json!({"gate": g.gate_id, "passed": g.passed})).collect::<Vec<_>>()
+      });
+      store
+        .append_event_sync_all(&review)
+        .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+      if art.gates.iter().any(|g| !g.passed) {
+        seq += 1;
+        let mut repair = session_event(call.id, seq, "RepairQuestionsRequested", call.cmd, current.as_str());
+        repair.payload = json!({
+          "kind": "review",
+          "repair_budget": 30,
+          "failed_gates": art.gates.iter().filter(|g| !g.passed).map(|g| g.gate_id).collect::<Vec<_>>()
+        });
+        store
+          .append_event_sync_all(&repair)
+          .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+      }
+    }
+  }
+  let _ = store.release_session_lock(call.id);
+  // §6A.2 exit 12: a terminal InterviewExhausted state is a hard failure, not a
+  // success. The decision events are already committed, so the state is preserved
+  // at the last committed event per §6A.5.
+  if matches!(
+    decision.result_state,
+    clarity_web::reducer::SessionState::InterviewExhausted
+  ) {
+    let mut exhausted = failure(
+      call.cmd,
+      call.id,
+      12,
+      "InterviewExhausted",
+      "Interview exhausted: the repair budget is depleted and the session reached the terminal InterviewExhausted state",
+    );
+    exhausted.state = Some(decision.result_state.as_str());
+    exhausted.last_seq = seq.saturating_sub(1);
+    return Err(exhausted);
+  }
+  Ok(decision.result_state)
+}
+
+/// Enrich a reducer-emitted event with the artifact hashes the compile step
+/// computes, so committed artifact events carry schema/payload/prefix hashes.
+fn enrich_reducer_event(
+  id: &str,
+  mut ev: EventEnvelope,
+  artifacts: Option<&CompiledArtifacts<'_>>,
+) -> EventEnvelope {
+  let Some(art) = artifacts else { return ev };
+  let payload = match ev.event_type.as_str() {
+    "KirkCompiled" => {
+      let bytes = serde_json::to_vec(art.kirk).unwrap_or_default();
+      json!({
+        "kind": "artifact", "artifact_kind": "kirk16",
+        "artifact_id": format!("{id}-kirk"),
+        "schema_hash": canonical_sha256(include_bytes!("../../schemas/kirk.cue")),
+        "payload_hash": canonical_sha256(&bytes),
+        "source_event_prefix_hash": art.hash,
+        "validated": art.validated,
+        "section_count": art.kirk_sections
+      })
+    }
+    "CueSpecCompiled" => {
+      let bytes = serde_json::to_vec(art.spec).unwrap_or_default();
+      json!({
+        "kind": "artifact", "artifact_kind": "cue-spec",
+        "artifact_id": format!("{id}-cue-spec"),
+        "schema_hash": canonical_sha256(include_bytes!("../../schemas/clarity-spec.cue")),
+        "payload_hash": canonical_sha256(&bytes),
+        "source_event_prefix_hash": art.hash, "validated": true
+      })
+    }
+    "CueSpecValidated" => {
+      let bytes = serde_json::to_vec(art.spec).unwrap_or_default();
+      json!({
+        "kind": "artifact", "artifact_kind": "cue-spec",
+        "artifact_id": format!("{id}-cue-spec-validated"),
+        "schema_hash": canonical_sha256(include_bytes!("../../schemas/clarity-spec.cue")),
+        "payload_hash": canonical_sha256(&bytes),
+        "source_event_prefix_hash": art.hash, "validated": true
+      })
+    }
+    _ => return ev,
+  };
+  ev.payload = payload;
+  ev
+}
+
 pub fn compile(id: &str) -> Output {
   const CMD: &str = "spec compile";
-  let events = complete_answers(CMD, id)?;
+  let all = complete_answers(CMD, id)?;
+  verify_schema_manifest(CMD, id)?;
+  // Compile output must be idempotent across repeated runs: drop the
+  // compile/export artifact events a prior run appended so `last`, the event
+  // log hash, the section zip and the draft gates stay stable. The full log
+  // still seeds `persist_compile_artifacts` so each run appends at a fresh
+  // sequence (avoiding an idempotency-key collision on the same seq).
+  let events = without_compile_artifacts(&all);
   let mut out = summary(CMD, id, &events)?;
   let last = events
     .last()
@@ -611,16 +1276,7 @@ pub fn compile(id: &str) -> Output {
     })
     .collect();
   let answers = events.iter().skip(15);
-  let requirements: Vec<_> = ["ubiquitous", "event-driven", "unwanted"]
-    .into_iter()
-    .zip(answers.clone())
-    .map(|(kind, event)| {
-      json!({
-        "id":format!("req-{kind}"),"kind":kind,"text":event.payload.get("answer"),
-        "evidence_event_ids":[event.event_id]
-      })
-    })
-    .collect();
+  let requirements = compile_requirements(&events);
   let ids: Vec<_> = answers.clone().map(|e| &e.event_id).collect();
   let content = answers
     .filter_map(|e| e.payload.get("answer").and_then(Value::as_str))
@@ -633,22 +1289,110 @@ pub fn compile(id: &str) -> Output {
     "index":15,"title":"Compilation Metadata","content":"Draft pending review",
     "evidence_event_ids":[last.event_id],
     "metadata":{"generated_at":last.created_at,"event_log_last_seq":last.seq,
-      "event_log_hash":hash,"reviewer_panel_results":[],"gate_results":gates}
+      "event_log_hash":hash,"ai_provider":"clarity-local","model":"kirk-compile-v1",
+      "reviewer_panel_results":[],"gate_results":gates}
   }));
+  // §26.8: the KIRK16 gate passes only when all 16 sections are present. The
+  // section list is always built as 14 zipped questions + EARS + metadata, so it
+  // is complete exactly when the interview has the full answer set.
+  let kirk_section_count = sections.len();
+  // §6A.4 `spec compile` data contract: expose the artifact ids and schema hashes
+  // (not just the raw artifacts). Hoist the schema hashes so the kirk/spec bodies
+  // and the data envelope agree byte-for-byte.
+  let kirk_schema_hash = canonical_sha256(include_bytes!("../../schemas/kirk.cue"));
+  let cue_schema_hash = canonical_sha256(include_bytes!("../../schemas/clarity-spec.cue"));
+  let kirk_artifact_id = format!("{id}-kirk");
+  let cue_artifact_id = format!("{id}-cue-spec");
   let kirk = json!({
-    "schema_version":"1.0.0","schema_hash":canonical_sha256(include_bytes!("../../schemas/kirk.cue")),
+    "schema_version":"1.0.0","schema_hash":kirk_schema_hash,
     "session_id":id,"profile":profile,"sections":sections
   });
   let spec = json!({
     "schema_version":"1.0.0","session_id":id,"profile":profile,
     "requirements":requirements,"gate_results":gates,
-    "metadata":{"generated_at":last.created_at,"source_event_prefix_hash":hash}
+    "metadata":{"generated_at":last.created_at,"source_event_prefix_hash":hash,
+      "ai_provider":"clarity-local","model":"kirk-compile-v1"}
   });
-  out.data = json!({"draft":true,"kirk":kirk,"spec":spec});
+  // §8A.3 fail-closed: validate the compiled kirk against `kirk.cue`
+  // (#KirkContract16) and the spec against `clarity-spec.cue` (#ClaritySpec)
+  // with a real `cue vet`. A rejected artifact never reaches SpecComplete.
+  let kirk_validation = cue_vet(&kirk, include_bytes!("../../schemas/kirk.cue"), "#KirkContract16");
+  let spec_validation = cue_vet(&spec, include_bytes!("../../schemas/clarity-spec.cue"), "#ClaritySpec");
+  let artifacts_validated = kirk_validation.is_ok() && spec_validation.is_ok();
+  if let Some(detail) = kirk_validation.err().or_else(|| spec_validation.err()) {
+    return Err(failure(
+      CMD,
+      id,
+      5,
+      "SchemaValidationFailed",
+      &format!("compiled artifact failed CUE validation: {detail}"),
+    ));
+  }
+  let artifacts = CompiledArtifacts {
+    kirk: &kirk,
+    spec: &spec,
+    hash: &hash,
+    gates: &gates,
+    validated: artifacts_validated,
+    kirk_sections: kirk_section_count,
+  };
+  // §8A.0: run the pure reducer to gate the command, derive the resulting state,
+  // and append the reducer's decision events (enriched with artifact hashes) so
+  // the committed log reflects the reducer's transitions.
+  compile_reducer_gate(CMD, id, &all, &mut out, &artifacts)?;
+  out.data = json!({
+    "draft":true,
+    "kirk_artifact_id":kirk_artifact_id,
+    "cue_artifact_id":cue_artifact_id,
+    "schema_hashes":{"kirk":kirk_schema_hash,"cue":cue_schema_hash},
+    "kirk":kirk,
+    "spec":spec
+  });
   out
     .warnings
     .push("Private draft includes answers. Release gates and reviewer approval pending.".into());
-  out.human = format!(
+  out.human = draft_human(id, &events);
+  Ok(out)
+}
+
+/// Artifact inventory for the start/resume/status data contract (§6A.4): the
+/// compile/export artifact events with their ids, types, and sequence numbers.
+fn artifact_inventory(events: &[EventEnvelope]) -> Vec<Value> {
+  events
+    .iter()
+    .filter(|e| {
+      matches!(
+        e.event_type.as_str(),
+        "KirkCompiled" | "CueSpecCompiled" | "EnhancedBeadsValidated" | "CompileExported"
+      )
+    })
+    .map(|e| {
+      json!({
+        "artifact_id":e.payload.get("artifact_id"),
+        "event_type":e.event_type,
+        "seq":e.seq
+      })
+    })
+    .collect()
+}
+
+/// The three EARS requirements derived from the later interview answers (§26.8).
+fn compile_requirements(events: &[EventEnvelope]) -> Vec<Value> {
+  ["ubiquitous", "event-driven", "unwanted"]
+    .into_iter()
+    .zip(events.iter().skip(15))
+    .map(|(kind, event)| {
+      json!({
+        "id":format!("req-{kind}"),"kind":kind,"text":event.payload.get("answer"),
+        "evidence_event_ids":[event.event_id]
+      })
+    })
+    .collect()
+}
+
+/// Human-readable private-draft body for `spec compile` (§6A.4).
+fn draft_human(id: &str, events: &[EventEnvelope]) -> String {
+  format!(
     "Private draft for {id} (review pending)\n{}",
     QUESTIONS
       .iter()
@@ -662,6 +1406,82 @@ pub fn compile(id: &str) -> Output {
       ))
       .collect::<Vec<_>>()
       .join("\n")
-  );
-  Ok(out)
+  )
+}
+
+/// The compiled draft artifacts persisted alongside the session log.
+#[derive(Clone, Copy)]
+struct CompiledArtifacts<'a> {
+  kirk: &'a Value,
+  spec: &'a Value,
+  hash: &'a str,
+  gates: &'a [DraftGate<'a>],
+  /// Real `cue vet` result for the compiled artifacts (§8A.3): true only when
+  /// both kirk and spec validated against their CUE schemas.
+  validated: bool,
+  /// Number of KIRK16 sections committed (must be 16 for readiness).
+  kirk_sections: usize,
+}
+
+/// Run `cue vet` of one compiled artifact against a schema definition (§8A.3
+/// fail-closed). Returns `Ok(())` when the artifact validates, `Err(stderr)`
+/// otherwise. `cue` must be on PATH; a missing binary is surfaced as a failure
+/// rather than silently passed.
+fn cue_vet(artifact: &Value, schema_bytes: &[u8], definition: &str) -> Result<(), String> {
+  let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+  let art_path = dir.path().join("artifact.json");
+  let schema_path = dir.path().join("schema.cue");
+  std::fs::write(&art_path, serde_json::to_vec_pretty(artifact).map_err(|e| e.to_string())?)
+    .map_err(|e| format!("write artifact: {e}"))?;
+  std::fs::write(&schema_path, schema_bytes).map_err(|e| format!("write schema: {e}"))?;
+  let out = std::process::Command::new("cue")
+    .arg("vet")
+    .arg(&schema_path)
+    .arg(&art_path)
+    .args(["-d", definition, "-c"])
+    .output()
+    .map_err(|e| format!("cue vet unavailable: {e}"))?;
+  if out.status.success() {
+    return Ok(());
+  }
+  let detail = String::from_utf8_lossy(&out.stderr);
+  let detail = detail.trim();
+  Err(if detail.is_empty() {
+    "cue vet rejected the artifact".to_string()
+  } else {
+    detail.to_string()
+  })
+}
+
+fn schemas_dir() -> PathBuf {
+  PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../schemas")
+}
+
+fn verify_schema_manifest(cmd: &'static str, id: &str) -> Result<(), CliFailure> {
+  let manifest_path = schemas_dir().join("manifest.json");
+  let text = std::fs::read_to_string(&manifest_path)
+    .map_err(|e| failure(cmd, id, 7, "SchemaTrustManifestUnreadable", &e.to_string()))?;
+  let manifest: Value = serde_json::from_str(&text)
+    .map_err(|e| failure(cmd, id, 7, "SchemaTrustManifestInvalid", &e.to_string()))?;
+  let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+  let entries = manifest
+    .get("schemas")
+    .and_then(Value::as_array)
+    .cloned()
+    .unwrap_or_default();
+  for entry in entries {
+    let rel = entry.get("path").and_then(Value::as_str).unwrap_or("");
+    let expected = entry.get("sha256").and_then(Value::as_str).unwrap_or("");
+    if rel.is_empty() || expected.is_empty() {
+      continue;
+    }
+    let bytes = std::fs::read(repo_root.join(rel))
+      .map_err(|_| failure(cmd, id, 5, "SchemaTrustFileMissing", rel))?;
+    let actual = canonical_sha256(&bytes);
+    let actual_hex = actual.strip_prefix("sha256:").unwrap_or(&actual);
+    if actual_hex != expected {
+      return Err(failure(cmd, id, 5, "SchemaTrustManifestMismatch", rel));
+    }
+  }
+  Ok(())
 }
