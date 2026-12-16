@@ -98,6 +98,8 @@ REMAINING_*.md
 !proofs/*-review.md
 !proofs/*-writeup.md
 !proofs/*-repair-guide.md
+!proofs/*-evidence.md
+!proofs/tla/**
 
 # Codanna index (binary build artifacts - never commit)
 .codanna/index/
