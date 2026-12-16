@@ -109,7 +109,7 @@ fn failure(
     exit_code,
     error_code,
     message: message.into(),
-    remediation: Some("Check sessions list and interview status before retrying."),
+    remediation: Some("Check sessions list and interview status before retrying.".into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   }
@@ -131,8 +131,9 @@ fn validate_session_boundary(cmd: &'static str, id: &str) -> Result<(), CliFailu
         "InvalidSessionId",
         &format!("Invalid session id {id:?}: {error}"),
       );
-      failure.remediation =
-        Some("Use a session id printed by `clarity interview start` or `clarity sessions list`.");
+      failure.remediation = Some(
+        "Use a session id printed by `clarity interview start` or `clarity sessions list`.".into(),
+      );
       failure
     })
     .map(|_| ())
@@ -1289,6 +1290,20 @@ fn draft_gates<'a>(
 /// `required-fields`, and `antithesis`/`vorp` fail explicitly when no score was
 /// parsed — so the reducer's readiness consumes complete per-gate evidence rather
 /// than a single aggregate boolean.
+/// §6A.4 gates row: render the draft gate pass/fail table.
+fn render_gate_table(gates: &[DraftGate]) -> String {
+  let mut table = String::from("Gate                    Result\n");
+  table.push_str("-------------------- ------\n");
+  for g in gates {
+    table.push_str(&format!(
+      "{:<20} {}\n",
+      g.gate_id,
+      if g.passed { "pass" } else { "fail" }
+    ));
+  }
+  table.trim_end().to_string()
+}
+
 fn canonical_gate_results(events: &[EventEnvelope]) -> Vec<clarity_web::reducer::GateResult> {
   let scores = Assessment::from_events(events);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context("canonical", events)));
@@ -1825,6 +1840,19 @@ pub fn gates(id: &str, draft: bool) -> Output {
     },
   )?;
   out.state = Some(gates_state.as_str());
+  let scores = Assessment::from_events(&events);
+  let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
+  let gates = draft_gates(&events, &scores, &evidence);
+  let failed: Vec<String> = gates
+    .iter()
+    .filter(|g| !g.passed)
+    .map(|g| g.gate_id.to_string())
+    .collect();
+  let evidence_ids: Vec<String> = gates
+    .iter()
+    .flat_map(|g| g.evidence_event_ids.iter().copied())
+    .map(str::to_string)
+    .collect();
   if !draft {
     let mut pending = failure(
       CMD,
@@ -1835,26 +1863,18 @@ pub fn gates(id: &str, draft: bool) -> Output {
     );
     pending.last_seq = out.last_seq;
     pending.state = out.state;
-    pending.remediation = Some("Use gates run SESSION_ID --draft to inspect the draft checks.");
+    pending.remediation =
+      Some(format!("Run clarity gates run {id} --draft to inspect the draft gate checks."));
+    pending.evidence_event_ids = evidence_ids.clone();
     return Err(pending);
   }
-  let scores = Assessment::from_events(&events);
-  let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
   out.data = json!({
     "assessment": &scores,
-    "gates": draft_gates(&events, &scores, &evidence),
+    "gates": gates,
+    "failed_gates": failed,
     "release_ready": false,
   });
-  let label = |present, passed| match (present, passed) {
-    (false, _) => "unassessed",
-    (true, false) => "below threshold",
-    (true, true) => "meets threshold",
-  };
-  out.human = format!(
-    "Draft coverage, scenario gaps and requirement patterns passed.\nText heuristics (review pending)\nRisks: {}\nValue and feasibility: {}",
-    label(scores.risks.is_some(), scores.risks_pass()),
-    label(scores.vorp.is_some(), scores.vorp_pass())
-  );
+  out.human = render_gate_table(&gates);
   out
     .warnings
     .push("Further scoring and independent review pending.".into());
@@ -2614,6 +2634,27 @@ mod tests {
       !gate_by_id(&results, "pme").passed,
       "pme gate must fail closed when PME evidence is invalid"
     );
+  }
+
+  #[test]
+  fn gates_draft_renders_pass_fail_table() {
+    let answers = complete_pme_answers();
+    let stripped = without_compile_artifacts(&answers);
+    let scores = Assessment::from_events(&stripped);
+    let evidence = pme_adapter::run(&pme_input(pme_extraction_context("sid", &stripped)));
+    let gates = draft_gates(&stripped, &scores, &evidence);
+    assert!(!gates.is_empty(), "draft gates must be non-empty");
+    let table = render_gate_table(&gates);
+    assert!(table.starts_with("Gate "), "table must have a Gate header");
+    assert!(table.contains("Result"), "table must have a Result column");
+    for g in &gates {
+      let result = if g.passed { "pass" } else { "fail" };
+      assert!(
+        table.contains(&format!("{:<20} {}", g.gate_id, result)),
+        "gate {} must render a {result} row",
+        g.gate_id
+      );
+    }
   }
 
   #[test]

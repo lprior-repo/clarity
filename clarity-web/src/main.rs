@@ -159,7 +159,7 @@ struct CliFailure {
   exit_code: u8,
   error_code: &'static str,
   message: String,
-  remediation: Option<&'static str>,
+  remediation: Option<String>,
   // §6A.1 item 6 / §6A.3: errors carry the events supporting the failure (when
   // applicable) and the warning list, so machine consumers need no human prose.
   evidence_event_ids: Vec<String>,
@@ -271,7 +271,7 @@ fn interrupted_failure(command: &'static str, session_id: Option<String>) -> Cli
     error_code: "Interrupted",
     message: "SIGINT received; exiting with state preserved at the last committed event."
       .to_string(),
-    remediation: Some("resume the session to continue from the last committed event"),
+    remediation: Some("resume the session to continue from the last committed event".into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   }
@@ -505,7 +505,7 @@ fn usage_failure(command: &'static str, error_code: &'static str, message: &str)
     exit_code: 2,
     error_code,
     message: message.to_string(),
-    remediation: Some("Check the value and retry."),
+    remediation: Some("Check the value and retry.".into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   }
@@ -523,7 +523,7 @@ fn open_store(
     exit_code: 7,
     error_code: "FjallCommitFailed",
     message,
-    remediation: Some("set CLARITY_FJALL_ROOT or fix local data directory permissions"),
+    remediation: Some("set CLARITY_FJALL_ROOT or fix local data directory permissions".into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   })?;
@@ -535,7 +535,7 @@ fn open_store(
     exit_code: 7,
     error_code: "FjallCommitFailed",
     message: error.to_string(),
-    remediation: Some("fix local data directory permissions"),
+    remediation: Some("fix local data directory permissions".into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   })?;
@@ -557,7 +557,7 @@ fn open_store(
     error_code: "UnsafePathRejected",
     message: error.to_string(),
     remediation: Some(
-      "Set CLARITY_FJALL_ROOT to an existing directory without '..' or symlink escapes.",
+      "Set CLARITY_FJALL_ROOT to an existing directory without '..' or symlink escapes.".into(),
     ),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
@@ -580,7 +580,7 @@ fn open_store(
         pid_hint.map_or_else(String::new, |pid| format!(" (pid hint {pid})")),
       ),
       remediation: Some(
-        "Wait for the other command to finish, then check interview status before retrying.",
+        "Wait for the other command to finish, then check interview status before retrying.".into(),
       ),
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),
@@ -638,7 +638,7 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
     return CliFailure{command,session_id:Some(id.into()),state:None,last_seq:*previous,exit_code:7,
       error_code:"CommitOutcomeUnknown",
       message:format!("Session {id} may already contain sequence {attempted}. The last confirmed sequence was {previous}."),
-      remediation:Some("Reopen the session with interview status before retrying. Do not repeat a write that already advanced the sequence."),
+      remediation:Some("Reopen the session with interview status before retrying. Do not repeat a write that already advanced the sequence.".into()),
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),};
   }
@@ -657,7 +657,7 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
         "Session {id} head sequence mismatch: the next write expected to continue after {received}."
       ),
       remediation: Some(
-        "Run interview status to see the current prompt, then retry with the correct --expected-seq.",
+        "Run interview status to see the current prompt, then retry with the correct --expected-seq.".into(),
       ),
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),
@@ -672,7 +672,7 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
       message: format!(
         "Idempotency key {key} is already committed for session {id}; this write would duplicate it."
       ),
-      remediation: Some("The answer was already recorded. Run interview status before retrying."),
+      remediation: Some("The answer was already recorded. Run interview status before retrying.".into()),
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),
     },
@@ -685,7 +685,7 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
       error_code: "StorageCorruptionDetected",
       message: format!("Storage corruption at sequence {seq}: {reason}."),
       remediation: Some(
-        "Inspect the Fjall event log for this session; the tamper-evident hash chain is broken.",
+        "Inspect the Fjall event log for this session; the tamper-evident hash chain is broken.".into(),
       ),
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),
@@ -703,7 +703,7 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
       message: format!(
         "Session {id} write lock is held by pid {owner_pid} (token {owner_token_hash})."
       ),
-      remediation: Some("Wait for the other writer to finish, then retry."),
+      remediation: Some("Wait for the other writer to finish, then retry.".into()),
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),
     },
@@ -711,7 +711,7 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
   }
 }
 
-const fn storage_failure(
+fn storage_failure(
   command: &'static str,
   session_id: Option<String>,
   message: String,
@@ -724,7 +724,7 @@ const fn storage_failure(
     exit_code: 7,
     error_code: "FjallCommitFailed",
     message,
-    remediation: Some("inspect the Fjall database path and retry the command"),
+    remediation: Some("inspect the Fjall database path and retry the command".into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   }
@@ -750,7 +750,7 @@ fn print_failure(failure: &CliFailure, json_mode: bool) -> ExitCode {
     }
   } else {
     eprintln!("{}: {}", failure.error_code, failure.message);
-    if let Some(remediation) = failure.remediation {
+    if let Some(remediation) = &failure.remediation {
       eprintln!("remediation: {remediation}");
     }
   }
@@ -888,13 +888,13 @@ fn ai_failure(
     exit_code: 8,
     error_code: "AiProviderFailure",
     message,
-    remediation: Some(remediation),
+    remediation: Some(remediation.into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   }
 }
 
-const fn serialization_failure(message: String) -> CliFailure {
+fn serialization_failure(message: String) -> CliFailure {
   CliFailure {
     command: "json serialization",
     session_id: None,
@@ -903,7 +903,7 @@ const fn serialization_failure(message: String) -> CliFailure {
     exit_code: 1,
     error_code: "SerializationFailed",
     message,
-    remediation: Some("report this bug with the command that produced invalid JSON output"),
+    remediation: Some("report this bug with the command that produced invalid JSON output".into()),
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   }
@@ -1008,7 +1008,7 @@ mod tests {
       exit_code: 3,
       error_code: "StaleQuestion",
       message: "Question changed.".to_string(),
-      remediation: Some("Resume the session."),
+      remediation: Some("Resume the session.".into()),
       evidence_event_ids: vec!["ev-1".to_string(), "ev-2".to_string()],
       warnings: vec!["w".to_string()],
     };
