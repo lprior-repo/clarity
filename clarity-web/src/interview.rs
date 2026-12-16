@@ -774,7 +774,84 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
   })
 }
 
-pub fn export(id: &str, raw: bool) -> Output {
+/// One line of the export file: envelope fields plus the projected payload.
+/// Borrowing keeps raw export from copying payloads.
+#[derive(serde::Serialize)]
+struct ExportLine<'a> {
+  session_id: &'a str,
+  seq: u64,
+  event_id: &'a str,
+  event_type: &'a str,
+  created_at: &'a str,
+  payload: &'a Value,
+}
+
+/// Export payloads after projection, with the redaction counts they carry.
+struct ExportProjection<'a> {
+  payloads: Vec<std::borrow::Cow<'a, Value>>,
+  secrets_detected: usize,
+  by_class: std::collections::BTreeMap<u8, usize>,
+}
+
+/// Raw exports borrow each payload as recorded and only count detections.
+/// Sanitized exports redact every string leaf of a copy (§22A.3).
+fn project_payloads(
+  events: &[EventEnvelope],
+  raw: bool,
+) -> Result<ExportProjection<'_>, serde_json::Error> {
+  let mut projection = ExportProjection {
+    payloads: Vec::with_capacity(events.len()),
+    secrets_detected: 0,
+    by_class: std::collections::BTreeMap::default(),
+  };
+  for e in events {
+    let findings = if raw {
+      let blob = serde_json::to_string(&e.payload)?;
+      projection
+        .payloads
+        .push(std::borrow::Cow::Borrowed(&e.payload));
+      clarity_web::redaction::scan(&blob)
+    } else {
+      let mut payload = e.payload.clone();
+      let findings = clarity_web::redaction::redact_value(&mut payload);
+      projection.payloads.push(std::borrow::Cow::Owned(payload));
+      findings
+    };
+    for f in findings {
+      projection.secrets_detected += 1;
+      *projection.by_class.entry(f.class.index()).or_default() += 1;
+    }
+  }
+  Ok(projection)
+}
+
+fn write_export_file(
+  temp: &std::path::Path,
+  events: &[EventEnvelope],
+  payloads: &[std::borrow::Cow<'_, Value>],
+) -> std::io::Result<()> {
+  let mut file = std::io::BufWriter::new(std::fs::File::create_new(temp)?);
+  for (e, payload) in events.iter().zip(payloads) {
+    serde_json::to_writer(
+      &mut file,
+      &ExportLine {
+        session_id: &e.session_id,
+        seq: e.seq,
+        event_id: &e.event_id,
+        event_type: &e.event_type,
+        created_at: &e.created_at,
+        payload: payload.as_ref(),
+      },
+    )?;
+    writeln!(file)?;
+  }
+  file
+    .into_inner()
+    .map_err(std::io::IntoInnerError::into_error)?
+    .sync_all()
+}
+
+pub fn export(id: &str, raw: bool, consent: bool) -> Output {
   const CMD: &str = "interview export";
   // Scope the store so the Fjall handle is dropped before reducer_gate opens a
   // fresh one: two live handles in a single process trip Fjall's exclusive flock
@@ -790,25 +867,24 @@ pub fn export(id: &str, raw: bool) -> Output {
   let root = super::default_db_root().map_err(|e| storage_failure(CMD, Some(id.into()), e))?;
   let path = root.join(format!("clarity-export-{}.jsonl", Uuid::new_v4()));
   let temp = root.join(format!("clarity-export-{}.jsonl.tmp", Uuid::new_v4()));
-  // §22A.3: scan the dropped payloads for secrets and build the projection
-  // payload the reducer stamps onto the export event.
+  // §22A.3: project each payload for the export file. Raw exports write the
+  // payload as recorded; sanitized exports run the redaction policy over every
+  // string leaf so non-secret product content survives (§22 "Sanitized JSONL may
+  // retain non-secret product content"). The counts describe what is written and
+  // are stamped onto the export event by the reducer.
   let export_prefix_hash = canonical_sha256(
     &serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?,
   );
-  let mut redacted_total = 0usize;
-  let mut by_class: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::default();
-  for e in &events {
-    let blob = serde_json::to_string(&e.payload).unwrap_or_default();
-    for f in clarity_web::redaction::scan(&blob) {
-      redacted_total += 1;
-      *by_class.entry(f.class.index()).or_default() += 1;
-    }
-  }
+  let projection =
+    project_payloads(&events, raw).map_err(|e| super::serialization_failure(e.to_string()))?;
+  let secrets_detected = projection.secrets_detected;
+  let secrets_redacted = if raw { 0 } else { secrets_detected };
   let export_redaction = json!({
     "policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
-    "secrets_redacted": redacted_total,
-    "by_class": by_class,
-    "payloads_removed": events.len()
+    "payload_mode": if raw { "raw" } else { "sanitized" },
+    "secrets_detected": secrets_detected,
+    "secrets_redacted": secrets_redacted,
+    "by_class": projection.by_class,
   });
   let export_meta = json!({
     "kind": "projection",
@@ -817,7 +893,8 @@ pub fn export(id: &str, raw: bool) -> Output {
     "source_seq": out.last_seq,
     "source_event_prefix_hash": export_prefix_hash,
     "mode": if raw { "raw" } else { "sanitized" },
-    "secrets_redacted": redacted_total
+    "secrets_detected": secrets_detected,
+    "secrets_redacted": secrets_redacted
   });
   // §8A.0: route the export mutation through the reducer gate. The reducer
   // enforces raw consent (§8A.2), transitions the session to Exporting, and
@@ -829,8 +906,7 @@ pub fn export(id: &str, raw: bool) -> Output {
     input: clarity_web::reducer::ValidatedInput {
       session_id: id.to_string(),
       raw_requested: raw,
-      // No raw-export consent is recorded yet (§8A.2): raw export is rejected.
-      raw_export_consent: false,
+      raw_export_consent: consent,
       export_meta: Some(export_meta),
       ..clarity_web::reducer::ValidatedInput::default()
     },
@@ -839,12 +915,8 @@ pub fn export(id: &str, raw: bool) -> Output {
   let result_state = reducer_gate(&all, &call)?;
   out.state = Some(result_state.as_str());
   // Shell effect: write the export file atomically with 0600 permissions.
-  let write = || -> std::io::Result<()> {
-    let mut file = std::fs::File::create_new(&temp)?;
-    events.iter().try_for_each(|e|writeln!(file,"{}",json!({"session_id":e.session_id,"seq":e.seq,"event_id":e.event_id,"event_type":e.event_type,"created_at":e.created_at})))?;
-    file.sync_all()
-  };
-  write().map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
+  write_export_file(&temp, &events, &projection.payloads)
+    .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
   #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
@@ -858,9 +930,9 @@ pub fn export(id: &str, raw: bool) -> Output {
     "Saved {} events {} to {}",
     events.len(),
     if raw {
-      "with payloads"
+      "with raw payloads"
     } else {
-      "without payloads"
+      "with redacted payloads"
     },
     path.display()
   );

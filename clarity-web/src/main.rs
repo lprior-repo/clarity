@@ -89,6 +89,9 @@ enum InterviewCommand {
     session_id: String,
     #[arg(long)]
     raw: bool,
+    /// Explicit consent for a raw export; required together with --raw (§8A.2).
+    #[arg(long)]
+    export_consent: bool,
   },
   Abort {
     session_id: String,
@@ -316,7 +319,11 @@ fn run_interview(command: InterviewCommand) -> Result<CliOutput, CliFailure> {
     } => interview::revise(&session_id, question, expected_seq),
     InterviewCommand::Resume { session_id } => interview::resume(&session_id),
     InterviewCommand::Status { session_id } => summarize_session("interview status", &session_id),
-    InterviewCommand::Export { session_id, raw } => interview::export(&session_id, raw),
+    InterviewCommand::Export {
+      session_id,
+      raw,
+      export_consent,
+    } => interview::export(&session_id, raw, export_consent),
     InterviewCommand::Abort { session_id } => interview::abort(&session_id),
   }
 }

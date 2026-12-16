@@ -148,3 +148,109 @@ fn interview_status_and_export_report_user_answer_recorded() -> TestResult {
 
   Ok(())
 }
+
+fn started_with_answer(root: &Path, answer: &str) -> Result<String, Box<dyn Error>> {
+  let start = run(root, &["interview", "start", "--profile", PROFILE], "")?;
+  let sid = json_output(&start)?["session_id"]
+    .as_str()
+    .ok_or("missing session_id")?
+    .to_string();
+  run(
+    root,
+    &["interview", "answer", &sid, "--expected-seq", "2"],
+    &format!("{answer}\n"),
+  )?;
+  Ok(sid)
+}
+
+fn export_answer_line(export_path: &str) -> Result<Value, Box<dyn Error>> {
+  let lines: Vec<Value> = std::fs::read_to_string(export_path)?
+    .lines()
+    .map(serde_json::from_str)
+    .collect::<Result<_, _>>()?;
+  lines
+    .into_iter()
+    .find(|line| line["event_type"] == "UserAnswerRecorded")
+    .ok_or_else(|| "missing UserAnswerRecorded line".into())
+}
+
+#[test]
+fn raw_export_with_consent_commits_reducer_events_and_writes_payloads() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let sid = started_with_answer(root.path(), FIRST_ANSWER)?;
+
+  let export = run(
+    root.path(),
+    &["interview", "export", &sid, "--raw", "--export-consent"],
+    "",
+  )?;
+  let export_json = json_output(&export)?;
+  assert_eq!(export_json["data"]["raw"], true);
+  let export_path = export_json["data"]["export_path"]
+    .as_str()
+    .ok_or("missing export_path")?;
+
+  let events = FjallEventStore::open(root.path())?.load_events(&sid)?;
+  let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
+  assert!(types.ends_with(&["RawExportRequested", "RawExportWritten"]));
+
+  let answer_line = export_answer_line(export_path)?;
+  assert_eq!(answer_line["payload"]["answer"], FIRST_ANSWER);
+  Ok(())
+}
+
+#[test]
+fn raw_export_without_consent_is_rejected_with_named_error() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let sid = started_with_answer(root.path(), FIRST_ANSWER)?;
+
+  let out = Command::new(CLI)
+    .env("CLARITY_FJALL_ROOT", root.path())
+    .args(["--json", "interview", "export", &sid, "--raw"])
+    .output()?;
+  assert_eq!(out.status.code(), Some(9));
+  let body: Value = serde_json::from_slice(&out.stderr)?;
+  assert_eq!(
+    body["error"]["error_code"],
+    "RawExportRequiresExplicitConsent"
+  );
+
+  let events = FjallEventStore::open(root.path())?.load_events(&sid)?;
+  assert!(!events
+    .iter()
+    .any(|e| e.event_type == "RawExportRequested" || e.event_type == "RawExportWritten"));
+  Ok(())
+}
+
+#[test]
+fn sanitized_export_keeps_content_and_redacts_secrets() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let secret = "ghp_0123456789abcdef0123456789abcdefABCD";
+  let sid = started_with_answer(
+    root.path(),
+    &format!("Ship the clarity interview CLI with token {secret}"),
+  )?;
+
+  let export = run(root.path(), &["interview", "export", &sid], "")?;
+  let export_json = json_output(&export)?;
+  assert_eq!(
+    export_json["data"]["redaction_summary"]["secrets_redacted"],
+    1
+  );
+  let export_path = export_json["data"]["export_path"]
+    .as_str()
+    .ok_or("missing export_path")?;
+
+  let text = std::fs::read_to_string(export_path)?;
+  assert!(
+    !text.contains(secret),
+    "secret leaked into sanitized export"
+  );
+  let answer_line = export_answer_line(export_path)?;
+  let answer = answer_line["payload"]["answer"]
+    .as_str()
+    .ok_or("missing answer in sanitized payload")?;
+  assert!(answer.starts_with("Ship the clarity interview CLI with token [REDACTED"));
+  assert_eq!(answer_line["payload"]["section"], "Original Prompt");
+  Ok(())
+}
