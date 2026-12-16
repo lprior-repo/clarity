@@ -288,10 +288,40 @@ impl Behavior {
 
     // ============================================================
     // Algebraic laws — PO-V9, PO-V10
-    // NOTE: These cannot be verified as spec functions because they call exec functions
-    // that move ownership. They are documented here as specifications to be verified
-    // by other means (e.g., tests/proptest).
     // ============================================================
+
+    /// PO-V9 (REQ-BH-9): field-by-field extensional equality on all 5 fields,
+    /// independent of evaluation order. Closes E_VERUS_DISCONNECTED_SPEC by
+    /// replacing evaluation-order semantics with an explicit 5-conjunct equality.
+    pub closed spec fn po_v9_extensional_eq(a: Behavior, b: Behavior) -> bool {
+        a.name == b.name
+            && a.description == b.description
+            && a.verification == b.verification
+            && a.preconditions == b.preconditions
+            && a.postconditions == b.postconditions
+    }
+
+    /// PO-V9 commutativity: `with_description(d)` ∘ `with_verification(v)` and the
+    /// reverse order produce extensionally equal structs on every field.
+    /// `with_description` and `with_verification` are spec functions (lines 181, 202)
+    /// returning `Self`, so no ownership move blocks spec-level verification here.
+    pub proof fn lemma_po_v9_commutativity(base: Behavior, d: String, v: SpecVerification)
+        ensures
+            po_v9_extensional_eq(
+                base.with_verification(v).with_description(d),
+                base.with_description(d).with_verification(v),
+            ),
+    {
+        // Field-by-field: name/preconditions/postconditions preserved by both builders;
+        // description = d in both orders; verification = v in both orders.
+        assert(po_v9_extensional_eq(
+            base.with_verification(v).with_description(d),
+            base.with_description(d).with_verification(v),
+        ));
+    }
+
+    // PO-V10: deferred to proptest lane (PO-P1 / prop_add_precondition_order_preserved);
+    // its ensures relies on exec-function ownership moves that cannot be spec'd here.
 
     /// PO-V14 boundary pin: validate() is Ok exactly at the inclusive MAX
     /// boundary. (20, 20) and (19, 20) are Ok; (21, 0) and (0, 21) are Err.

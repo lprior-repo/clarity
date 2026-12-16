@@ -262,3 +262,8 @@ Per `verification-targets.md §8`, the following are NOT in this plan:
 ---
 
 *End of plan.*
+---
+
+## Scope exclusions (E_SCOPE_MISCLASSIFIED_BEHAVIOR)
+
+`Behavior::validate()` composition with parent containers is **out of scope for cl-ooz** (this module proves only the single-`Behavior` invariants REQ-BH-1…REQ-BH-14). The transitive-composition question — whether `Project::validate()` / `Spec::validate()` iterate `self.behaviors` / `self.features[*].behaviors` and call `b.validate()` transitively, or document composition as the caller's responsibility — is flagged for the **feature.rs** and **spec.rs** proof plans (cl-… contracts). Either resolution is acceptable; cl-ooz does not pin it.
