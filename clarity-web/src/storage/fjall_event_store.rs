@@ -58,8 +58,8 @@ pub enum FjallStoreError {
   #[error("invalid session page size or cursor")]
   InvalidPage,
 
-  #[error("database is already open")]
-  DatabaseAlreadyOpen,
+  #[error("database is already open at {path}")]
+  DatabaseAlreadyOpen { path: String, pid_hint: Option<u32> },
 
   #[error("event sequence {received} does not follow the current session head")]
   SequenceConflict { received: u64 },
@@ -100,7 +100,12 @@ pub enum FjallStoreError {
 impl From<fjall::Error> for FjallStoreError {
   fn from(error: fjall::Error) -> Self {
     if matches!(error, fjall::Error::Locked) {
-      return Self::DatabaseAlreadyOpen;
+      // §18A.4: the generic conversion has no path context, so fall back to an
+      // empty path and no PID hint; the open site attaches the real path.
+      return Self::DatabaseAlreadyOpen {
+        path: String::new(),
+        pid_hint: None,
+      };
     }
     Self::Fjall {
       message: error.to_string(),
@@ -154,7 +159,19 @@ impl FjallEventStore {
   /// Returns `FjallStoreError` when the database cannot be opened or any
   /// required keyspace cannot be created/opened.
   pub fn open(path: impl AsRef<Path>) -> Result<Self, FjallStoreError> {
-    let db = fjall::Database::builder(path.as_ref()).open()?;
+    let path_ref = path.as_ref();
+    // §18A.4: map Fjall's exclusive-lock rejection to DatabaseAlreadyOpen with
+    // the database path. fjall does not expose the owning PID, so pid_hint is
+    // None.
+    let db = fjall::Database::builder(path_ref).open().map_err(|error| {
+      match error {
+        fjall::Error::Locked => FjallStoreError::DatabaseAlreadyOpen {
+          path: path_ref.display().to_string(),
+          pid_hint: None,
+        },
+        other => FjallStoreError::from(other),
+      }
+    })?;
     Ok(Self {
       writer: Mutex::new(true),
       events: open_keyspace(&db, "events")?,

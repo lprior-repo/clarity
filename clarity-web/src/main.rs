@@ -494,7 +494,7 @@ fn open_store(
     let _ = std::fs::set_permissions(&db_root, std::fs::Permissions::from_mode(0o700));
   }
   FjallEventStore::open(&db_root).map_err(|error| match error {
-    FjallStoreError::DatabaseAlreadyOpen => CliFailure {
+    FjallStoreError::DatabaseAlreadyOpen { path, pid_hint } => CliFailure {
       command,
       session_id,
       state: None,
@@ -502,8 +502,13 @@ fn open_store(
       exit_code: 6,
       error_code: "DatabaseAlreadyOpen",
       message: format!(
-        "Another process has the Clarity database open at {}",
-        db_root.display()
+        "Another process has the Clarity database open at {}{}",
+        if path.is_empty() {
+          db_root.display().to_string()
+        } else {
+          path
+        },
+        pid_hint.map_or_else(String::new, |pid| format!(" (pid hint {pid})")),
       ),
       remediation: Some(
         "Wait for the other command to finish, then check interview status before retrying.",
