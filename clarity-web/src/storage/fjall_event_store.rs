@@ -404,6 +404,12 @@ impl FjallEventStore {
       .locks
       .insert(&key, value)
       .map_err(FjallStoreError::from)?;
+    // §18A.3: lock mutation is a SyncAll durability category. Persist the
+    // acquired lock so a crash cannot leave it held with no durable record.
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
     drop(writable);
     Ok(lock)
   }
