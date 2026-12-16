@@ -356,14 +356,13 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
   store
     .acquire_session_lock(&session_id, std::process::id())
     .map_err(|error| write_failure(CMD, &session_id, &error))?;
-  // §8A.2 row 1: interview start appends SessionLockAcquired before InterviewStarted.
+  // §8A.2 row 1 + §18A.2: interview start commits SessionLockAcquired and
+  // InterviewStarted in ONE batch so the lock event and the first event can
+  // never be observed half-committed.
   let lock = lock_event(&session_id, 1, "SessionLockAcquired", CMD);
-  store
-    .append_event_sync_all(&lock)
-    .map_err(|error| write_failure(CMD, &session_id, &error))?;
   let event = interview_started_event(&session_id, profile, 2);
   let result = store
-    .append_event_sync_all(&event)
+    .append_batch_sync_all(&[lock, event.clone()])
     .map_err(|error| write_failure(CMD, &session_id, &error));
   let _ = store.release_session_lock(&session_id);
   result?;
@@ -493,7 +492,7 @@ fn open_store(
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&db_root, std::fs::Permissions::from_mode(0o700));
   }
-  FjallEventStore::open(&db_root).map_err(|error| match error {
+  let store = FjallEventStore::open(&db_root).map_err(|error| match error {
     FjallStoreError::DatabaseAlreadyOpen { path, pid_hint } => CliFailure {
       command,
       session_id,
@@ -517,7 +516,35 @@ fn open_store(
       warnings: Vec::new(),
     },
     other => storage_failure(command, session_id, other.to_string()),
-  })
+  })?;
+  // §18A.4: the database holds private transcripts; tighten every file and
+  // directory under the root after open so newly created files are 0600/0700.
+  #[cfg(unix)]
+  tighten_database_permissions(&db_root);
+  Ok(store)
+}
+
+/// §18A.4: best-effort private-permission walk over the database root:
+/// directories 0700, files 0600. Failures are ignored — the root directory
+/// itself is already owner-only, so a failure here cannot expose siblings.
+#[cfg(unix)]
+fn tighten_database_permissions(root: &std::path::Path) {
+  use std::os::unix::fs::PermissionsExt;
+  let Ok(entries) = std::fs::read_dir(root) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let path = entry.path();
+    let Ok(metadata) = entry.metadata() else {
+      continue;
+    };
+    if metadata.is_dir() {
+      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+      tighten_database_permissions(&path);
+    } else {
+      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+  }
 }
 
 fn default_db_root() -> Result<PathBuf, String> {

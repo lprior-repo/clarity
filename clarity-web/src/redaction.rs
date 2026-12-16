@@ -256,6 +256,35 @@ pub fn contains_unredactable(text: &str) -> bool {
   scan(text).iter().any(|f| !f.value.trim().is_empty())
 }
 
+/// §22A.2 item 5: an essential provider field still carries a secret after the
+/// deterministic redaction pass, so the provider request is refused before it
+/// leaves the process.
+#[derive(Debug, thiserror::Error)]
+#[error("secret detected in provider request (§22A.2)")]
+pub struct SecretDetectedInProviderRequest;
+
+/// Canonical content hash for pre-request audit metadata (§17A.9).
+///
+/// `sha256:<64 lowercase hex>`. Deterministic — the same bytes always hash the
+/// same — so an `AiCallRequested` event committed before a provider request
+/// carries the hash of the exact prompt that is sent.
+#[must_use]
+pub fn content_hash(bytes: &[u8]) -> String {
+  format!("sha256:{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Deterministic short nonce derived from the content hash.
+///
+/// The first `len` hex characters. Used for the delimiter markers that wrap
+/// untrusted user data in provider prompts (§22A.2): the marker cannot be
+/// forged without the exact hashed content, and identical content always
+/// yields the same nonce.
+#[must_use]
+pub fn content_hash_nonce(bytes: &[u8], len: usize) -> String {
+  let hex = format!("{:x}", sha2::Sha256::digest(bytes));
+  hex.chars().take(len).collect()
+}
+
 /// Recursively redact every string leaf of a JSON value in place (§22A.4 item 5:
 /// full enhanced bead content is emitted only after redaction). Returns the
 /// combined findings across all leaves.
@@ -414,5 +443,39 @@ mod tests {
     assert_eq!(f.len(), 1);
     assert!(contains_unredactable("sk-live-abcdefghijklmnopqrst0123456"));
     assert!(!contains_unredactable("no secrets here at all"));
+  }
+
+  #[test]
+  fn content_hash_is_canonical_sha256() {
+    let hash = content_hash(b"clarity");
+    assert_eq!(
+      hash,
+      "sha256:261b152862d1d614014496a635018719d34bb3965c5bd7a9f7bbebc7cd8b8696"
+    );
+    // Deterministic: identical bytes always hash identically.
+    assert_eq!(hash, content_hash(b"clarity"));
+    assert_ne!(hash, content_hash(b"clarity "));
+  }
+
+  #[test]
+  fn content_hash_nonce_is_deterministic_hex_prefix() {
+    let nonce = content_hash_nonce(b"clarity", 8);
+    assert_eq!(nonce, "261b1528");
+    assert_eq!(nonce.len(), 8);
+    assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+    // The nonce is derived from the content hash: different content, different
+    // nonce; identical content, identical nonce.
+    assert_eq!(nonce, content_hash_nonce(b"clarity", 8));
+    assert_ne!(nonce, content_hash_nonce(b"clarity ", 8));
+    assert_eq!(content_hash_nonce(b"", 3).len(), 3);
+  }
+
+  #[test]
+  fn secret_detected_error_carries_section22a2_message() {
+    let err = SecretDetectedInProviderRequest;
+    assert_eq!(
+      err.to_string(),
+      "secret detected in provider request (§22A.2)"
+    );
   }
 }

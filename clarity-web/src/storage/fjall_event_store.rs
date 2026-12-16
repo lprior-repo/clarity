@@ -15,7 +15,7 @@
 use std::{
   collections::{BTreeMap, BTreeSet},
   path::Path,
-  sync::Mutex,
+  sync::{LazyLock, Mutex},
 };
 
 use chrono::Utc;
@@ -31,6 +31,16 @@ pub(crate) const SESSION_HASH_BYTES: usize = 16;
 /// committed log never carries a payload the replay verifier cannot bound.
 pub(crate) const MAX_EVENT_VALUE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_LOCK_VALUE_BYTES: usize = 16 * 1024;
+
+/// §18A.1 derived-index record cap; one stored value per decision-batch
+/// derived update.
+const MAX_DERIVED_INDEX_VALUE_BYTES: usize = 64 * 1024;
+
+/// §18A.1 stored-value schema version stamped on session lock records.
+const LOCK_SCHEMA_VERSION: &str = "1.0.0";
+
+/// §18A.1 stored-value schema version stamped on derived-index records.
+const DERIVED_INDEX_SCHEMA_VERSION: &str = "1.0.0";
 
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {
@@ -95,6 +105,10 @@ pub enum FjallStoreError {
     owner_pid: u32,
     owner_token_hash: String,
   },
+
+  /// §18A.1: a stored envelope payload violates `schemas/events.cue`.
+  #[error("event payload at sequence {seq} violates schemas/events.cue: {reason}")]
+  EventPayloadSchemaInvalid { seq: u64, reason: String },
 }
 
 impl From<fjall::Error> for FjallStoreError {
@@ -136,6 +150,39 @@ pub struct SessionLock {
   pub hostname: String,
   pub acquired_at: String,
   pub expires_at: String,
+  /// §18A.1 stored-value schema version, stamped at construction.
+  #[serde(default)]
+  pub schema_version: String,
+}
+
+/// Wire-format wrapper written to the `events` keyspace: the canonical
+/// envelope plus the §18A.1 `schema_hash` stamp. `EventEnvelope` itself stays
+/// hash-chain neutral so `seal_event` digests keep covering envelope bytes
+/// only; every read path strips the wrapper again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredEvent {
+  #[serde(flatten)]
+  event: EventEnvelope,
+  /// Digest of `schemas/events.cue` at write time. `#[serde(default)]` keeps
+  /// raw repair/tamper-test bytes (written without the stamp) decodable, so
+  /// the hash-chain verifier reports corruption instead of a decode error.
+  #[serde(default)]
+  schema_hash: String,
+}
+
+/// One derived-index update applied inside the decision batch that produced it.
+///
+/// Applied per `MASTER_DOC` §8A.0 field 6, §18A.2. Mirrors
+/// `clarity_web::reducer::DerivedIndexUpdate` without coupling the storage
+/// layer to the reducer module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DerivedIndexEntry {
+  /// Derived index name (for example `session_state` or `answer_count`).
+  pub index: String,
+  /// Index key within the named index.
+  pub key: String,
+  /// Stored value; persisted under the §18A.1 stored-value record rules.
+  pub value: String,
 }
 
 pub struct FjallEventStore {
@@ -149,6 +196,7 @@ pub struct FjallEventStore {
   gate_results: fjall::Keyspace,
   projection_status: fjall::Keyspace,
   bd_mappings: fjall::Keyspace,
+  derived_index: fjall::Keyspace,
 }
 
 impl FjallEventStore {
@@ -163,15 +211,15 @@ impl FjallEventStore {
     // §18A.4: map Fjall's exclusive-lock rejection to DatabaseAlreadyOpen with
     // the database path. fjall does not expose the owning PID, so pid_hint is
     // None.
-    let db = fjall::Database::builder(path_ref).open().map_err(|error| {
-      match error {
+    let db = fjall::Database::builder(path_ref)
+      .open()
+      .map_err(|error| match error {
         fjall::Error::Locked => FjallStoreError::DatabaseAlreadyOpen {
           path: path_ref.display().to_string(),
           pid_hint: None,
         },
         other => FjallStoreError::from(other),
-      }
-    })?;
+      })?;
     Ok(Self {
       writer: Mutex::new(true),
       events: open_keyspace(&db, "events")?,
@@ -182,6 +230,7 @@ impl FjallEventStore {
       gate_results: open_keyspace(&db, "gate_results")?,
       projection_status: open_keyspace(&db, "projection_status")?,
       bd_mappings: open_keyspace(&db, "bd_mappings")?,
+      derived_index: open_keyspace(&db, "derived_index")?,
       db,
     })
   }
@@ -202,7 +251,31 @@ impl FjallEventStore {
   /// Rejects empty, oversized, mixed-session, non-contiguous or stale batches.
   /// A persistence error requires reopening and checking the committed head.
   pub fn append_batch_sync_all(&self, events: &[EventEnvelope]) -> Result<(), FjallStoreError> {
-    self.append_with_sync(events, |db| db.persist(fjall::PersistMode::SyncAll))
+    self.append_with_sync(events, &[], |db| db.persist(fjall::PersistMode::SyncAll))
+  }
+
+  /// Commit decision events plus their derived-index updates in ONE Fjall
+  /// batch (`MASTER_DOC` §18A.2, §8A.0 field 6). Events are sealed and appended
+  /// exactly as [`FjallEventStore::append_batch_sync_all`]; every
+  /// [`DerivedIndexEntry`] is applied to the `derived_index` keyspace inside
+  /// the same batch and persisted with `SyncAll`. Derived entries are keyed
+  /// by session, the batch's terminal sequence number, index and key, and
+  /// their stored values carry the §18A.1 record fields (`schema_version`,
+  /// `updated_at`, `source_seq`, `payload_hash`).
+  ///
+  /// # Errors
+  ///
+  /// Propagates every [`FjallEventStore::append_batch_sync_all`] rejection,
+  /// plus a `derived_index` value-size violation. Requires at least one
+  /// event: the batch's terminal sequence seeds every derived record.
+  pub fn append_decision_batch_sync_all(
+    &self,
+    events: &[EventEnvelope],
+    derived: &[DerivedIndexEntry],
+  ) -> Result<(), FjallStoreError> {
+    self.append_with_sync(events, derived, |db| {
+      db.persist(fjall::PersistMode::SyncAll)
+    })
   }
 
   /// Overwrite the raw stored bytes for one event, bypassing `seal_event`.
@@ -219,15 +292,27 @@ impl FjallEventStore {
     seq: u64,
     value: Vec<u8>,
   ) -> Result<(), FjallStoreError> {
+    let cap = value_size_cap("events");
+    if value.len() > cap {
+      return Err(FjallStoreError::StorageCorruptionDetected {
+        seq,
+        reason: format!(
+          "raw event value is {} bytes, over the {cap}-byte §18A.1 cap",
+          value.len()
+        ),
+      });
+    }
     self
       .events
       .insert(event_key(session_id, seq), value)
       .map_err(FjallStoreError::from)
   }
 
+  #[allow(clippy::too_many_lines)]
   fn append_with_sync(
     &self,
     events: &[EventEnvelope],
+    derived: &[DerivedIndexEntry],
     sync: impl FnOnce(&fjall::Database) -> Result<(), fjall::Error>,
   ) -> Result<(), FjallStoreError> {
     let event = events
@@ -260,13 +345,12 @@ impl FjallEventStore {
     let head_kv = head_guard.map(fjall::Guard::into_inner).transpose()?;
     let head_hash = match head_kv.as_ref() {
       Some((_key, value)) => {
-        let head_event: EventEnvelope =
-          serde_json::from_slice(value.as_ref()).map_err(|error| {
-            FjallStoreError::Serialization {
-              message: error.to_string(),
-            }
-          })?;
-        head_event.event_hash
+        let head_event: StoredEvent = serde_json::from_slice(value.as_ref()).map_err(|error| {
+          FjallStoreError::Serialization {
+            message: error.to_string(),
+          }
+        })?;
+        head_event.event.event_hash
       }
       None => None,
     };
@@ -287,6 +371,14 @@ impl FjallEventStore {
     let mut prev_hash = head_hash;
     let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for item in events {
+      // §18A.1: payloads are validated against `schemas/events.cue` before
+      // anything is committed.
+      validate_event_payload(&item.payload).map_err(|reason| {
+        FjallStoreError::EventPayloadSchemaInvalid {
+          seq: item.seq,
+          reason,
+        }
+      })?;
       let idem_key = idempotency_key_bytes(&item.session_id, &item.idempotency_key);
       if self
         .idempotency
@@ -300,9 +392,14 @@ impl FjallEventStore {
       }
       let sealed = seal_event(item, prev_hash.clone())?;
       prev_hash.clone_from(&sealed.event_hash);
-      let value = serde_json::to_vec(&sealed).map_err(|error| FjallStoreError::Serialization {
-        message: error.to_string(),
-      })?;
+      let stored_event = StoredEvent {
+        event: sealed.clone(),
+        schema_hash: events_schema_hash(),
+      };
+      let value =
+        serde_json::to_vec(&stored_event).map_err(|error| FjallStoreError::Serialization {
+          message: error.to_string(),
+        })?;
       // §18A.1 events keyspace cap: reject an oversized envelope before commit.
       if value.len() > MAX_EVENT_VALUE_BYTES {
         return Err(FjallStoreError::EventValueTooLarge {
@@ -321,7 +418,31 @@ impl FjallEventStore {
         sealed.seq.to_be_bytes().to_vec(),
       );
     }
-    let attempted = events.last().ok_or(FjallStoreError::InvalidBatch)?.seq;
+    // §18A.2: derived-index updates join the same Fjall batch as the events
+    // they were derived from, keyed by the batch's terminal sequence.
+    let source_seq = events.last().ok_or(FjallStoreError::InvalidBatch)?.seq;
+    for entry in derived {
+      let record = derived_index_record(entry, source_seq);
+      let value = serde_json::to_vec(&record).map_err(|error| FjallStoreError::Serialization {
+        message: error.to_string(),
+      })?;
+      let cap = value_size_cap("derived_index");
+      if value.len() > cap {
+        return Err(FjallStoreError::StorageCorruptionDetected {
+          seq: source_seq,
+          reason: format!(
+            "derived index value is {} bytes, over the {cap}-byte §18A.1 cap",
+            value.len()
+          ),
+        });
+      }
+      batch.insert(
+        &self.derived_index,
+        derived_index_key(&event.session_id, source_seq, entry),
+        value,
+      );
+    }
+    let attempted = source_seq;
     if let Err(error) = batch.commit().and_then(|()| sync(&self.db)) {
       // The commit may already be visible. Force a reopen before any new write.
       *writable = false;
@@ -389,6 +510,7 @@ impl FjallEventStore {
         hostname: String::new(),
         acquired_at: String::new(),
         expires_at: String::new(),
+        schema_version: LOCK_SCHEMA_VERSION.to_string(),
       },
     };
     let token = Uuid::new_v4();
@@ -397,6 +519,7 @@ impl FjallEventStore {
     lock.hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
     lock.acquired_at = now.to_rfc3339();
     lock.expires_at = (now + chrono::Duration::minutes(15)).to_rfc3339();
+    lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
     let value = serde_json::to_vec(&lock).map_err(|error| FjallStoreError::Serialization {
       message: error.to_string(),
     })?;
@@ -432,6 +555,11 @@ impl FjallEventStore {
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
     self.locks.remove(&key).map_err(FjallStoreError::from)?;
+    // §18A.3: persist the removal so a crash cannot resurrect the lock.
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
     Ok(())
   }
 
@@ -499,10 +627,11 @@ impl FjallEventStore {
     let mut loaded = Vec::new();
     for guard in self.events.prefix(prefix) {
       let value = guard.value().map_err(FjallStoreError::from)?;
-      let event: EventEnvelope =
+      let stored_event: StoredEvent =
         serde_json::from_slice(value.as_ref()).map_err(|error| FjallStoreError::Serialization {
           message: error.to_string(),
         })?;
+      let event = stored_event.event;
       if event.session_id != session_id {
         return Err(FjallStoreError::StorageCorruptionDetected {
           seq: event.seq,
@@ -554,6 +683,21 @@ impl FjallEventStore {
           reason: "event_hash does not match payload".to_string(),
         });
       }
+      // §18A.1: verify the stored schema stamp and payload against
+      // `schemas/events.cue`. Checked after the hash chain so tampered bytes
+      // surface as corruption first.
+      if stored_event.schema_hash != events_schema_hash() {
+        return Err(FjallStoreError::EventPayloadSchemaInvalid {
+          seq: event.seq,
+          reason: "stored schema_hash does not match schemas/events.cue".to_string(),
+        });
+      }
+      validate_event_payload(&event.payload).map_err(|reason| {
+        FjallStoreError::EventPayloadSchemaInvalid {
+          seq: event.seq,
+          reason,
+        }
+      })?;
       prev_hash = Some(stored_hash);
       expected_seq = expected_seq.saturating_add(1);
       loaded.push(event);
@@ -580,6 +724,27 @@ pub fn session_key_prefix(session_id: &str) -> Vec<u8> {
 pub fn canonical_sha256(bytes: &[u8]) -> String {
   let digest = Sha256::digest(bytes);
   format!("sha256:{digest:x}")
+}
+
+/// §18A.1 digest of the canonical event schema; every stored envelope is
+/// stamped with it as `schema_hash` and re-verified at load.
+static EVENTS_SCHEMA_HASH: LazyLock<String> =
+  LazyLock::new(|| canonical_sha256(include_bytes!("../../../schemas/events.cue")));
+
+#[must_use]
+fn events_schema_hash() -> String {
+  EVENTS_SCHEMA_HASH.clone()
+}
+
+/// §18A.1 stored-value cap for the named keyspace. Keysspaces without a
+/// writer path yet are unbounded until their writer lands.
+fn value_size_cap(keyspace: &str) -> usize {
+  match keyspace {
+    "events" => MAX_EVENT_VALUE_BYTES,
+    "locks" => MAX_LOCK_VALUE_BYTES,
+    "derived_index" => MAX_DERIVED_INDEX_VALUE_BYTES,
+    _ => usize::MAX,
+  }
 }
 
 /// Compute the tamper-evident hash chain fields for one event.
@@ -614,6 +779,273 @@ pub fn idempotency_key_bytes(session_id: &str, idempotency_key: &str) -> Vec<u8>
   digest.update([0x1f]);
   digest.update(idempotency_key.as_bytes());
   digest.finalize().to_vec()
+}
+
+/// §18A.1 stored-value record for one derived-index entry: schema version,
+/// update stamp, originating sequence and a digest of the stored value.
+fn derived_index_record(entry: &DerivedIndexEntry, source_seq: u64) -> serde_json::Value {
+  serde_json::json!({
+    "schema_version": DERIVED_INDEX_SCHEMA_VERSION,
+    "updated_at": Utc::now().to_rfc3339(),
+    "source_seq": source_seq,
+    "payload_hash": canonical_sha256(entry.value.as_bytes()),
+    "value": entry.value,
+  })
+}
+
+/// `derived_index` key layout: session prefix, batch terminal sequence,
+/// index and key, separated by 0x1f so entries sort index-first within one
+/// decision batch.
+fn derived_index_key(session_id: &str, source_seq: u64, entry: &DerivedIndexEntry) -> Vec<u8> {
+  session_key_prefix(session_id)
+    .into_iter()
+    .chain(source_seq.to_be_bytes())
+    .chain(entry.index.as_bytes().iter().copied())
+    .chain([0x1f])
+    .chain(entry.key.as_bytes().iter().copied())
+    .collect()
+}
+
+/// Validate one stored envelope payload against the constraints in
+/// `schemas/events.cue` (`MASTER_DOC` §18A.1).
+///
+/// CUE struct fields are open by default, so the validator enforces the type,
+/// enum, digest-shape and bound constraints of every field that is present
+/// and never requires optional fields. Event families the schema does not
+/// define yet (for example the `review` panels emitted by the reducer gate)
+/// carry no constraints and pass through untouched; a payload without a
+/// `kind` discriminator is likewise unconstrained.
+#[allow(clippy::too_many_lines)]
+fn validate_event_payload(payload: &serde_json::Value) -> Result<(), String> {
+  let Some(object) = payload.as_object() else {
+    return Err("payload must be a JSON object".to_string());
+  };
+  let Some(kind) = object.get("kind") else {
+    return Ok(());
+  };
+  let kind = kind
+    .as_str()
+    .ok_or_else(|| "payload.kind must be a string".to_string())?;
+  match kind {
+    "session" => {
+      optional_str(object, "command")?;
+      optional_str(object, "source_state")?;
+      optional_str(object, "destination_state")?;
+      optional_str(object, "profile")?;
+      optional_str(object, "revision_of")?;
+      optional_u64(object, "source_seq")?;
+      optional_str(object, "changed_question")?;
+    }
+    "answer" => {
+      optional_str(object, "question_id")?;
+      optional_enum(object, "question_kind", &["normal", "reviewer-repair"])?;
+      optional_sha256(object, "normalized_answer_hash")?;
+      optional_str(object, "raw_answer_ref")?;
+      optional_str_array(object, "supported_gate_ids")?;
+    }
+    "gate" => {
+      optional_str(object, "gate_id")?;
+      optional_bool(object, "passed")?;
+      optional_number(object, "threshold")?;
+      optional_number(object, "score")?;
+      optional_str(object, "evaluator_version")?;
+      optional_str_array(object, "input_event_ids")?;
+      optional_str_array(object, "failure_reasons")?;
+    }
+    "artifact" => {
+      optional_enum(
+        object,
+        "artifact_kind",
+        &["kirk16", "cue-spec", "enhanced-beads", "reviewer-output"],
+      )?;
+      optional_str(object, "artifact_id")?;
+      optional_sha256(object, "schema_hash")?;
+      optional_sha256(object, "payload_hash")?;
+      optional_sha256(object, "source_event_prefix_hash")?;
+      optional_bool(object, "validated")?;
+    }
+    "ai-call-requested" => {
+      optional_str(object, "effect_id")?;
+      optional_enum(
+        object,
+        "operation",
+        &[
+          "ask_question",
+          "extract_fields",
+          "review_artifact",
+          "repair_json",
+          "summarize",
+          "health_check",
+        ],
+      )?;
+      optional_str(object, "provider")?;
+      optional_str(object, "model")?;
+      optional_positive_int(object, "attempt_no")?;
+      optional_positive_int(object, "max_attempts")?;
+      optional_str(object, "schema_hash")?;
+      optional_sha256(object, "prompt_hash")?;
+      optional_str(object, "redaction_policy_version")?;
+      optional_enum(object, "secret_scan_result", &["pass"])?;
+      optional_str_array(object, "input_event_ids")?;
+      optional_positive_int(object, "timeout_ms")?;
+    }
+    "ai-terminal" => {
+      optional_str(object, "effect_id")?;
+      optional_str(object, "request_event_id")?;
+      optional_positive_int(object, "attempt_no")?;
+      optional_sha256(object, "response_hash")?;
+      optional_str(object, "failure_category")?;
+      optional_enum(object, "validation_result", &["pass", "fail"])?;
+    }
+    "reviewer" => {
+      optional_enum(
+        object,
+        "reviewer",
+        &["sre", "architect", "wardley", "munger", "security", "test"],
+      )?;
+      optional_sha256(object, "reviewed_event_prefix_hash")?;
+      optional_enum(object, "evidence_validation", &["pass", "fail", "not-run"])?;
+    }
+    "projection" => {
+      optional_str(object, "destination_path_hash")?;
+      optional_str(object, "redaction_policy_version")?;
+      optional_u64(object, "source_seq")?;
+      optional_sha256(object, "source_event_prefix_hash")?;
+      optional_enum(object, "mode", &["raw", "sanitized"])?;
+    }
+    "lock" => {
+      optional_str(object, "owner_token_hash")?;
+      optional_str(object, "expires_at")?;
+      optional_enum(object, "compare_and_set_result", &["accepted", "rejected"])?;
+    }
+    "bd-create-requested" => {
+      optional_str(object, "local_bead_id")?;
+      optional_str(object, "canonical_task_id")?;
+      optional_sha256(object, "content_hash")?;
+      optional_sha256(object, "schema_hash")?;
+      optional_sha256(object, "bd_command_args_hash")?;
+      optional_str(object, "idempotency_key")?;
+      optional_str(object, "privacy_consent_event_id")?;
+      optional_str(object, "redaction_policy_version")?;
+    }
+    "bd-terminal" => {
+      optional_str(object, "request_event_id")?;
+      optional_str(object, "local_bead_id")?;
+      optional_str(object, "bd_id")?;
+      optional_sha256(object, "content_hash")?;
+      optional_enum(
+        object,
+        "result",
+        &["created", "skipped", "partial", "failed"],
+      )?;
+    }
+    // Families `schemas/events.cue` does not define yet carry no constraints.
+    _ => {}
+  }
+  Ok(())
+}
+
+fn optional_str(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => Ok(()),
+    Some(_) => Err(format!("payload.{field} must be a string")),
+  }
+}
+
+fn optional_bool(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null | serde_json::Value::Bool(_)) => Ok(()),
+    Some(_) => Err(format!("payload.{field} must be a boolean")),
+  }
+}
+
+fn optional_u64(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(()),
+    Some(value) if value.as_u64().is_some() => Ok(()),
+    Some(_) => Err(format!("payload.{field} must be an unsigned integer")),
+  }
+}
+
+fn optional_number(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(()),
+    Some(value) if value.as_f64().is_some() => Ok(()),
+    Some(_) => Err(format!("payload.{field} must be a number")),
+  }
+}
+
+fn optional_positive_int(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(()),
+    Some(value) if value.as_u64().is_some_and(|number| number >= 1) => Ok(()),
+    Some(_) => Err(format!("payload.{field} must be an integer >= 1")),
+  }
+}
+
+fn optional_sha256(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(()),
+    Some(serde_json::Value::String(text))
+      if text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+          && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+      }) =>
+    {
+      Ok(())
+    }
+    Some(_) => Err(format!(
+      "payload.{field} must match ^sha256:[a-f0-9]{{64}}$"
+    )),
+  }
+}
+
+fn optional_enum(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+  allowed: &[&str],
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(()),
+    Some(serde_json::Value::String(text)) if allowed.contains(&text.as_str()) => Ok(()),
+    Some(_) => Err(format!(
+      "payload.{field} must be one of: {}",
+      allowed.join(", ")
+    )),
+  }
+}
+
+fn optional_str_array(
+  object: &serde_json::Map<String, serde_json::Value>,
+  field: &str,
+) -> Result<(), String> {
+  match object.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(()),
+    Some(serde_json::Value::Array(items)) if items.iter().all(serde_json::Value::is_string) => {
+      Ok(())
+    }
+    Some(_) => Err(format!("payload.{field} must be an array of strings")),
+  }
 }
 
 fn open_keyspace(db: &fjall::Database, name: &str) -> Result<fjall::Keyspace, FjallStoreError> {
@@ -737,7 +1169,7 @@ mod tests {
     let dir = tempfile::tempdir()?;
     let store = FjallEventStore::open(dir.path())?;
     let event = fixture();
-    let result = store.append_with_sync(std::slice::from_ref(&event), |_| {
+    let result = store.append_with_sync(std::slice::from_ref(&event), &[], |_| {
       Err(std::io::Error::other("injected sync failure").into())
     });
     let sealed = seal_event(&event, None)?;
@@ -793,6 +1225,95 @@ mod tests {
     let (last, end) = store.session_page(1000, Some("2026-01-01T00:00:00Z/session-00001"))?;
     assert_eq!(last.len(), 1);
     assert!(end.is_none());
+    Ok(())
+  }
+
+  /// §18A.1: an event value over the 1 MiB cap is rejected before commit and
+  /// publishes nothing.
+  #[test]
+  fn oversized_event_value_is_rejected_before_commit() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let mut event = fixture();
+    event.payload = serde_json::json!({"blob": "x".repeat(1_048_577)});
+    let error = store
+      .append_event_sync_all(&event)
+      .expect_err("oversized event");
+    assert!(matches!(
+      error,
+      FjallStoreError::EventValueTooLarge { seq: 1, .. }
+    ));
+    assert!(store.load_events("base")?.is_empty());
+    Ok(())
+  }
+
+  /// §18A.1: a payload violating `schemas/events.cue` fails closed at append
+  /// with the named schema variant.
+  #[test]
+  fn invalid_payload_fails_closed_with_schema_error() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let mut event = fixture();
+    event.payload = serde_json::json!({"kind": "answer", "question_kind": "wrong"});
+    let error = store
+      .append_event_sync_all(&event)
+      .expect_err("invalid payload");
+    assert!(matches!(
+      error,
+      FjallStoreError::EventPayloadSchemaInvalid { seq: 1, .. }
+    ));
+    Ok(())
+  }
+
+  /// §18A.1: a stored envelope whose `schema_hash` stamp does not match
+  /// `schemas/events.cue` is rejected at load, after the hash chain passes.
+  #[test]
+  fn tampered_schema_hash_fails_at_load() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    store.append_event_sync_all(&fixture())?;
+    let sealed = seal_event(&fixture(), None)?;
+    let tampered = StoredEvent {
+      event: sealed,
+      schema_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        .to_string(),
+    };
+    store.overwrite_event_raw("base", 1, serde_json::to_vec(&tampered)?)?;
+    let error = store.load_events("base").err();
+    assert!(matches!(
+      error,
+      Some(FjallStoreError::EventPayloadSchemaInvalid { seq: 1, .. })
+    ));
+    Ok(())
+  }
+
+  /// §18A.2: decision events and their derived-index updates commit in ONE
+  /// batch; the derived record carries the §18A.1 stored-value fields.
+  #[test]
+  fn decision_batch_applies_derived_index_in_one_batch() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let entry = DerivedIndexEntry {
+      index: "session_state".into(),
+      key: "base".into(),
+      value: "interviewing".into(),
+    };
+    store.append_decision_batch_sync_all(std::slice::from_ref(&fixture()), &[entry.clone()])?;
+    assert_eq!(store.load_events("base")?.len(), 1);
+    let record = store
+      .derived_index
+      .get(&derived_index_key("base", 1, &entry))?
+      .expect("derived record");
+    let record: serde_json::Value = serde_json::from_slice(record.as_ref())?;
+    assert_eq!(record["value"], serde_json::json!("interviewing"));
+    assert_eq!(record["source_seq"], serde_json::json!(1));
+    assert_eq!(
+      record["schema_version"],
+      serde_json::json!(DERIVED_INDEX_SCHEMA_VERSION)
+    );
+    assert!(record["payload_hash"]
+      .as_str()
+      .is_some_and(|hash| hash.starts_with("sha256:")));
     Ok(())
   }
 }

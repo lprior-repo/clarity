@@ -44,6 +44,7 @@ use crate::providers::{
   OpenCodeProviderOptions, SchemaField,
 };
 use crate::redaction;
+use crate::storage::{EventEnvelope, FjallEventStore, FjallStoreError};
 
 /// A planning bead (atomic work unit)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -334,32 +335,161 @@ fn map_extraction_error(error: ExtractionError) -> anyhow::Error {
   }
 }
 
-/// §22A.2 item 5: an essential provider field still carries a secret after the
-/// deterministic redaction pass, so the request is refused before it leaves the
-/// process.
-#[derive(Debug, thiserror::Error)]
-#[error("secret detected in provider request (§22A.2)")]
-pub struct SecretDetectedInProviderRequest;
+/// §22A.2 item 5: re-exported from the redaction module, where the provider
+/// request secret gate lives. Callers keep the stable `crate::server` path.
+pub use crate::redaction::SecretDetectedInProviderRequest;
 
-/// §22A.2 provider pre-request secret gate. Redacts every string leaf of the
-/// extraction context and refuses when the essential prompt carries a detectable
-/// secret, returning the redacted prompt for the provider call.
-fn gate_provider_request(
-  prompt_text: &str,
-  context: &mut ExtractionContext,
-) -> Result<String, anyhow::Error> {
-  // §22A.2 item 4: redact non-essential context string leaves in place.
-  redaction::redact_value(&mut context.extra);
-  // §22A.2 item 5: the prompt is the essential content the provider sees; refuse
-  // the request rather than leak a detectable secret.
-  if redaction::contains_unredactable(prompt_text) {
-    return Err(
-      anyhow::Error::new(SecretDetectedInProviderRequest)
-        .context("essential provider prompt carries a secret (§22A.2)"),
-    );
+/// §22A.2/§17A.9: durable commit context for the pre-request `AiCallRequested` audit event.
+///
+/// The event must be committed with `SyncAll` durability BEFORE the provider
+/// request leaves the process, so every AI call carries a tamper-evident,
+/// hash-chained record of the exact prompt hash that was sent.
+pub struct AiCallEmitContext {
+  store: Arc<FjallEventStore>,
+  session_id: String,
+}
+
+impl AiCallEmitContext {
+  /// Bind an already-opened event store to a session.
+  #[must_use]
+  pub fn new(store: Arc<FjallEventStore>, session_id: impl Into<String>) -> Self {
+    Self {
+      store,
+      session_id: session_id.into(),
+    }
   }
-  // No secret: hand the provider the deterministically redacted form.
-  Ok(redaction::redact(prompt_text).text)
+
+  /// Open the canonical Clarity event store (same root resolution as the CLI:
+  /// `CLARITY_FJALL_ROOT` or the local data directory) and bind it to a
+  /// session.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the store root cannot be resolved, created, or
+  /// opened — including another process holding the database.
+  pub fn open(session_id: impl Into<String>) -> Result<Self, anyhow::Error> {
+    Ok(Self::new(ai_call_store()?, session_id))
+  }
+
+  /// Session whose event log receives the `AiCallRequested` events.
+  #[must_use]
+  pub fn session_id(&self) -> &str {
+    &self.session_id
+  }
+}
+
+/// Maximum attempts to commit one `AiCallRequested` event under sequence
+/// contention. The provider request is refused if the event cannot be
+/// committed: no request may leave the process without its audit event
+/// (§22A.2).
+const AI_CALL_EMIT_MAX_ATTEMPTS: u32 = 3;
+
+/// Commit one `AiCallRequested` event (`SyncAll` durability) describing the
+/// provider request that is about to be made (§17A.9 payload shape).
+///
+/// Returns the committed event id. The event carries the canonical prompt hash
+/// of the exact prompt the provider will send, the redaction policy version,
+/// and `secret_scan_result: "pass"` — a failed scan refuses the request before
+/// this point, so a committed event always describes a request that passed the
+/// §22A.2 gate.
+///
+/// # Errors
+///
+/// Returns an error when the event cannot be committed after
+/// [`AI_CALL_EMIT_MAX_ATTEMPTS`] attempts; callers must then refuse the
+/// provider request.
+#[allow(clippy::too_many_arguments, clippy::unused_async)]
+async fn emit_ai_call_requested(
+  emit: &AiCallEmitContext,
+  prompt_hash: &str,
+  schema_hash: &str,
+  timeout_ms: u64,
+  provider: &str,
+  model: Option<&str>,
+) -> Result<String, anyhow::Error> {
+  let effect_id = uuid::Uuid::now_v7().to_string();
+  let mut envelope = EventEnvelope {
+    session_id: emit.session_id().to_string(),
+    seq: 0,
+    event_id: uuid::Uuid::now_v7().to_string(),
+    event_type: "AiCallRequested".to_string(),
+    payload: serde_json::json!({
+      "kind": "ai-call-requested",
+      "effect_id": effect_id,
+      "operation": "extract_fields",
+      "provider": provider,
+      "model": model,
+      "attempt_no": 1,
+      "max_attempts": AI_CALL_EMIT_MAX_ATTEMPTS,
+      "schema_hash": schema_hash,
+      "prompt_hash": prompt_hash,
+      "redaction_policy_version": redaction::REDACTION_POLICY_VERSION,
+      "secret_scan_result": "pass",
+      "input_event_ids": Vec::<String>::new(),
+      "timeout_ms": timeout_ms,
+    }),
+    created_at: chrono::Utc::now().to_rfc3339(),
+    idempotency_key: format!("ai:{}:{effect_id}:1", emit.session_id()),
+    schema_version: "1.0.0".to_string(),
+    actor: "System".to_string(),
+    prev_event_hash: None,
+    event_hash: None,
+  };
+
+  for attempt in 1..=AI_CALL_EMIT_MAX_ATTEMPTS {
+    // The store enforces strict contiguity: read the committed head, then
+    // append at head+1 (seq 0 for a fresh session).
+    let head = emit.store.load_events(emit.session_id())?;
+    envelope.seq = head.last().map_or(1, |event| event.seq.saturating_add(1));
+    match emit.store.append_event_sync_all(&envelope) {
+      Ok(()) => {
+        info!(
+          session = %emit.session_id(),
+          seq = envelope.seq,
+          attempt,
+          "AiCallRequested committed before provider request"
+        );
+        return Ok(envelope.event_id.clone());
+      }
+      Err(FjallStoreError::SequenceConflict { received }) => {
+        tracing_warn!(
+          session = %emit.session_id(),
+          received,
+          attempt,
+          "AiCallRequested sequence conflict; retrying after head reload"
+        );
+      }
+      Err(error) => {
+        return Err(
+          anyhow::Error::new(error).context("failed to commit AiCallRequested event (§22A.2)"),
+        );
+      }
+    }
+  }
+
+  Err(anyhow::anyhow!(
+    "AiCallRequested event could not be committed after {AI_CALL_EMIT_MAX_ATTEMPTS} attempts; \
+     provider request refused"
+  ))
+}
+
+/// Open the canonical Clarity event store, mirroring the CLI root resolution
+/// (`CLARITY_FJALL_ROOT` or the local data directory) and keeping the database
+/// root owner-only (`MASTER_DOC` §22: the event log is private).
+fn ai_call_store() -> Result<Arc<FjallEventStore>, anyhow::Error> {
+  let db_root = match std::env::var_os("CLARITY_FJALL_ROOT") {
+    Some(path) => std::path::PathBuf::from(path),
+    None => dirs::data_local_dir()
+      .map(|path| path.join("clarity").join("fjall"))
+      .ok_or_else(|| anyhow::anyhow!("could not resolve local data directory"))?,
+  };
+  std::fs::create_dir_all(&db_root)?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&db_root, std::fs::Permissions::from_mode(0o700));
+  }
+  Ok(Arc::new(FjallEventStore::open(&db_root)?))
 }
 
 /// Global AI provider singleton
@@ -750,17 +880,22 @@ pub fn get_ai_provider_status_server() -> Result<AiProviderDiagnostics, anyhow::
 /// # Arguments
 /// * `input` - Freeform text to extract fields from
 /// * `session_id` - Optional session identifier for rate limiting
+/// * `emit` - Pre-request audit context: the `AiCallRequested` event is
+///   committed (`SyncAll`) to this session's event log before the provider
+///   request leaves the process (§22A.2)
 ///
 /// # Returns
 /// * `Ok(ExtractedFields)` - Successfully extracted fields with confidence scores
 /// * `Err(anyhow::Error)` - Extraction failed or rate limited
 ///
 /// # Errors
-/// Returns `Err` if the input is empty, the rate limit is exceeded, or the
+/// Returns `Err` if the input is empty, the rate limit is exceeded, the §22A.2
+/// secret gate refuses the request, the audit event cannot be committed, or the
 /// underlying AI provider fails to extract fields.
 pub async fn extract_fields_server(
   input: String,
   session_id: Option<String>,
+  emit: &AiCallEmitContext,
 ) -> Result<ExtractedFields, anyhow::Error> {
   let session = session_id.as_deref().map_or("default", |s| s);
 
@@ -780,8 +915,26 @@ pub async fn extract_fields_server(
     extra: serde_json::json!({}),
   };
 
-  // Call provider
+  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
+  // essential secrets before anything leaves the process.
   let provider = ai_provider()?;
+  let prepared = OpenCodeProvider::prepare_request(&input, &context, None).map_err(|error| {
+    anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
+  })?;
+
+  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
+  // provider request leaves the process.
+  emit_ai_call_requested(
+    emit,
+    &prepared.prompt_hash,
+    &prepared.schema_hash,
+    prepared.timeout_ms,
+    provider.provider_name(),
+    provider.model().map(String::as_str),
+  )
+  .await?;
+
+  // Call provider
   let result = provider
     .extract_fields(&input, &context)
     .await
@@ -804,18 +957,23 @@ pub async fn extract_fields_server(
 /// * `field` - The type of field to suggest
 /// * `context` - Extraction context with prior answers
 /// * `session_id` - Optional session identifier for rate limiting
+/// * `emit` - Pre-request audit context: the `AiCallRequested` event is
+///   committed (`SyncAll`) to this session's event log before the provider
+///   request leaves the process (§22A.2)
 ///
 /// # Returns
 /// * `Ok(String)` - Suggested content for the field
 /// * `Err(anyhow::Error)` - Suggestion failed or rate limited
 ///
 /// # Errors
-/// Returns `Err` if the rate limit is exceeded, or the underlying AI provider
-/// fails to generate a suggestion.
+/// Returns `Err` if the rate limit is exceeded, the §22A.2 secret gate refuses
+/// the request, the audit event cannot be committed, or the underlying AI
+/// provider fails to generate a suggestion.
 pub async fn suggest_field_server(
   field: FieldType,
   context: ExtractionContext,
   session_id: Option<String>,
+  emit: &AiCallEmitContext,
 ) -> Result<String, anyhow::Error> {
   let session = session_id.as_deref().map_or("default", |s| s);
 
@@ -843,13 +1001,28 @@ pub async fn suggest_field_server(
       .map_or("", |s| s)
   );
 
-  // §22A.2: scan and redact the essential prompt + context before the provider
-  // request leaves the process.
-  let mut context = context;
-  let prompt_text = gate_provider_request(&prompt_text, &mut context)?;
+  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
+  // essential secrets before anything leaves the process. `context.extra`
+  // never reaches the provider (field minimization).
+  let provider = ai_provider()?;
+  let prepared =
+    OpenCodeProvider::prepare_request(&prompt_text, &context, Some(&schema)).map_err(|error| {
+      anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
+    })?;
+
+  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
+  // provider request leaves the process.
+  emit_ai_call_requested(
+    emit,
+    &prepared.prompt_hash,
+    &prepared.schema_hash,
+    prepared.timeout_ms,
+    provider.provider_name(),
+    provider.model().map(String::as_str),
+  )
+  .await?;
 
   // Call provider
-  let provider = ai_provider()?;
   let result = provider
     .extract_fields_with_schema(&prompt_text, &schema, &context)
     .await
@@ -972,6 +1145,9 @@ pub async fn calculate_quality_server(
 /// # Arguments
 /// * `persona_text` - The persona description to validate
 /// * `session_id` - Optional session identifier for rate limiting
+/// * `emit` - Pre-request audit context: the `AiCallRequested` event is
+///   committed (`SyncAll`) to this session's event log before the provider
+///   request leaves the process (§22A.2)
 ///
 /// # Returns
 /// * `Ok(StrawManValidation)` - Validation result with detected traps and suggestions
@@ -996,6 +1172,7 @@ pub async fn calculate_quality_server(
 pub async fn validate_straw_man_traps_server(
   persona_text: String,
   session_id: Option<String>,
+  emit: &AiCallEmitContext,
 ) -> Result<StrawManValidation, anyhow::Error> {
   let session = session_id.as_deref().map_or("default", |s| s);
 
@@ -1098,12 +1275,27 @@ pub async fn validate_straw_man_traps_server(
         Provide specific suggestions for any detected traps."
   );
 
-  // §22A.2: scan and redact before the provider request leaves the process.
-  let mut context = context;
-  let analysis_prompt = gate_provider_request(&analysis_prompt, &mut context)?;
+  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
+  // essential secrets before anything leaves the process.
+  let provider = ai_provider()?;
+  let prepared = OpenCodeProvider::prepare_request(&analysis_prompt, &context, Some(&schema))
+    .map_err(|error| {
+      anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
+    })?;
+
+  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
+  // provider request leaves the process.
+  emit_ai_call_requested(
+    emit,
+    &prepared.prompt_hash,
+    &prepared.schema_hash,
+    prepared.timeout_ms,
+    provider.provider_name(),
+    provider.model().map(String::as_str),
+  )
+  .await?;
 
   // Call AI provider
-  let provider = ai_provider()?;
   let result = provider
     .extract_fields_with_schema(&analysis_prompt, &schema, &context)
     .await
@@ -1157,6 +1349,9 @@ pub async fn validate_straw_man_traps_server(
 /// # Arguments
 /// * `scenario` - The scenario field containing trigger, `value_moment`, and feeling
 /// * `session_id` - Optional session identifier for rate limiting
+/// * `emit` - Pre-request audit context: the `AiCallRequested` event is
+///   committed (`SyncAll`) to this session's event log before the provider
+///   request leaves the process (§22A.2)
 ///
 /// # Returns
 /// * `Ok(HolePunchingResults)` - Results showing which holes have been addressed
@@ -1187,6 +1382,7 @@ pub async fn validate_straw_man_traps_server(
 pub async fn validate_hole_punching_server(
   scenario: ScenarioField,
   session_id: Option<String>,
+  emit: &AiCallEmitContext,
 ) -> Result<HolePunchingResults, anyhow::Error> {
   let session = session_id.as_deref().map_or("default", |s| s);
 
@@ -1204,12 +1400,27 @@ pub async fn validate_hole_punching_server(
   let context = build_hole_punching_context(schema.clone());
   let analysis_prompt = build_hole_punching_prompt(&scenario);
 
-  // §22A.2: scan and redact before the provider request leaves the process.
-  let mut context = context;
-  let analysis_prompt = gate_provider_request(&analysis_prompt, &mut context)?;
+  // §22A.2: minimize, wrap, and scan-gate the request; refuse unredactable
+  // essential secrets before anything leaves the process.
+  let provider = ai_provider()?;
+  let prepared = OpenCodeProvider::prepare_request(&analysis_prompt, &context, Some(&schema))
+    .map_err(|error| {
+      anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
+    })?;
+
+  // §17A.9/§22A.2: commit the AiCallRequested audit event (SyncAll) BEFORE the
+  // provider request leaves the process.
+  emit_ai_call_requested(
+    emit,
+    &prepared.prompt_hash,
+    &prepared.schema_hash,
+    prepared.timeout_ms,
+    provider.provider_name(),
+    provider.model().map(String::as_str),
+  )
+  .await?;
 
   // Call AI provider
-  let provider = ai_provider()?;
   let result = provider
     .extract_fields_with_schema(&analysis_prompt, &schema, &context)
     .await
@@ -1850,47 +2061,103 @@ mod integration_tests {
   use crate::providers::FieldExtraction;
   use serde_json::json;
 
-  /// §22A.2: a prompt carrying a detectable secret is refused before the provider
-  /// request leaves the process, and the context leaves are redacted regardless.
+  /// §22A.2: essential user text carrying a detectable secret is refused before
+  /// the provider request leaves the process; non-essential context leaves and
+  /// schema descriptions are minimized/redacted, never sent raw.
   #[test]
   fn secret_gate_refuses_prompt_carrying_token() {
     let token = "ghp_0123456789abcdef0123456789abcdefABCD";
-    let mut context = ExtractionContext {
+    let context = ExtractionContext {
       document_type: None,
       locale: None,
       schema: None,
       extra: json!({ "prior_answers": format!("key={token}") }),
     };
     let prompt = format!("Suggest a field given prior answer: {token}");
-    let err = gate_provider_request(&prompt, &mut context).unwrap_err();
+    let err = OpenCodeProvider::prepare_request(&prompt, &context, None).unwrap_err();
     assert!(
-      err
-        .downcast_ref::<SecretDetectedInProviderRequest>()
-        .is_some(),
+      matches!(err, SecretDetectedInProviderRequest),
       "expected SecretDetectedInProviderRequest, got {err:?}"
     );
-    // Context leaves were redacted before the refusal.
-    let redacted_extra = context.extra.to_string();
-    assert!(!redacted_extra.contains(token), "context leaked raw token");
-    assert!(
-      redacted_extra.contains("REDACTED_SECRET"),
-      "context not redacted"
-    );
+    // Non-essential context never reaches the prompt even on the clean path.
+    let clean = OpenCodeProvider::prepare_request("clean input", &context, None).expect("ok");
+    assert!(!clean.prompt.contains(token));
+    assert!(!clean.prompt.contains("prior_answers"));
   }
 
-  /// §22A.2: a secret-free prompt passes through with deterministic redaction
-  /// normalization applied to the context leaves.
+  /// §22A.2: a secret-free request passes the gate with a deterministic,
+  /// canonical prompt and schema hash.
   #[test]
   fn secret_gate_passes_clean_prompt() {
-    let mut context = ExtractionContext {
+    let context = ExtractionContext {
       document_type: None,
       locale: None,
       schema: None,
       extra: json!({ "prior_answers": "I want faster deploys" }),
     };
     let prompt = "Suggest a field given prior answer: I want faster deploys";
-    let gated = gate_provider_request(prompt, &mut context).unwrap();
-    assert_eq!(gated, prompt, "clean prompt must pass through unchanged");
+    let prepared = OpenCodeProvider::prepare_request(prompt, &context, None).expect("clean ok");
+    assert!(prepared.prompt.contains("I want faster deploys"));
+    assert!(prepared.prompt_hash.starts_with("sha256:"));
+    assert!(prepared.schema_hash.starts_with("sha256:"));
+    // The sent prompt is the wrapped form, never the bare interpolation.
+    assert!(!prepared.prompt.trim_end().ends_with(prompt));
+    assert!(prepared.prompt.contains("<<<CLARITY_USER_DATA_"));
+  }
+
+  /// §22A.2/§17A.9: the `AiCallRequested` audit event commits with `SyncAll`
+  /// durability before the provider request, carrying the canonical prompt hash,
+  /// redaction policy version, and a passing secret-scan result.
+  #[tokio::test]
+  async fn ai_call_requested_event_commits_before_provider_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FjallEventStore::open(dir.path()).expect("store opens"));
+    let emit = AiCallEmitContext::new(Arc::clone(&store), "session-ai-call");
+    let context = ExtractionContext {
+      document_type: Some("discover_phase".to_string()),
+      locale: None,
+      schema: None,
+      extra: json!({}),
+    };
+    let prepared =
+      OpenCodeProvider::prepare_request("audit me", &context, None).expect("clean input");
+
+    let event_id = emit_ai_call_requested(
+      &emit,
+      &prepared.prompt_hash,
+      &prepared.schema_hash,
+      prepared.timeout_ms,
+      "opencode",
+      Some("claude-sonnet-4-5"),
+    )
+    .await
+    .expect("event commits");
+
+    let events = store.load_events(emit.session_id()).expect("loads");
+    assert_eq!(events.len(), 1, "exactly one AiCallRequested event");
+    let event = &events[0];
+    assert_eq!(event.event_type, "AiCallRequested");
+    assert_eq!(event.seq, 1);
+    assert_eq!(event.event_id, event_id);
+    assert_eq!(event.payload["kind"], "ai-call-requested");
+    assert_eq!(event.payload["prompt_hash"], prepared.prompt_hash);
+    assert_eq!(event.payload["schema_hash"], prepared.schema_hash);
+    assert_eq!(event.payload["secret_scan_result"], "pass");
+    assert_eq!(
+      event.payload["redaction_policy_version"],
+      redaction::REDACTION_POLICY_VERSION
+    );
+    assert_eq!(event.payload["provider"], "opencode");
+    assert_eq!(event.payload["model"], "claude-sonnet-4-5");
+    assert_eq!(event.payload["attempt_no"], 1);
+    assert_eq!(event.payload["max_attempts"], 3);
+    assert!(
+      event.idempotency_key.starts_with("ai:session-ai-call:"),
+      "idempotency key must be session-scoped: {}",
+      event.idempotency_key
+    );
+    // The store seals the hash chain on commit.
+    assert!(event.event_hash.is_some(), "event hash sealed by store");
   }
 
   /// Test rate limiter allows requests under limit

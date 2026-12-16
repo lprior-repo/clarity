@@ -78,6 +78,19 @@ impl SessionState {
     )
   }
 
+  /// §8A.2 absorbing states: once committed, later non-absorbing events must not
+  /// regress the derived state head. Unlike [`Self::is_terminal`], this also
+  /// covers `RecoveredDegraded` (a degraded state that blocks commands but is
+  /// not a product terminal). Used by [`monotonic_state`] so bead/reviewer
+  /// bookkeeping appended after a terminal cannot mask the terminal head.
+  #[must_use]
+  pub const fn is_absorbing(self) -> bool {
+    matches!(
+      self,
+      Self::SpecComplete | Self::InterviewExhausted | Self::Aborted | Self::RecoveredDegraded
+    )
+  }
+
   /// §8A.2 canonical event-type -> session-state derivation. The CLI shells
   /// delegate to this so the reducer is the single source of truth for state
   /// derivation (§8A.0 reducer-first rule). Unknown event types yield `None` so
@@ -188,6 +201,10 @@ pub enum ReducerError {
   BdUnavailable,
   UnsafePathRejected,
   ProjectionOutOfSync,
+  /// §14A.7 / §19A.5: a reviewer's verdict cites evidence that is structurally
+  /// invalid (a passing gate cites no proving event). Surfaces the named variant
+  /// instead of the bare `"invalid_evidence"` string the review checker returns.
+  ReviewerEvidenceInvalid,
 }
 
 impl ReducerError {
@@ -209,6 +226,7 @@ impl ReducerError {
       Self::BdUnavailable => "BdUnavailable",
       Self::UnsafePathRejected => "UnsafePathRejected",
       Self::ProjectionOutOfSync => "ProjectionOutOfSync",
+      Self::ReviewerEvidenceInvalid => "ReviewerEvidenceInvalid",
     }
   }
 
@@ -221,8 +239,12 @@ impl ReducerError {
       Self::CommandNotAllowedInState | Self::SkipLimitExceeded => 3,
       // §6A.2 row 2 — CLI usage / oversized input.
       Self::InputTooLarge => 2,
-      // §6A.2 row 5 — schema / artifact validation failure.
-      Self::SchemaValidationFailed | Self::ArtifactGenerationIncomplete => 5,
+      // §6A.2 row 5 — schema / artifact validation failure. Structurally invalid
+      // reviewer evidence (a passing gate citing no proving event) is a schema-
+      // validation failure, not a gate threshold failure.
+      Self::SchemaValidationFailed
+      | Self::ArtifactGenerationIncomplete
+      | Self::ReviewerEvidenceInvalid => 5,
       // §6A.2 row 4 — hard gate failure (gate threshold, reviewer panel, missing evidence).
       Self::GateScoreBelowThreshold | Self::ReviewerFailed => 4,
       // §6A.2 row 6 — lock / concurrency failure.
@@ -238,6 +260,13 @@ impl ReducerError {
     }
   }
 }
+
+/// §6A.2 row 8 is reserved for AI/provider failure. The local compile flow never
+/// executes a live `ProviderCall` effect, so no reducer rejection maps to exit 8
+/// yet; this constant documents the reservation so the exit taxonomy stays
+/// complete and the row is not silently reused for another failure family.
+#[allow(dead_code)]
+const EXIT_AI_PROVIDER_FAILURE: u8 = 8;
 
 /// Required lock action (§8A.0 decision field 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +315,7 @@ pub const REQUIRED_GATES: [&str; 7] = [
 /// reviewer so a failing gate drives its owning reviewer's confidence below the
 /// §14A.3 0.75 floor. The local compile flow has no live LLM panel; confidence is
 /// derived deterministically from the gate evidence each reviewer owns.
-const REVIEWER_GATE: [(&str, &str); 6] = [
+pub const REVIEWER_GATE: [(&str, &str); 6] = [
   ("wardley", "vorp"),
   ("munger", "hole-punching"),
   ("security", "straw-man"),
@@ -394,18 +423,45 @@ impl ValidatedInput {
       .collect()
   }
 
-  /// §14A.3 confidence for one reviewer, derived from the gate they own.
+  /// §8A.4 / §14A: derive a reviewer's confidence from the committed evidence
+  /// coverage for the gate they own. A reviewer passes only when the owning gate
+  /// passed AND at least one of the gate's cited `evidence_event_ids` is present
+  /// in the committed prefix; otherwise the reviewer falls below the §14A.3 floor.
+  /// This is what keeps `SpecComplete` unreachable from bare gate prose with no
+  /// real reviewer work — the terminal chain emits one committed
+  /// `ReviewerReportCommitted` per reviewer carrying this confidence and the
+  /// coverage, and readiness consumes those rather than a self-certified pass.
   #[must_use]
-  pub fn reviewer_confidence(&self, reviewer: &str) -> f64 {
+  pub fn reviewer_confidence(&self, reviewer: &str, prefix: &[EventEnvelope]) -> f64 {
+    if self.reviewer_coverage(reviewer, prefix).is_empty() {
+      REVIEWER_CONF_FAIL
+    } else {
+      REVIEWER_CONF_PASS
+    }
+  }
+
+  /// §14A.3/F1: evidence ids from the reviewer's owning gate that are actually
+  /// present in the committed prefix. Empty when the gate did not pass or cites
+  /// no committed proving evidence.
+  #[must_use]
+  pub fn reviewer_coverage(&self, reviewer: &str, prefix: &[EventEnvelope]) -> Vec<String> {
     let gate = REVIEWER_GATE
       .iter()
       .find(|(name, _)| *name == reviewer)
       .map_or("", |(_, gate)| *gate);
-    if self.gate_passed(gate) {
-      REVIEWER_CONF_PASS
-    } else {
-      REVIEWER_CONF_FAIL
+    let Some(g) = self.gates.iter().find(|g| g.gate_id == gate) else {
+      return Vec::new();
+    };
+    if !g.passed {
+      return Vec::new();
     }
+    let present: std::collections::BTreeSet<&str> =
+      prefix.iter().map(|e| e.event_id.as_str()).collect();
+    g.evidence_event_ids
+      .iter()
+      .filter(|id| present.contains(id.as_str()))
+      .cloned()
+      .collect()
   }
 }
 
@@ -587,6 +643,77 @@ fn prefix_is_contiguous(prefix: &[EventEnvelope]) -> bool {
 
 fn next_base_seq(prefix: &[EventEnvelope]) -> u64 {
   prefix.last().map_or(1, |e| e.seq + 1)
+}
+
+/// §8A.2 monotonic derived head.
+///
+/// Fold `after_event` results over the state-bearing events of a committed log.
+/// The last state-bearing event wins, except once an absorbing state
+/// ([`SessionState::is_absorbing`]) is committed,
+/// later non-absorbing events (bead generation, reviewer bookkeeping) cannot
+/// regress the head. This keeps a trailing `BeadGenerationRequested` (which
+/// derives `Reviewing`) after `SpecCompleted` from masking the terminal state.
+#[must_use]
+pub fn monotonic_state(states: impl Iterator<Item = SessionState>) -> SessionState {
+  let mut acc = SessionState::New;
+  for s in states {
+    if acc.is_absorbing() && !s.is_absorbing() {
+      continue;
+    }
+    acc = s;
+  }
+  acc
+}
+
+/// §9: the normal-questioning budget.
+///
+/// Seed, AI-generated, follow-up and skip-replacement normal questions all count
+/// toward this cap; reviewer-repair questions do not. When the cap is reached, normal questioning freezes and the
+/// session routes to the six-reviewer panel instead of asking another normal
+/// question. The shipped bank is smaller than the cap, so the cap is a
+/// spec-level bound that binds only if the bank grows.
+pub const NORMAL_QUESTIONING_CAP: u32 = 100;
+
+/// Count committed normal-kind `UserAnswerRecorded` events in the prefix (§9
+/// budget accounting). Repair questions carry a different `question_kind` and
+/// are excluded.
+#[must_use]
+pub fn normal_answer_count(prefix: &[EventEnvelope]) -> u32 {
+  let count = prefix
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded")
+    .filter(|e| e.payload.get("question_kind").and_then(Value::as_str) == Some("normal"))
+    .count();
+  u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// §14A.3/F1: the evidence ids from a reviewer's owning gate that are actually
+/// present in the committed prefix. Empty when the gate did not pass or cites no
+/// committed proving evidence — the reviewer then falls below the confidence
+/// floor instead of self-certifying a pass from prose.
+fn reviewer_coverage(
+  input: &ValidatedInput,
+  prefix: &[EventEnvelope],
+  reviewer: &str,
+) -> Vec<String> {
+  let gate_id = REVIEWER_GATE
+    .iter()
+    .find(|(name, _)| *name == reviewer)
+    .map_or("", |(_, gate)| *gate);
+  let Some(gate) = input.gates.iter().find(|g| g.gate_id == gate_id) else {
+    return Vec::new();
+  };
+  if !gate.passed {
+    return Vec::new();
+  }
+  let present: std::collections::BTreeSet<&str> =
+    prefix.iter().map(|e| e.event_id.as_str()).collect();
+  gate
+    .evidence_event_ids
+    .iter()
+    .filter(|id| present.contains(id.as_str()))
+    .cloned()
+    .collect()
 }
 
 fn cmd_start(current: SessionState, ctx: &BuildCtx, sid: &str) -> ReducerDecision {

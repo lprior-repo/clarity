@@ -48,7 +48,7 @@
 //!   `{"id", "participant", "date"? (RFC3339), "outcome"?, "signal_strength"?,
 //!   "source_answer_id"?, "signals": [{"content", "type", "strength",
 //!   "quote"?}]}` where `type` is one of the nine
-//!   [`crate::pme::discover::cdi_logger::SignalType`] names (snake_case),
+//!   [`crate::pme::discover::cdi_logger::SignalType`] names (`snake_case`),
 //!   `strength` is `high|low|mixed`, and `outcome` is
 //!   `completed|partial|not_qualified|declined|no_response|rescheduled`.
 //! - `nfr`: `{"persona": "startup|enterprise|consumer_app|internal_tool",
@@ -116,7 +116,7 @@ impl AntithesisPoint {
   }
 }
 
-fn invalid_point() -> AntithesisPoint {
+const fn invalid_point() -> AntithesisPoint {
   AntithesisPoint {
     statement: String::new(),
     failure_categories: Vec::new(),
@@ -142,7 +142,7 @@ pub struct CdiEvidence {
 impl CdiEvidence {
   /// CDI evidence that was not recorded.
   #[must_use]
-  pub fn missing() -> Self {
+  pub const fn missing() -> Self {
     Self {
       recorded: false,
       output: None,
@@ -178,7 +178,7 @@ pub struct NfrTradeoffs {
 impl NfrTradeoffs {
   /// NFR tradeoffs that were not recorded.
   #[must_use]
-  pub fn missing() -> Self {
+  pub const fn missing() -> Self {
     Self {
       recorded: false,
       persona: None,
@@ -482,7 +482,7 @@ fn parse_limitations(extra: &Value) -> ([HumanLimitation; 3], [f64; 3]) {
     if let Some(candidate) = HumanLimitation::all()
       .iter()
       .copied()
-      .find(|kind| !limitations.contains(&kind))
+      .find(|kind| !limitations.contains(kind))
     {
       limitations[index] = candidate;
       severities[index] = 0.0;
@@ -528,14 +528,14 @@ fn parse_cdi_evidence(extra: &Value) -> CdiEvidence {
     })
     .collect();
   let entries: Vec<CdiEntry> = items.iter().filter_map(parse_cdi_entry).collect();
-  match CdiLogger::log_entries(entries) {
-    Ok(output) => CdiEvidence {
+  CdiLogger::log_entries(entries).map_or_else(
+    |_| CdiEvidence::missing(),
+    |output| CdiEvidence {
       recorded: true,
       output: Some(output),
       source_answer_ids,
     },
-    Err(_) => CdiEvidence::missing(),
-  }
+  )
 }
 
 fn parse_cdi_entry(item: &Value) -> Option<CdiEntry> {
@@ -548,13 +548,11 @@ fn parse_cdi_entry(item: &Value) -> Option<CdiEntry> {
     .get("date")
     .and_then(Value::as_str)
     .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-    .map(|parsed| parsed.with_timezone(&Utc))
-    .unwrap_or_else(Utc::now);
+    .map_or_else(Utc::now, |parsed| parsed.with_timezone(&Utc));
   let outcome = item
     .get("outcome")
     .and_then(Value::as_str)
-    .map(parse_outcome)
-    .unwrap_or(InterviewOutcome::Completed);
+    .map_or(InterviewOutcome::Completed, parse_outcome);
   let signal_strength = item
     .get("signal_strength")
     .and_then(Value::as_str)
@@ -613,7 +611,6 @@ fn parse_signal_type(raw: &str) -> Option<SignalType> {
 
 fn parse_outcome(raw: &str) -> InterviewOutcome {
   match raw.trim().to_ascii_lowercase().as_str() {
-    "completed" => InterviewOutcome::Completed,
     "partial" => InterviewOutcome::Partial,
     "not_qualified" => InterviewOutcome::NotQualified,
     "declined" => InterviewOutcome::Declined,
