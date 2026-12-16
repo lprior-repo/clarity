@@ -234,7 +234,7 @@ impl RateLimiter {
     // timestamps stay in the window instead of being silently dropped — the
     // old `checked_sub(...).map_or(now, ...)` clamp discarded every entry and
     // let the limiter never reject (F1).
-    let in_window = |timestamp: Instant| now.saturating_duration_since(timestamp) < window;
+    let in_window = |timestamp: Instant| rate_limit_in_window(now, timestamp, window);
     let mut requests = self.requests.write().await;
 
     // Evict sessions whose activity has aged out of the window so a long-lived
@@ -265,6 +265,28 @@ impl RateLimiter {
 
 /// Global rate limiter instance
 static RATE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(10));
+
+/// Pure sliding-window predicate: a timestamp is in-window iff its age relative
+/// to `now` is strictly less than `window`. `saturating_duration_since` keeps
+/// timestamps younger than the monotonic clock's epoch instead of dropping them
+/// (the F1 regression the old `checked_sub(...).map_or(now, ...)` clamp caused).
+fn rate_limit_in_window(now: Instant, timestamp: Instant, window: Duration) -> bool {
+  now.saturating_duration_since(timestamp) < window
+}
+
+/// Block until the monotonic clock is at least `secs` past boot so `checked_sub`
+/// yields genuinely aged timestamps. `Instant` is boot-relative (`CLOCK_MONOTONIC`),
+/// so a freshly booted host would otherwise make "aged out" assertions flaky.
+fn monotonic_at_least_secs_ago(secs: u64) -> Instant {
+  let need = Duration::from_secs(secs);
+  loop {
+    let now = Instant::now();
+    if now.checked_sub(need).is_some() {
+      return now;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+  }
+}
 
 /// Check rate limit for a session, returning a formatted error if limited.
 ///
@@ -1874,6 +1896,69 @@ mod integration_tests {
     // Clean up
     limiter.requests.write().await.remove("session1");
     limiter.requests.write().await.remove("session2");
+  }
+
+  /// F1 regression: the sliding-window predicate keeps entries younger than the
+  /// window regardless of the monotonic clock's epoch, and drops entries aged
+  /// out. Deterministic — the old `checked_sub(...).map_or(now, ...)` clamp fails
+  /// the "young clock keeps the entry" assertions below.
+  #[test]
+  fn test_rate_limit_in_window_boundaries() {
+    let window = Duration::from_mins(1);
+    let now = monotonic_at_least_secs_ago(62);
+
+    // Younger than the window → kept (the branch the old clamp dropped).
+    assert!(rate_limit_in_window(now, now, window));
+    assert!(rate_limit_in_window(
+      now,
+      now.checked_sub(Duration::from_secs(59)).unwrap_or(now),
+      window
+    ));
+
+    // Aged out → dropped.
+    assert!(!rate_limit_in_window(
+      now,
+      now.checked_sub(Duration::from_secs(61)).unwrap_or(now),
+      window
+    ));
+
+    // Exactly at the boundary (60s) → dropped, matching the old behaviour.
+    assert!(!rate_limit_in_window(
+      now,
+      now.checked_sub(Duration::from_mins(1)).unwrap_or(now),
+      window
+    ));
+
+    // Timestamp ahead of the monotonic clock saturates to zero age → kept.
+    let future = now.checked_add(Duration::from_secs(5)).unwrap_or(now);
+    assert!(rate_limit_in_window(now, future, window));
+  }
+
+  /// F2 regression: a session whose activity has aged out of the window is
+  /// evicted from the limiter map on the next visit, keeping the map bounded by
+  /// sessions active within the window. Deleting the `retain` eviction would
+  /// leave the stale session behind and fail the length assertion.
+  #[tokio::test]
+  async fn test_rate_limiter_evicts_aged_out_session() {
+    let limiter = RateLimiter::new(2);
+    let now = monotonic_at_least_secs_ago(62);
+
+    // Session A is stamped >60s old (aged out of the window).
+    {
+      let mut requests = limiter.requests.write().await;
+      requests.insert(
+        "sessionA".to_string(),
+        vec![now.checked_sub(Duration::from_secs(61)).unwrap_or(now)],
+      );
+    }
+
+    // Visiting session B triggers eviction of the stale session A.
+    assert!(limiter.check_rate_limit("sessionB").await.is_ok());
+
+    let requests = limiter.requests.read().await;
+    assert_eq!(requests.len(), 1, "aged-out session should be evicted");
+    assert!(requests.contains_key("sessionB"));
+    drop(requests);
   }
 
   /// Test extraction context serialization

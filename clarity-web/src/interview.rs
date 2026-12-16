@@ -681,6 +681,15 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
   summary(CMD, &new_id, &events)
 }
 
+/// List sessions one page at a time, ordered by recency, with an opaque cursor.
+///
+/// # Pagination caveat (F11)
+///
+/// The cursor is a snapshot-less offset over the recency-ordered head log: a
+/// session whose head advances between two `sessions list` calls can cross the
+/// page boundary and vanish from the listing until it is re-fetched. This is
+/// inherent to cursor pagination without a stable snapshot; re-listing from the
+/// start converges.
 pub fn list(limit: usize, after: Option<&str>) -> Output {
   const CMD: &str = "sessions list";
   let store = open_store(CMD, None)?;

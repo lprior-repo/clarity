@@ -94,14 +94,22 @@ impl VorpScore {
   /// Create a new VORP score.
   #[must_use]
   pub fn new(value_score: f64, obvious_score: f64, real_score: f64, possible_score: f64) -> Self {
-    let score = (value_score + obvious_score + real_score + possible_score) / 4.0;
+    // Clamp each dimension first so `score` is the mean of the same clamped values
+    // exposed via `weakest_dimension()`/`passes()` (F8: previously the mean was
+    // taken over raw dims while the per-dimension fields were clamped, which
+    // diverged whenever a heuristic dim exceeded 1.0).
+    let value_score = round_score(value_score.clamp(0.0, 1.0));
+    let obvious_score = round_score(obvious_score.clamp(0.0, 1.0));
+    let real_score = round_score(real_score.clamp(0.0, 1.0));
+    let possible_score = round_score(possible_score.clamp(0.0, 1.0));
+    let score = round_score((value_score + obvious_score + real_score + possible_score) / 4.0);
 
     Self {
-      score: round_score(score.clamp(0.0, 1.0)),
-      value_score: round_score(value_score.clamp(0.0, 1.0)),
-      obvious_score: round_score(obvious_score.clamp(0.0, 1.0)),
-      real_score: round_score(real_score.clamp(0.0, 1.0)),
-      possible_score: round_score(possible_score.clamp(0.0, 1.0)),
+      score,
+      value_score,
+      obvious_score,
+      real_score,
+      possible_score,
       replacement_comparison: String::new(),
       justification: String::new(),
     }
