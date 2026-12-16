@@ -5,7 +5,13 @@
 #![warn(clippy::nursery)]
 #![forbid(unsafe_code)]
 
+use crate::pme::discover::persona_forge::HumanLimitation;
 use serde::{Deserialize, Serialize};
+
+/// Minimum average severity of modeled human limitations for a persona to
+/// count as realistic (§12 HumanLimitation↔StrawManTrap composition).
+/// Mirrors the `PersonaForge` insufficiency floor.
+pub const MIN_REALISM_SEVERITY: f64 = 0.3;
 
 /// Straw Man trap types that indicate unrealistic user persona assumptions.
 ///
@@ -85,6 +91,53 @@ impl StrawManTrap {
       Self::StoicMonk => "tolerating immense friction?",
       Self::YourClone => "has your system knowledge?",
     }
+  }
+
+  /// Human limitations that contradict this trap (§12 HumanLimitation↔
+  /// StrawManTrap composition): modeling any of them makes the trap
+  /// behavior unrealistic for the persona.
+  #[must_use]
+  pub const fn contradicted_by(self) -> &'static [HumanLimitation] {
+    match self {
+      // A risk-averse user protects their own interests; they do not act
+      // against them.
+      Self::IrrationalActor => &[HumanLimitation::RiskAverse],
+      // A risk-averse user resists change; they do not love everything.
+      Self::ManicPixieDreamUser => &[HumanLimitation::RiskAverse],
+      // Lazy, distracted, and impatient users abandon friction; they are not
+      // stoic monks.
+      Self::StoicMonk => &[
+        HumanLimitation::Lazy,
+        HumanLimitation::Distracted,
+        HumanLimitation::Impatient,
+      ],
+      // Forgetful users do not carry the developer's system knowledge.
+      Self::YourClone => &[HumanLimitation::Forgetful],
+    }
+  }
+}
+
+/// Validate a persona's modeled human limitations against the straw man
+/// traps (§12 HumanLimitation↔StrawManTrap composition).
+///
+/// A persona that models no friction at all, or whose limitations average
+/// below [`MIN_REALISM_SEVERITY`], falls into the [`StrawManTrap::StoicMonk`]
+/// trap: real users abandon products at the first sign of difficulty, so
+/// insufficient modeled friction is an unrealistic persona.
+#[must_use]
+pub fn validate_limitations(limitations: &[(HumanLimitation, f64)]) -> StrawManValidation {
+  if limitations.is_empty() {
+    return StrawManValidation::new(vec![StrawManTrap::StoicMonk]);
+  }
+  let total: f64 = limitations
+    .iter()
+    .map(|(_, severity)| severity.clamp(0.0, 1.0))
+    .sum();
+  let average = total / limitations.len() as f64;
+  if average < MIN_REALISM_SEVERITY {
+    StrawManValidation::new(vec![StrawManTrap::StoicMonk])
+  } else {
+    StrawManValidation::passing()
   }
 }
 
@@ -300,5 +353,72 @@ mod tests {
     assert_eq!(parsed.traps_detected.len(), 2);
     assert!(!parsed.passed);
     Ok(())
+  }
+
+  #[test]
+  fn test_contradicted_by_maps_limitations_to_traps() {
+    assert!(StrawManTrap::StoicMonk
+      .contradicted_by()
+      .contains(&HumanLimitation::Lazy));
+    assert!(StrawManTrap::StoicMonk
+      .contradicted_by()
+      .contains(&HumanLimitation::Distracted));
+    assert!(StrawManTrap::StoicMonk
+      .contradicted_by()
+      .contains(&HumanLimitation::Impatient));
+    assert!(StrawManTrap::IrrationalActor
+      .contradicted_by()
+      .contains(&HumanLimitation::RiskAverse));
+    assert!(StrawManTrap::YourClone
+      .contradicted_by()
+      .contains(&HumanLimitation::Forgetful));
+    // Every trap names at least one contradicting limitation.
+    for trap in StrawManTrap::all() {
+      assert!(
+        !trap.contradicted_by().is_empty(),
+        "trap {trap:?} should be contradictable"
+      );
+    }
+  }
+
+  #[test]
+  fn test_validate_limitations_empty_fails_as_stoic_monk() {
+    let validation = validate_limitations(&[]);
+    assert!(!validation.passed);
+    assert!(validation.has_trap(StrawManTrap::StoicMonk));
+    assert!(validation.is_valid());
+  }
+
+  #[test]
+  fn test_validate_limitations_below_floor_fails() {
+    let limitations = [
+      (HumanLimitation::Lazy, 0.1),
+      (HumanLimitation::Distracted, 0.2),
+      (HumanLimitation::Impatient, 0.1),
+    ];
+    let validation = validate_limitations(&limitations);
+    assert!(!validation.passed);
+    assert!(validation.has_trap(StrawManTrap::StoicMonk));
+  }
+
+  #[test]
+  fn test_validate_limitations_realistic_passes() {
+    let limitations = [
+      (HumanLimitation::Lazy, 0.8),
+      (HumanLimitation::Distracted, 0.6),
+      (HumanLimitation::RiskAverse, 0.7),
+    ];
+    let validation = validate_limitations(&limitations);
+    assert!(validation.passed);
+    assert_eq!(validation.trap_count(), 0);
+  }
+
+  #[test]
+  fn test_validate_limitations_clamps_severities() {
+    // Out-of-range severities are clamped before averaging; a persona of
+    // extreme values still averages above the floor.
+    let limitations = [(HumanLimitation::Lazy, 5.0), (HumanLimitation::Lazy, -3.0)];
+    let validation = validate_limitations(&limitations);
+    assert!(validation.passed);
   }
 }
