@@ -198,7 +198,7 @@ Treat as **X** (exercise-only) unless it contains a verified-internal algorithm.
 | `target/` | build artifacts. |
 | `e2e-tests/` | integration tests; covered by `hands-on-qa`, not proofs. |
 | Generated files (e.g. SQLx `.sqlx/` offline data) | not source. |
-| `node_modules/`, `playwright-report/`, `playwright-tests/` | non-Rust. |
+| `node_modules/`, `playwright-report/`, `test-results/` | non-Rust. |
 
 ## 7. Recommended phasing
 

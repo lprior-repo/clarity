@@ -10,14 +10,12 @@ import { test, expect } from '@playwright/test';
  * 4. Tooltip messages explaining gate requirements
  * 5. Phase transition from Discover to Define to Develop
  *
- * Base URL: http://localhost:8080
+ * Base URL: http://localhost:8082 (see playwright.config.ts baseURL)
  */
-
-const BASE_URL = process.env.BASE_URL || 'http://localhost:8080';
 
 test.describe('Quality Gating - Score Bar Colors', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
   });
 
   test('QG-001: Score bar displays red color when score < 50', async ({ page }) => {
@@ -61,7 +59,7 @@ test.describe('Quality Gating - Score Bar Colors', () => {
 
 test.describe('Quality Gating - Threshold Enforcement', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
   });
 
   test('QG-005: Below threshold message shows when score < 70', async ({ page }) => {
@@ -110,7 +108,7 @@ test.describe('Quality Gating - Threshold Enforcement', () => {
 
 test.describe('Quality Gating - Tooltips and Messages', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
   });
 
   test('QG-009: Tooltip explains quality gate requirements', async ({ page }) => {
@@ -147,7 +145,7 @@ test.describe('Quality Gating - Tooltips and Messages', () => {
 
 test.describe('Quality Gating - Phase Transitions', () => {
   test('QG-012: Complete Discover phase unlocks Define', async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
 
     // 1. Answer all required questions in Discover phase
     // 2. Achieve quality score >= 70
@@ -158,7 +156,7 @@ test.describe('Quality Gating - Phase Transitions', () => {
   });
 
   test('QG-013: Quality gate persists across page reloads', async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
 
     // Fill in answers to reach quality score >= 70
     // Reload the page
@@ -172,7 +170,7 @@ test.describe('Quality Gating - Phase Transitions', () => {
 
 test.describe('Quality Gating - Edge Cases', () => {
   test('QG-014: Exact score of 70 passes gate', async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
 
     // Answers resulting in exactly 70 quality score
     // Should pass the gate
@@ -182,7 +180,7 @@ test.describe('Quality Gating - Edge Cases', () => {
   });
 
   test('QG-015: Score of 69 fails gate', async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
 
     // Answers resulting in 69 quality score
     // Should fail the gate
@@ -192,7 +190,7 @@ test.describe('Quality Gating - Edge Cases', () => {
   });
 
   test('QG-016: Empty answers show zero score with guidance', async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
 
     const scoreBadge = page.locator('[data-testid="quality-score-badge"]');
     await expect(scoreBadge).toContainText('0');
@@ -204,7 +202,7 @@ test.describe('Quality Gating - Edge Cases', () => {
 
 test.describe('Quality Gating - Integration', () => {
   test('QG-017: End-to-end flow from Discover to Develop', async ({ page }) => {
-    await page.goto(BASE_URL);
+    await page.goto('/');
 
     // Step 1: Start in Discover phase
     const currentPhase = page.locator('[data-testid="current-phase"]');
@@ -212,7 +210,7 @@ test.describe('Quality Gating - Integration', () => {
 
     // Step 2: Fill in Express mode input
     const expressInput = page.locator('textarea[placeholder*="Describe"]');
-    await expressInput.fill('Building a task management app for remote teams. The main problem is that team members often miss deadlines because tasks aren\\'t clearly assigned or tracked across different time zones. We need a way to see who\\'s working on what, when it\\'s due. Target users: remote team members and project managers. Context: teams working across different time zones need visibility. Constraints: must work across time zones, support mobile access. Goals: clear task assignment, deadline visibility, progress tracking.');
+    await expressInput.fill('Building a task management app for remote teams. The main problem is that team members often miss deadlines because tasks aren\'t clearly assigned or tracked across different time zones. We need a way to see who\'s working on what, when it\'s due. Target users: remote team members and project managers. Context: teams working across different time zones need visibility. Constraints: must work across time zones, support mobile access. Goals: clear task assignment, deadline visibility, progress tracking.');
 
     // Step 3: Submit for extraction
     const extractButton = page.locator('button:has-text("Extract")');
