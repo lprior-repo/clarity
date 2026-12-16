@@ -90,7 +90,9 @@ pub enum FjallStoreError {
   #[error("session lock value is {size_bytes} bytes, exceeding the 16 KiB locks keyspace cap")]
   LockValueTooLarge { size_bytes: usize },
 
-  #[error("gate result value is {size_bytes} bytes, exceeding the 256 KiB gate_results keyspace cap")]
+  #[error(
+    "gate result value is {size_bytes} bytes, exceeding the 256 KiB gate_results keyspace cap"
+  )]
   GateResultValueTooLarge { size_bytes: usize },
 
   #[error("projection status value is {size_bytes} bytes, exceeding the 64 KiB projection_status keyspace cap")]
@@ -616,7 +618,10 @@ impl FjallEventStore {
       .writer
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    self.gate_results.insert(&key, value).map_err(FjallStoreError::from)?;
+    self
+      .gate_results
+      .insert(&key, value)
+      .map_err(FjallStoreError::from)?;
     self
       .db
       .persist(fjall::PersistMode::SyncAll)
@@ -1330,7 +1335,10 @@ mod tests {
     assert_eq!(stored.evidence_event_ids, evidence);
     assert_eq!(stored.schema_version, GATE_RESULT_SCHEMA_VERSION);
     // A different session has no gate result under its own prefix.
-    assert!(store.read_gate_result("other-sess", 1).expect("read").is_none());
+    assert!(store
+      .read_gate_result("other-sess", 1)
+      .expect("read")
+      .is_none());
   }
 
   #[test]
@@ -1338,7 +1346,12 @@ mod tests {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FjallEventStore::open(dir.path()).expect("open");
     store
-      .write_projection_status("proj-sess", "written", Some(9), Some("2026-12-15T00:00:00Z".into()))
+      .write_projection_status(
+        "proj-sess",
+        "written",
+        Some(9),
+        Some("2026-12-15T00:00:00Z".into()),
+      )
       .expect("write projection status");
     let stored = store
       .read_projection_status("proj-sess")
@@ -1348,7 +1361,10 @@ mod tests {
     assert_eq!(stored.last_seq, Some(9));
     assert_eq!(stored.schema_version, PROJECTION_STATUS_SCHEMA_VERSION);
     // A different session has no projection status under its own prefix.
-    assert!(store.read_projection_status("other-sess").expect("read").is_none());
+    assert!(store
+      .read_projection_status("other-sess")
+      .expect("read")
+      .is_none());
   }
 
   #[test]

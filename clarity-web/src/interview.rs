@@ -678,7 +678,11 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
         json!({
           "kind":"session", "command":CMD, "source_state":"New",
           "destination_state":"Interviewing", "profile":original.payload.get("profile"),
-          "revision_of":id, "source_seq":expected_seq, "changed_question":question
+          "revision_of":id, "source_seq":expected_seq,
+          // §18A.1: events.cue declares `changed_question?: string`, so stamp the
+          // question slug rather than the raw 1-based index (a number fails the
+          // Fjall envelope validator's string check).
+          "changed_question":question_slug(index)
         })
       } else {
         let answer = if position == question {
@@ -1377,8 +1381,10 @@ fn reducer_gate(
         call.cmd,
         current.as_str(),
       );
-      ev.payload =
-        serde_json::to_value(risks).unwrap_or_else(|_| json!({ "antithesis_points": [] }));
+      // §18A.1: the event payload must be a JSON object for the Fjall envelope
+      // validator (`payload must be a JSON object`), so stamp the antithesis
+      // array under a key rather than serializing the bare `[Risk; 3]`.
+      ev.payload = json!({ "antithesis_points": risks });
       store
         .append_event_sync_all(&ev)
         .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
