@@ -7,6 +7,7 @@ mod roles;
 use check::{Envelope, Evidence};
 use clap::Parser;
 use clarity_web::storage::canonical_sha256 as digest;
+use clarity_web::storage::{EventEnvelope, FjallEventStore};
 use roles::{Role, ROLES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -71,15 +72,6 @@ struct Spec {
 struct Metadata {
   source_event_prefix_hash: String,
 }
-#[derive(Deserialize)]
-struct Kirk {
-  sections: Vec<Section>,
-}
-#[derive(Deserialize)]
-struct Section {
-  evidence_event_ids: Vec<String>,
-}
-
 #[derive(Serialize)]
 struct Slot {
   evidence: Evidence,
@@ -154,22 +146,38 @@ async fn replay(session_id: &str, output: &Path) -> Result<()> {
   .await
 }
 
-fn slot(role: &Role, sections: &[Section]) -> Slot {
+/// §14A.6 evidence selection: each role category cites canonical event types
+/// from the committed session log; categories with no committed evidence stay
+/// unavailable instead of borrowing KIRK section positions.
+fn session_events(session_id: &str) -> Result<Vec<EventEnvelope>> {
+  let root = match env::var_os("CLARITY_FJALL_ROOT") {
+    Some(path) => PathBuf::from(path),
+    None => dirs
+      ::data_local_dir()
+      .map(|path| path.join("clarity").join("fjall"))
+      .ok_or(Error::ReviewUnavailable)?,
+  };
+  let store = FjallEventStore::open(root).map_err(|_| Error::ReviewUnavailable)?;
+  store
+    .load_events(session_id)
+    .map_err(|_| Error::ReviewUnavailable)
+}
+
+fn slot(role: &Role, events: &[EventEnvelope]) -> Slot {
   let mut unavailable = Vec::new();
   let evidence = role
     .categories
     .iter()
-    .map(|&(name, indices)| {
-      let ids: Vec<_> = indices
+    .map(|category| {
+      let ids: Vec<String> = events
         .iter()
-        .filter_map(|&i| sections.get(i))
-        .flat_map(|s| &s.evidence_event_ids)
-        .cloned()
+        .filter(|event| category.event_types.contains(&event.event_type.as_str()))
+        .map(|event| event.event_id.clone())
         .collect();
       if ids.is_empty() {
-        unavailable.push(name);
+        unavailable.push(category.name);
       }
-      (name, ids)
+      (category.name, ids)
     })
     .collect();
   Slot {
@@ -214,11 +222,10 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
     hashes.insert(name, digest(bytes));
   }
   hashes.insert(SCHEMA_FILE, digest(SCHEMA));
-  let kirk: Kirk =
-    serde_json::from_slice(lookup("kirk.json")?).map_err(|_| Error::ArtifactMismatch)?;
+  let events = session_events(&spec.session_id)?;
   let reviewers = ROLES
     .iter()
-    .map(|role| (role.name, slot(role, &kirk.sections)))
+    .map(|role| (role.name, slot(role, &events)))
     .collect();
   Ok(Summary {
     session_id: spec.session_id,
