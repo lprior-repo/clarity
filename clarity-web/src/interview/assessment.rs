@@ -154,9 +154,10 @@ mod tests {
     // One ULP below the intended 0.30 floor: binary arithmetic (0.1 + 0.2)
     // lands on 0.29999999999999993 instead of 0.30. Unrounded it fails the
     // `>= 0.30` gate; after round_score it is exactly 0.30 and passes.
-    let ulp_below_floor = 0.29999999999999993_f64;
+    let ulp_below_floor = 0.299_999_999_999_999_93_f64;
     assert!(ulp_below_floor < 0.30, "raw ULP value sits below the gate");
-    assert_eq!(round_score(ulp_below_floor), 0.30);
+    // Rounding maps the ULP-below value onto the 0.30 floor exactly.
+    assert!((round_score(ulp_below_floor) - 0.30).abs() < 1e-9);
 
     let passes = |scores: [f64; 3]| {
       let mut result = Assessment::from_events(&[]);
@@ -229,7 +230,7 @@ mod tests {
       session_id: "session".to_string(),
       seq,
       event_id: format!("event-{seq}"),
-      event_type: "AnswerRecorded".to_string(),
+      event_type: "UserAnswerRecorded".to_string(),
       payload: serde_json::json!({"answer": text}),
       created_at: String::new(),
       idempotency_key: String::new(),

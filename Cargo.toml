@@ -12,6 +12,8 @@ missing_docs = "allow"
 dead_code = "deny"
 unused_must_use = "deny"
 async_fn_in_trait = "allow"
+# Kani harnesses gate on #[cfg(kani)]; declare it so -D warnings accepts it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 # Zero unwrap law - COMPILE ERRORS (relaxed in tests)
