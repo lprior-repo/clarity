@@ -42,11 +42,11 @@ use crate::providers::OpenCodeProvider;
 use crate::providers::{AiProvider, ExtractionProvider};
 use crate::providers::{
   ExtractedFields, ExtractionContext, ExtractionError, FieldExtraction, FieldType,
-  OpenCodeProviderOptions, SchemaField,
+  OpenCodeProviderOptions, ReviewScope, ReviewerRole, SchemaField,
 };
 use crate::providers::{
   PreparedProviderRequest, ASK_QUESTION_INSTRUCTION, REPAIR_JSON_INSTRUCTION,
-  REVIEW_ARTIFACT_INSTRUCTION, SUMMARIZE_INSTRUCTION,
+  SUMMARIZE_INSTRUCTION,
 };
 use crate::redaction;
 use crate::storage::{EventEnvelope, FjallEventStore, FjallStoreError};
@@ -441,8 +441,11 @@ pub(crate) enum AiOperation {
   },
   /// `ask_question`: next interview question generation.
   AskQuestion { context: ExtractionContext },
-  /// `review_artifact`: rubric review of an artifact.
+  /// `review_artifact`: role-scoped rubric review of an artifact (§14A).
   ReviewArtifact {
+    reviewer: ReviewerRole,
+    event_prefix_hash: String,
+    eligible_event_ids: Vec<String>,
     artifact: String,
     rubric: serde_json::Value,
   },
@@ -711,17 +714,20 @@ fn prepare_ai_operation(
           .map_err(secret_refusal)?;
       Ok(("ask_question", prepared, "AiQuestionRecorded"))
     }
-    AiOperation::ReviewArtifact { artifact, rubric } => {
-      let rubric_json = serde_json::to_string_pretty(rubric)
-        .map_err(|error| anyhow::Error::new(error).context("rubric serialization failed"))?;
-      let instruction = format!("{REVIEW_ARTIFACT_INSTRUCTION}\nRubric JSON: {rubric_json}");
-      let prepared = OpenCodeProvider::prepare_with_instruction(
-        artifact,
-        &ExtractionContext::default(),
-        None,
-        &instruction,
-      )
-      .map_err(secret_refusal)?;
+    AiOperation::ReviewArtifact {
+      reviewer,
+      event_prefix_hash,
+      eligible_event_ids,
+      artifact,
+      rubric,
+    } => {
+      let scope = ReviewScope {
+        reviewer: *reviewer,
+        event_prefix_hash,
+        eligible_event_ids,
+      };
+      let prepared =
+        OpenCodeProvider::prepare_review(&scope, artifact, rubric).map_err(secret_refusal)?;
       Ok(("review_artifact", prepared, "AiReviewSucceeded"))
     }
     AiOperation::Summarize { context } => {

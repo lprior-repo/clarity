@@ -14,6 +14,8 @@
 mod opencode;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod resolution;
+#[cfg(not(target_arch = "wasm32"))]
+mod review;
 mod r#trait;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,3 +30,5 @@ pub use r#trait::{
   ExtractionMetadata, ExtractionProvider, FieldExtraction, FieldType, JsonRepairResult,
   ProviderStatus, ReviewFinding, ReviewReport, ReviewSeverity, SchemaField, Summary,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use review::{REVIEW_PREFIX, ReviewScope, ReviewerRole};
