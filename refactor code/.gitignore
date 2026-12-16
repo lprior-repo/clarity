@@ -10,3 +10,6 @@ node_modules/
 .next/
 .env*.local
 .DS_Store
+
+# Next.js auto-generated types
+next-env.d.ts
