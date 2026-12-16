@@ -13,6 +13,7 @@ use clarity_web::kirk::progressive_discover::KirkContract16;
 use clarity_web::providers::pme_input;
 use clarity_web::server::Phase;
 use clarity_web::storage::canonical_sha256;
+use clarity_web::storage::{LockMutation, SessionLockGuard};
 use clarity_web::storage::safe_paths::{export_path, project_root};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
@@ -2008,14 +2009,60 @@ fn reducer_gate(
       .collect();
     return Err(failure);
   }
-  // §8A.0: append the reducer's decision events so the committed log reflects the
-  // reducer's transitions, re-sequenced after the committed prefix and enriched
-  // with artifact hashes where applicable.
+  // §8A.0/§21: append the reducer's decision events AND the lock mutation in a
+  // single Fjall batch, so the lock record, the decision events, and the derived
+  // state commit atomically. §21: "Mutating commands must acquire or refresh the
+  // domain lock in the same Fjall write batch that appends events". The lock
+  // mutation is derived from the reducer's `lock_action`; authority is the
+  // `owner_token` (pid/hostname are diagnostic only).
   let seq_base = next_seq(full)?;
   let store = open_store(call.cmd, Some(call.id.into()))?;
-  store
-    .acquire_session_lock(call.id, std::process::id())
-    .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+  // §21 default TTL: 15 minutes.
+  const LOCK_TTL_MINUTES: i64 = 15;
+  // §21: build the lock mutation from the reducer's decision. `Acquire`/`None`
+  // take a fresh lock (stealing an expired one is handled by the storage layer's
+  // atomic CAS); `Refresh`/`Release` are owner-token authoritative and read the
+  // stored lock for the `owner_token`/epoch the CAS requires.
+  let lock_plan = match decision.lock_action {
+    clarity_web::reducer::LockAction::Acquire | clarity_web::reducer::LockAction::None => {
+      LockMutation::Acquire {
+        owner_pid: std::process::id(),
+        ttl: chrono::Duration::minutes(LOCK_TTL_MINUTES),
+      }
+    }
+    clarity_web::reducer::LockAction::Release => {
+      // Release the lock held by the current owner. Read the stored lock to get
+      // the owner_token; when no lock is held the release is idempotent (§21),
+      // so a nil token is a safe no-op.
+      let owner_token = match store.read_session_lock(call.id) {
+        Ok(Some(lock)) => Uuid::parse_str(&lock.owner_token).unwrap_or(Uuid::nil()),
+        _ => Uuid::nil(),
+      };
+      LockMutation::Release { owner_token }
+    }
+    clarity_web::reducer::LockAction::Refresh => {
+      // Refresh the lock held by the current owner. Read the stored lock for the
+      // owner_token + CAS epoch; when no lock is held, fall back to a fresh
+      // acquire so a refresh never silently drops the mutation.
+      match store.read_session_lock(call.id) {
+        Ok(Some(lock)) => match Uuid::parse_str(&lock.owner_token) {
+          Ok(owner_token) => LockMutation::Refresh {
+            owner_token,
+            expected_epoch: lock.epoch,
+            ttl: chrono::Duration::minutes(LOCK_TTL_MINUTES),
+          },
+          Err(_) => LockMutation::Acquire {
+            owner_pid: std::process::id(),
+            ttl: chrono::Duration::minutes(LOCK_TTL_MINUTES),
+          },
+        },
+        _ => LockMutation::Acquire {
+          owner_pid: std::process::id(),
+          ttl: chrono::Duration::minutes(LOCK_TTL_MINUTES),
+        },
+      }
+    }
+  };
   // Compile commands open the reviewer panel and request repair on a hard gate
   // failure. The reducer emits ReviewerPanelStarted itself only on the `/done`
   // not-yet-reviewed path; otherwise the shell appends it with full gate results.
@@ -2023,6 +2070,10 @@ fn reducer_gate(
     .post_effect_events
     .iter()
     .any(|e| e.event_type == "ReviewerPanelStarted");
+  // §21: collect EVERY event (decision pre/post, PME evidence, reviewer panel,
+  // repair) into ONE Vec so they commit atomically with the lock mutation in a
+  // single Fjall batch. The exact order and payloads are preserved.
+  let mut events: Vec<EventEnvelope> = Vec::new();
   let mut seq = seq_base;
   for ev in decision
     .pre_effect_events
@@ -2036,9 +2087,7 @@ fn reducer_gate(
     // `seq` (e.g. `SpecCompleted` built before the counter advances), which would
     // otherwise collide with the previous event's key.
     enriched.idempotency_key = format!("{}:{}:{seq}", call.command.as_str(), call.id);
-    store
-      .append_event_sync_all(&enriched)
-      .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+    events.push(enriched);
     seq += 1;
   }
   // §12: emit PME evidence events derived from the real interview assessment so
@@ -2077,9 +2126,7 @@ fn reducer_gate(
     ) {
       ev.seq = seq;
       ev.idempotency_key = format!("pme:{}:{seq}", call.id);
-      store
-        .append_event_sync_all(&ev)
-        .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+      events.push(ev);
       seq += 1;
     }
   }
@@ -2109,9 +2156,7 @@ fn reducer_gate(
         "panel_size": 6,
         "gate_results": art.gates.iter().map(|g| json!({"gate": g.gate_id, "passed": g.passed})).collect::<Vec<_>>()
       });
-      store
-        .append_event_sync_all(&review)
-        .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+      events.push(review);
       if art.gates.iter().any(|g| !g.passed) {
         seq += 1;
         let mut repair = session_event(
@@ -2128,13 +2173,27 @@ fn reducer_gate(
           "repair_budget": 30,
           "failed_gates": art.gates.iter().filter(|g| !g.passed).map(|g| g.gate_id).collect::<Vec<_>>()
         });
-        store
-          .append_event_sync_all(&repair)
-          .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+        events.push(repair);
       }
     }
   }
-  let _ = store.release_session_lock_force(call.id);
+  // §21: commit the lock mutation AND all decision events in ONE Fjall batch.
+  // The storage layer validates the lock BEFORE the event head is read and
+  // re-checks the compare-and-set immediately before commit, so a concurrent
+  // writer's update is rejected (SessionLockCasConflict / SessionLockOwnerMismatch
+  // / SessionLockConflict) instead of silently lost, and a corrupt expires_at is
+  // surfaced as StorageCorruptionDetected. Fail closed on any lock error.
+  store
+    .append_lock_decision_batch_sync_all(&lock_plan, &events, &[])
+    .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
+  // §21 release-on-error: bind a SessionLockGuard so the lock is released when
+  // this function returns — normally or via `?`. For the Release mutation the
+  // lock is already gone, so read_session_lock returns None and no guard is
+  // built.
+  let _guard = match store.read_session_lock(call.id) {
+    Ok(Some(lock)) => Some(SessionLockGuard::new(&store, lock)),
+    _ => None,
+  };
   // §6A.2 exit 12: a terminal InterviewExhausted state is a hard failure, not a
   // success. The decision events are already committed, so the state is preserved
   // at the last committed event per §6A.5.
