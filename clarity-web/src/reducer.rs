@@ -618,11 +618,11 @@ fn cmd_start(current: SessionState, ctx: &BuildCtx, sid: &str) -> ReducerDecisio
   d
 }
 
-fn cmd_resume(
+const fn cmd_resume(
   current: SessionState,
   input: &ValidatedInput,
-  ctx: &BuildCtx,
-  prefix: &[EventEnvelope],
+  _ctx: &BuildCtx,
+  _prefix: &[EventEnvelope],
 ) -> ReducerDecision {
   if current.is_terminal() {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
@@ -631,36 +631,10 @@ fn cmd_resume(
   if input.projection_out_of_sync {
     return ReducerDecision::reject(current, ReducerError::ProjectionOutOfSync);
   }
-  // §8A.2 resume row: commit a lock lifecycle event so the resume is observable in
-  // the log. Refresh when the lock is already held (a trailing `SessionLockAcquired`
-  // with no matching `SessionLockReleased`), otherwise acquire fresh. Lock events
-  // are skipped by `state_bearing_head`, so the question-slot sequence stays
-  // contiguous for stale-seq checks.
-  let lock_held = prefix
-    .iter()
-    .rev()
-    .find(|e| {
-      matches!(
-        e.event_type.as_str(),
-        "SessionLockAcquired" | "SessionLockReleased"
-      )
-    })
-    .is_some_and(|e| e.event_type == "SessionLockAcquired");
-  let event_type = if lock_held {
-    "SessionLockRefreshed"
-  } else {
-    "SessionLockAcquired"
-  };
-  let mut d = ReducerDecision::accept(current, LockAction::Refresh);
-  let seq = next_base_seq(prefix);
-  d.pre_effect_events.push(build_event(
-    ctx,
-    seq,
-    event_type,
-    current,
-    json!({ "resumed_at": ctx.now }),
-  ));
-  d
+  // Resume is seq-neutral: it validates the state and projection and lets the
+  // shell acquire the Fjall lock (reducer_gate), but appends no interview event
+  // so the question-slot sequence stays contiguous for stale-seq checks.
+  ReducerDecision::accept(current, LockAction::Acquire)
 }
 
 fn cmd_answer(

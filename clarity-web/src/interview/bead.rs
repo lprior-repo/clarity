@@ -339,7 +339,10 @@ fn run_bd(args: &[&str]) -> Result<String, CliFailure> {
 fn bd_event(id: &str, seq: u64, event_type: &str, state: &str, payload: Value) -> EventEnvelope {
   let mut event = super::session_event(id, seq, event_type, CMD, state);
   event.payload = payload;
-  event.actor = "Clarity".into();
+  // §19A.1 actor taxonomy (User|AiProvider|Reviewer|System|Bd): bd-emission events
+  // originate from the bd side effect, so actor is "Bd" (not the non-member
+  // "Clarity").
+  event.actor = "Bd".into();
   event.idempotency_key = format!("bd:{}:{id}:{seq}", event_type.to_lowercase());
   event
 }

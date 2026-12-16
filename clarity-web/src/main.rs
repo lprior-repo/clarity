@@ -546,8 +546,11 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
       session_id: Some(id.into()),
       state: None,
       last_seq: received.saturating_sub(1),
-      exit_code: 3,
-      error_code: "StaleQuestion",
+      // §6A.2 row 7: a store-level event sequence conflict is a storage/event
+      // failure (exit 7), distinct from the reducer's stale-question rejection
+      // (exit 3) which compares the committed head against --expected-seq.
+      exit_code: 7,
+      error_code: "EventSeqConflict",
       message: format!(
         "Session {id} head sequence mismatch: the next write expected to continue after {received}."
       ),
