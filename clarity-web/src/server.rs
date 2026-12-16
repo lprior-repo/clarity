@@ -38,8 +38,8 @@ use crate::domain::straw_man::StrawManValidation;
 use crate::lattice::quality::{calculate_quality, InversionControl, QualityError};
 use crate::lattice::quality::{Answer as QualityAnswer, EarsRequirementRef, QualityScore};
 use crate::providers::resolution::resolve_provider_config;
-use crate::providers::{AiProvider, ExtractionProvider};
 use crate::providers::OpenCodeProvider;
+use crate::providers::{AiProvider, ExtractionProvider};
 use crate::providers::{
   ExtractedFields, ExtractionContext, ExtractionError, FieldExtraction, FieldType,
   OpenCodeProviderOptions, SchemaField,
@@ -442,7 +442,10 @@ pub(crate) enum AiOperation {
   /// `ask_question`: next interview question generation.
   AskQuestion { context: ExtractionContext },
   /// `review_artifact`: rubric review of an artifact.
-  ReviewArtifact { artifact: String, rubric: serde_json::Value },
+  ReviewArtifact {
+    artifact: String,
+    rubric: serde_json::Value,
+  },
   /// `summarize`: conversation summary generation.
   Summarize { context: ExtractionContext },
 }
@@ -450,19 +453,22 @@ pub(crate) enum AiOperation {
 /// §13 exponential backoff after attempt `attempt_no` fails:
 /// `AI_RETRY_BASE_DELAY_MS * 2^(attempt_no-1)`, capped at `AI_RETRY_MAX_DELAY_MS`.
 #[must_use]
-fn ai_backoff_delay(attempt_no: u16) -> Duration {
-  let factor = 1u64 << attempt_no.saturating_sub(1).min(6);
-  Duration::from_millis(
-    AI_RETRY_BASE_DELAY_MS
-      .saturating_mul(factor)
-      .min(AI_RETRY_MAX_DELAY_MS),
-  )
+const fn ai_backoff_delay(attempt_no: u16) -> Duration {
+  let shift = attempt_no.saturating_sub(1);
+  let shift = if shift > 6 { 6 } else { shift };
+  let delay = AI_RETRY_BASE_DELAY_MS.saturating_mul(1u64 << shift);
+  let delay = if delay > AI_RETRY_MAX_DELAY_MS {
+    AI_RETRY_MAX_DELAY_MS
+  } else {
+    delay
+  };
+  Duration::from_millis(delay)
 }
 
 /// §20A failure category for an extraction error (wire vocabulary for
 /// `ai-terminal` payloads).
 #[must_use]
-fn failure_category_of(error: &ExtractionError) -> &'static str {
+const fn failure_category_of(error: &ExtractionError) -> &'static str {
   match error {
     ExtractionError::AuthenticationError(_) => "unauthorized",
     ExtractionError::RateLimited { .. } => "rate_limited",
@@ -485,7 +491,7 @@ fn failure_category_of(error: &ExtractionError) -> &'static str {
 /// the budget; request-shape and response-shape failures go straight to the
 /// repair path or terminal failure (retrying the same prompt cannot fix them).
 #[must_use]
-fn is_retryable_extraction_error(error: &ExtractionError) -> bool {
+const fn is_retryable_extraction_error(error: &ExtractionError) -> bool {
   matches!(
     error,
     ExtractionError::RateLimited { .. }
@@ -513,7 +519,7 @@ fn extraction_to_clarity(
       max_bytes: *max_bytes,
     },
     ExtractionError::AuthenticationError(message) => ClarityError::AiProviderUnavailable {
-      message: message.clone(),
+      detail: message.clone(),
       provider: provider.to_string(),
       operation: operation.to_string(),
     },
@@ -575,8 +581,10 @@ async fn commit_ai_event(
         );
       }
       Err(error) => {
-        return Err(anyhow::Error::new(error)
-          .context(format!("failed to commit {event_type} event (§22A.2)")));
+        return Err(
+          anyhow::Error::new(error)
+            .context(format!("failed to commit {event_type} event (§22A.2)")),
+        );
       }
     }
   }
@@ -662,8 +670,10 @@ async fn emit_ai_terminal(
   if let Some(category) = failure_category {
     payload["failure_category"] = serde_json::json!(category);
   }
-  let idempotency_key =
-    format!("ai-terminal:{}:{effect_id}:{attempt_no}:{event_type}", emit.session_id());
+  let idempotency_key = format!(
+    "ai-terminal:{}:{effect_id}:{attempt_no}:{event_type}",
+    emit.session_id()
+  );
   commit_ai_event(emit, event_type, payload, idempotency_key).await
 }
 
@@ -676,25 +686,29 @@ fn prepare_ai_operation(
     anyhow::Error::new(error).context("provider request refused: secret detected (§22A.2)")
   };
   match op {
-    AiOperation::ExtractFields { text, context, schema } => {
+    AiOperation::ExtractFields {
+      text,
+      context,
+      schema,
+    } => {
       let prepared = OpenCodeProvider::prepare_request(text, context, schema.as_deref())
         .map_err(secret_refusal)?;
       Ok(("extract_fields", prepared, "AiExtractionSucceeded"))
     }
-    AiOperation::SuggestField { text, context, schema } => {
-      let prepared = OpenCodeProvider::prepare_request(text, context, Some(schema))
-        .map_err(secret_refusal)?;
+    AiOperation::SuggestField {
+      text,
+      context,
+      schema,
+    } => {
+      let prepared =
+        OpenCodeProvider::prepare_request(text, context, Some(schema)).map_err(secret_refusal)?;
       Ok(("suggest_field", prepared, "AiExtractionSucceeded"))
     }
     AiOperation::AskQuestion { context } => {
       let seed = OpenCodeProvider::context_seed(context);
-      let prepared = OpenCodeProvider::prepare_with_instruction(
-        &seed,
-        context,
-        None,
-        ASK_QUESTION_INSTRUCTION,
-      )
-      .map_err(secret_refusal)?;
+      let prepared =
+        OpenCodeProvider::prepare_with_instruction(&seed, context, None, ASK_QUESTION_INSTRUCTION)
+          .map_err(secret_refusal)?;
       Ok(("ask_question", prepared, "AiQuestionRecorded"))
     }
     AiOperation::ReviewArtifact { artifact, rubric } => {
@@ -712,13 +726,9 @@ fn prepare_ai_operation(
     }
     AiOperation::Summarize { context } => {
       let seed = OpenCodeProvider::context_seed(context);
-      let prepared = OpenCodeProvider::prepare_with_instruction(
-        &seed,
-        context,
-        None,
-        SUMMARIZE_INSTRUCTION,
-      )
-      .map_err(secret_refusal)?;
+      let prepared =
+        OpenCodeProvider::prepare_with_instruction(&seed, context, None, SUMMARIZE_INSTRUCTION)
+          .map_err(secret_refusal)?;
       Ok(("summarize", prepared, "AiSummarySucceeded"))
     }
   }
@@ -771,22 +781,31 @@ async fn repair_ai_extraction(
         attempt_no,
         Some(&response_hash),
         None,
-        if repair_result.success { "pass" } else { "fail" },
+        if repair_result.success {
+          "pass"
+        } else {
+          "fail"
+        },
       )
       .await?;
       if !repair_result.success {
-        return Err(anyhow::Error::new(ClarityError::AiRepairFailed {
-          effect_id: effect_id.to_string(),
-          repair_attempts: 1,
-          last_error: detail.to_string(),
-        })
-        .context(format!("Extraction failed: repaired JSON violates schema: {detail}")));
+        return Err(
+          anyhow::Error::new(ClarityError::AiRepairFailed {
+            effect_id: effect_id.to_string(),
+            repair_attempts: 1,
+            last_error: detail.to_string(),
+          })
+          .context(format!(
+            "Extraction failed: repaired JSON violates schema: {detail}"
+          )),
+        );
       }
       let fields = provider
         .extracted_fields_from_json(&repair_result.repaired, 0)
         .map_err(map_extraction_error)?;
-      serde_json::to_value(fields)
-        .map_err(|error| anyhow::Error::new(error).context("repaired extraction serialization failed"))
+      serde_json::to_value(fields).map_err(|error| {
+        anyhow::Error::new(error).context("repaired extraction serialization failed")
+      })
     }
     Err(repair_error) => {
       emit_ai_terminal(
@@ -800,19 +819,35 @@ async fn repair_ai_extraction(
         "fail",
       )
       .await?;
-      Err(anyhow::Error::new(ClarityError::AiRepairFailed {
-        effect_id: effect_id.to_string(),
-        repair_attempts: 1,
-        last_error: repair_error.to_string(),
-      })
-      .context(format!("Extraction failed: repair call failed: {repair_error}")))
+      Err(
+        anyhow::Error::new(ClarityError::AiRepairFailed {
+          effect_id: effect_id.to_string(),
+          repair_attempts: 1,
+          last_error: repair_error.to_string(),
+        })
+        .context(format!(
+          "Extraction failed: repair call failed: {repair_error}"
+        )),
+      )
     }
   }
 }
 
+/// Normalize a provider result to its JSON wire form so one retry loop can
+/// hash, commit, and return every operation's payload uniformly. The operation
+/// result types are plain serializable structs; a serialization fault surfaces
+/// as a provider error.
+fn result_to_value<T: serde::Serialize>(
+  result: Result<T, ExtractionError>,
+) -> Result<serde_json::Value, ExtractionError> {
+  result.and_then(|value| {
+    serde_json::to_value(value).map_err(|error| ExtractionError::ProviderError(error.to_string()))
+  })
+}
+
 /// §13: one logical AI effect. Prepares the request once (§22A.2 gate), then
 /// runs the provider through a bounded retry budget: each attempt commits its
-/// own `AiCallRequested` audit event (SyncAll) under a shared `effect_id`
+/// own `AiCallRequested` audit event (`SyncAll`) under a shared `effect_id`
 /// before the request leaves the process; success commits the
 /// operation-specific terminal event (§19A.4); exhaustion commits
 /// `AiCallFailed` and surfaces the §20A `ClarityError`.
@@ -843,44 +878,20 @@ async fn run_ai_call(
     )
     .await?;
 
-    let call_result: Result<serde_json::Value, ExtractionError> = match &op {
-      AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. } => provider
-        .extract_fields_with_prepared(&prepared)
-        .await
-        .and_then(|value| {
-          serde_json::to_value(value).map_err(|error| {
-            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
-          })
-        }),
-      AiOperation::AskQuestion { .. } => provider
-        .ask_question(&prepared)
-        .await
-        .and_then(|value| {
-          serde_json::to_value(value).map_err(|error| {
-            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
-          })
-        }),
-      AiOperation::ReviewArtifact { .. } => provider
-        .review_artifact(&prepared)
-        .await
-        .and_then(|value| {
-          serde_json::to_value(value).map_err(|error| {
-            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
-          })
-        }),
-      AiOperation::Summarize { .. } => provider
-        .summarize(&prepared)
-        .await
-        .and_then(|value| {
-          serde_json::to_value(value).map_err(|error| {
-            ExtractionError::ProviderError(format!("result serialization failed: {error}"))
-          })
-        }),
+    let call_result = match &op {
+      AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. } => {
+        result_to_value(provider.extract_fields_with_prepared(&prepared).await)
+      }
+      AiOperation::AskQuestion { .. } => result_to_value(provider.ask_question(&prepared).await),
+      AiOperation::ReviewArtifact { .. } => {
+        result_to_value(provider.review_artifact(&prepared).await)
+      }
+      AiOperation::Summarize { .. } => result_to_value(provider.summarize(&prepared).await),
     };
 
     match call_result {
-      Ok(result) => {
-        let response_hash = serde_json::to_string(&result)
+      Ok(result_value) => {
+        let response_hash = serde_json::to_string(&result_value)
           .map(|text| redaction::content_hash(text.as_bytes()))
           .map_err(|error| anyhow::Error::new(error).context("result hashing failed"))?;
         emit_ai_terminal(
@@ -894,14 +905,16 @@ async fn run_ai_call(
           "pass",
         )
         .await?;
-        return serde_json::to_value(result)
-          .map_err(|error| anyhow::Error::new(error).context("result serialization failed"));
+        return Ok(result_value);
       }
       Err(error) => {
         // §13 repair recovery: wrong-shaped extraction JSON is repaired
         // within the same effect instead of retried against the same prompt.
         if let ExtractionError::InvalidJsonResponse { raw, detail } = &error {
-          if matches!(op, AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. }) {
+          if matches!(
+            op,
+            AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. }
+          ) {
             return repair_ai_extraction(
               emit,
               provider,
@@ -927,9 +940,10 @@ async fn run_ai_call(
     }
   }
 
-  let error = match last_error {
-    Some(error) => error,
-    None => return Err(anyhow::anyhow!("AI call loop exited without a recorded failure")),
+  let Some(error) = last_error else {
+    return Err(anyhow::anyhow!(
+      "AI call loop exited without a recorded failure"
+    ));
   };
   emit_ai_terminal(
     emit,
@@ -1411,8 +1425,9 @@ pub async fn extract_fields_server(
     },
   )
   .await?;
-  let result: ExtractedFields = serde_json::from_value(result_value)
-    .map_err(|error| anyhow::Error::new(error).context("extraction result deserialization failed"))?;
+  let result: ExtractedFields = serde_json::from_value(result_value).map_err(|error| {
+    anyhow::Error::new(error).context("extraction result deserialization failed")
+  })?;
 
   info!(
     session,
@@ -1491,8 +1506,9 @@ pub async fn suggest_field_server(
     },
   )
   .await?;
-  let result: ExtractedFields = serde_json::from_value(result_value)
-    .map_err(|error| anyhow::Error::new(error).context("suggestion result deserialization failed"))?;
+  let result: ExtractedFields = serde_json::from_value(result_value).map_err(|error| {
+    anyhow::Error::new(error).context("suggestion result deserialization failed")
+  })?;
 
   // Extract the first field's value as string
   let suggestion = result
@@ -1756,8 +1772,9 @@ pub async fn validate_straw_man_traps_server(
     },
   )
   .await?;
-  let result: ExtractedFields = serde_json::from_value(result_value)
-    .map_err(|error| anyhow::Error::new(error).context("validation result deserialization failed"))?;
+  let result: ExtractedFields = serde_json::from_value(result_value).map_err(|error| {
+    anyhow::Error::new(error).context("validation result deserialization failed")
+  })?;
 
   // Parse detected traps from response
   let traps_detected: Vec<StrawManTrap> = result
@@ -1873,8 +1890,9 @@ pub async fn validate_hole_punching_server(
     },
   )
   .await?;
-  let result: ExtractedFields = serde_json::from_value(result_value)
-    .map_err(|error| anyhow::Error::new(error).context("validation result deserialization failed"))?;
+  let result: ExtractedFields = serde_json::from_value(result_value).map_err(|error| {
+    anyhow::Error::new(error).context("validation result deserialization failed")
+  })?;
 
   // Parse hole addressing status from response
   let (discovery_hole, edge_case_hole, motivation_dropoff) = result.fields.iter().fold(
@@ -2680,18 +2698,25 @@ mod integration_tests {
     assert_eq!(failed.payload["attempt_no"], 3);
     assert_eq!(failed.payload["failure_category"], "network_error");
     assert_eq!(failed.payload["validation_result"], "fail");
-    assert_eq!(failed.payload["effect_id"], requested[0].payload["effect_id"]);
+    assert_eq!(
+      failed.payload["effect_id"],
+      requested[0].payload["effect_id"]
+    );
     assert_eq!(failed.payload["request_event_id"], requested[2].event_id);
-    assert_eq!(failed.seq, requested[2].seq + 1, "terminal links to last attempt");
+    assert_eq!(
+      failed.seq,
+      requested[2].seq + 1,
+      "terminal links to last attempt"
+    );
   }
 
   /// §13: backoff doubles per attempt and caps.
   #[test]
   fn ai_backoff_delay_doubles_and_caps() {
     assert_eq!(ai_backoff_delay(1), Duration::from_millis(500));
-    assert_eq!(ai_backoff_delay(2), Duration::from_millis(1_000));
-    assert_eq!(ai_backoff_delay(3), Duration::from_millis(2_000));
-    assert_eq!(ai_backoff_delay(10), Duration::from_millis(8_000));
+    assert_eq!(ai_backoff_delay(2), Duration::from_secs(1));
+    assert_eq!(ai_backoff_delay(3), Duration::from_secs(2));
+    assert_eq!(ai_backoff_delay(10), Duration::from_secs(8));
   }
 
   /// §20A: failure categories and retryability for the extraction taxonomy.
@@ -2710,21 +2735,29 @@ mod integration_tests {
       }),
       "response_too_large"
     );
-    assert!(is_retryable_extraction_error(&ExtractionError::RateLimited {
-      retry_after_seconds: 1
-    }));
-    assert!(is_retryable_extraction_error(&ExtractionError::NetworkError("x".to_string())));
-    assert!(!is_retryable_extraction_error(&ExtractionError::AuthenticationError(
-      "x".to_string()
-    )));
-    assert!(!is_retryable_extraction_error(&ExtractionError::InvalidJsonResponse {
-      raw: "{}".to_string(),
-      detail: "d".to_string()
-    }));
-    assert!(!is_retryable_extraction_error(&ExtractionError::ResponseTooLarge {
-      bytes: 9,
-      max_bytes: 4
-    }));
+    assert!(is_retryable_extraction_error(
+      &ExtractionError::RateLimited {
+        retry_after_seconds: 1
+      }
+    ));
+    assert!(is_retryable_extraction_error(
+      &ExtractionError::NetworkError("x".to_string())
+    ));
+    assert!(!is_retryable_extraction_error(
+      &ExtractionError::AuthenticationError("x".to_string())
+    ));
+    assert!(!is_retryable_extraction_error(
+      &ExtractionError::InvalidJsonResponse {
+        raw: "{}".to_string(),
+        detail: "d".to_string()
+      }
+    ));
+    assert!(!is_retryable_extraction_error(
+      &ExtractionError::ResponseTooLarge {
+        bytes: 9,
+        max_bytes: 4
+      }
+    ));
   }
 
   /// §20A → server boundary: oversized responses map to `AiResponseTooLarge`,
@@ -2760,11 +2793,8 @@ mod integration_tests {
     );
     assert!(matches!(
       auth,
-      ClarityError::AiProviderUnavailable {
-        provider,
-        operation,
-        ..
-      } if provider == "opencode" && operation == "ask_question"
+      ClarityError::AiProviderUnavailable { provider, operation, .. }
+        if provider == "opencode" && operation == "ask_question"
     ));
 
     let failed = extraction_to_clarity(

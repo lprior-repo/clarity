@@ -17,6 +17,7 @@ use std::process::ExitCode;
 
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
+use clarity_web::domain::error::ClarityError;
 use clarity_web::storage::{canonical_sha256, EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -207,10 +208,9 @@ async fn main() -> ExitCode {
       result = tokio::task::spawn_blocking(move || run_cli(cli)) => match result {
         Ok(Ok(output)) => print_success(&output, json_mode),
         Ok(Err(failure)) => print_failure(&failure, json_mode),
-        Err(join_error) => print_failure(
-          &serialization_failure(format!("command task failed: {join_error}")),
-          json_mode,
-        ),
+        Err(join_error) => {
+          print_failure(&join_failure(&join_error, command, session_id), json_mode)
+        }
       },
       _ = interrupts.recv() => print_failure(&interrupted_failure(command, session_id), json_mode),
     },
@@ -775,6 +775,91 @@ fn failure_envelope(failure: &CliFailure) -> Value {
     },
     "warnings": failure.warnings
   })
+}
+
+/// §6A.2 exit 8: a panicking command task whose payload is a typed
+/// `ClarityError` maps to the stable `AiProviderFailure` envelope; other panics
+/// keep the legacy serialization exit-1 shape.
+fn join_failure(
+  join_error: &tokio::task::JoinError,
+  command: &'static str,
+  session_id: Option<String>,
+) -> CliFailure {
+  if let Some(clarity_error) = (join_error as &dyn std::error::Error).downcast_ref::<ClarityError>()
+  {
+    return ai_failure(clarity_error, command, session_id);
+  }
+  serialization_failure(format!("command task failed: {join_error}"))
+}
+
+/// §20A/§6A.2: AI boundary failures exit 8 with the stable
+/// `AiProviderFailure` code; the message carries provider/operation context.
+fn ai_failure(
+  error: &ClarityError,
+  command: &'static str,
+  session_id: Option<String>,
+) -> CliFailure {
+  let (message, remediation): (String, &'static str) = match error {
+    ClarityError::AiProviderUnavailable { provider, operation, .. } => (
+      format!("AI provider '{provider}' unavailable for operation '{operation}'."),
+      "Verify the provider endpoint and credentials, then re-run.",
+    ),
+    ClarityError::AiCallFailed {
+      provider,
+      operation,
+      attempts,
+      last_error,
+      ..
+    } => (
+      format!(
+        "AI operation '{operation}' via '{provider}' failed after {attempts} attempt(s): {last_error}"
+      ),
+      "Re-run once the provider is reachable; the AiCallFailed terminal event carries the effect id.",
+    ),
+    ClarityError::AiEffectAmbiguous { effect_id, .. } => (
+      format!(
+        "AI effect '{effect_id}' is ambiguous: the terminal event may be committed more than once."
+      ),
+      "Inspect the effect's request and terminal events before retrying.",
+    ),
+    ClarityError::AiResponseTooLarge { bytes, max_bytes, .. } => (
+      format!("AI response of {bytes} bytes exceeds the {max_bytes}-byte cap."),
+      "Shorten the prompt context and re-run.",
+    ),
+    ClarityError::AiResponseSchemaInvalid { validation_errors, .. } => (
+      format!(
+        "AI response failed schema validation: {validation_errors}"
+      ),
+      "Re-run with a tightened field schema.",
+    ),
+    ClarityError::AiRepairFailed {
+      repair_attempts,
+      last_error,
+      ..
+    } => (
+      format!(
+        "AI JSON repair failed after {repair_attempts} attempt(s): {last_error}"
+      ),
+      "Re-run with a simpler extraction schema.",
+    ),
+    ClarityError::Internal(_) | ClarityError::Io(_) | ClarityError::Serialization(_) => (
+      format!("Clarity failure during AI boundary handling: {error}"),
+      "Inspect clarity-cli.log for the underlying error.",
+    ),
+  };
+
+  CliFailure {
+    command,
+    session_id,
+    state: None,
+    last_seq: 0,
+    exit_code: 8,
+    error_code: "AiProviderFailure",
+    message,
+    remediation: Some(remediation),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
+  }
 }
 
 const fn serialization_failure(message: String) -> CliFailure {

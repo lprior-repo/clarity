@@ -5,8 +5,8 @@
 #![warn(clippy::nursery)]
 #![forbid(unsafe_code)]
 
-use async_trait::async_trait;
 use super::opencode::PreparedProviderRequest;
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -184,7 +184,7 @@ pub enum ExtractionError {
 
   /// §20A: the provider returned a body that is not valid JSON in the
   /// expected shape. `raw` carries the exact assistant text so the §13
-  /// repair_json recovery can attempt a repair within the same effect.
+  /// `repair_json` recovery can attempt a repair within the same effect.
   #[error("Invalid JSON response: {detail}")]
   InvalidJsonResponse {
     /// Raw assistant text that failed JSON parsing.
@@ -293,7 +293,7 @@ pub enum ReviewSeverity {
 }
 
 /// One rubric item verdict from a review.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFinding {
   /// Rubric item identifier (schema field name or rubric key).
   pub rubric_item: String,
@@ -349,7 +349,7 @@ pub struct Summary {
 }
 
 /// §13 `health_check` result: provider reachability with evidence.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderStatus {
   /// Provider identifier.
   pub provider: String,
@@ -416,10 +416,8 @@ pub trait AiProvider: ExtractionProvider {
   ///
   /// Returns [`ExtractionError`] when the provider call or response parsing
   /// fails.
-  async fn summarize(
-    &self,
-    prepared: &PreparedProviderRequest,
-  ) -> Result<Summary, ExtractionError>;
+  async fn summarize(&self, prepared: &PreparedProviderRequest)
+    -> Result<Summary, ExtractionError>;
 
   /// Probe provider reachability and report status with evidence.
   ///

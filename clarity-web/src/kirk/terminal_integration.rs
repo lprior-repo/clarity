@@ -148,6 +148,13 @@ impl From<ExtractionError> for TerminalError {
       ExtractionError::ParseError(msg)
       | ExtractionError::ProviderError(msg)
       | ExtractionError::Unknown(msg) => Self::ExtractionFailed(msg),
+      ExtractionError::InvalidJsonResponse { raw, detail } => {
+        Self::ExtractionFailed(format!("{detail}: {raw}"))
+      }
+      ExtractionError::ResponseTooLarge { bytes, max_bytes } => Self::ServerError {
+        message: format!("AI response of {bytes} bytes exceeds the {max_bytes}-byte cap"),
+        status_code: Some(413),
+      },
       ExtractionError::QuotaExceeded(msg) => Self::ServerError {
         message: msg,
         status_code: Some(402),

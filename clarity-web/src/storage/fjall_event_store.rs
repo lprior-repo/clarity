@@ -1281,7 +1281,8 @@ fn events_schema_hash() -> String {
 /// §18A.1: schema stamps of `schemas/events.cue` revisions that predate the
 /// current one. Sessions written under a prior revision remain loadable; the
 /// payload validator still runs against the current schema at load.
-static PRIOR_EVENT_SCHEMA_HASHES: &[&str] = &["sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd"];
+static PRIOR_EVENT_SCHEMA_HASHES: &[&str] =
+  &["sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd"];
 
 /// §18A.1 stored-value cap for the named keyspace. Keysspaces without a
 /// writer path yet are unbounded until their writer lands.
@@ -2012,7 +2013,7 @@ mod tests {
     Ok(())
   }
 
-  /// §18A.1: an event value over the 1 MiB cap is rejected before commit and
+  /// §18A.1: an event value over the 1 `MiB` cap is rejected before commit and
   /// publishes nothing.
   #[test]
   fn oversized_event_value_is_rejected_before_commit() -> Result<(), Box<dyn std::error::Error>> {
@@ -2082,11 +2083,14 @@ mod tests {
       key: "base".into(),
       value: "interviewing".into(),
     };
-    store.append_decision_batch_sync_all(std::slice::from_ref(&fixture()), &[entry.clone()])?;
+    store.append_decision_batch_sync_all(
+      std::slice::from_ref(&fixture()),
+      std::slice::from_ref(&entry),
+    )?;
     assert_eq!(store.load_events("base")?.len(), 1);
     let record = store
       .derived_index
-      .get(&derived_index_key("base", 1, &entry))?
+      .get(derived_index_key("base", 1, &entry))?
       .expect("derived record");
     let record: serde_json::Value = serde_json::from_slice(record.as_ref())?;
     assert_eq!(record["value"], serde_json::json!("interviewing"));

@@ -469,22 +469,17 @@ fn prop_name_validation_boundaries() {
     assert_eq!(
       result.is_ok(),
       *expect_ok,
-      "name {:?} expected ok={}",
-      name,
-      expect_ok
+      "name {name:?} expected ok={expect_ok}"
     );
     match result {
       Ok(b) => assert_eq!(b.name, *name),
       Err(TypeError::InvalidBehaviorName(n)) => assert_eq!(n, *name),
-      Err(other) => panic!(
-        "expected InvalidBehaviorName for {:?}, got {:?}",
-        name, other
-      ),
+      Err(other) => panic!("expected InvalidBehaviorName for {name:?}, got {other:?}"),
     }
   }
 }
 
-/// validate() boundary precedence and inclusive bounds (behavior.rs:101-117):
+/// `validate()` boundary precedence and inclusive bounds (behavior.rs:101-117):
 /// preconditions checked first; bound is inclusive (20 ok, 21 err).
 #[test]
 fn prop_validate_boundary_table() {
@@ -508,19 +503,16 @@ fn prop_validate_boundary_table() {
   // 21 pre -> TooManyPreconditions.
   match mk(21, 0).validate() {
     Err(TypeError::TooManyPreconditions(n, 21, 20)) => assert_eq!(n, name),
-    other => panic!("expected TooManyPreconditions, got {:?}", other),
+    other => panic!("expected TooManyPreconditions, got {other:?}"),
   }
   // 21 post -> TooManyPostconditions.
   match mk(0, 21).validate() {
     Err(TypeError::TooManyPostconditions(n, 21, 20)) => assert_eq!(n, name),
-    other => panic!("expected TooManyPostconditions, got {:?}", other),
+    other => panic!("expected TooManyPostconditions, got {other:?}"),
   }
   // 21/21 -> precondition error wins (checked first).
   match mk(21, 21).validate() {
     Err(TypeError::TooManyPreconditions(n, 21, 20)) => assert_eq!(n, name),
-    other => panic!(
-      "expected TooManyPreconditions (pre checked first), got {:?}",
-      other
-    ),
+    other => panic!("expected TooManyPreconditions (pre checked first), got {other:?}"),
   }
 }

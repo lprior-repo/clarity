@@ -508,6 +508,7 @@ mod tests {
   }
 
   #[test]
+  #[allow(clippy::expect_used)]
   fn status_vorp_carries_justification_and_replacement_evidence() {
     let mut events = full_log();
     // Question index 4 (Straw Man workarounds) is answer slot 4; question
