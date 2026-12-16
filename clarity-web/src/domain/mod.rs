@@ -20,8 +20,14 @@ pub mod scenario;
 pub mod straw_man;
 pub mod types;
 
+pub mod paths;
+
 pub use error::ClarityError;
-pub use newtypes::{AnswerId, AnswerValue, BeadId, StepId, Timestamp};
+pub use newtypes::{
+  AnswerId, AnswerValue, ArtifactId, BeadId, ContentHash, EventId, GateId, LocalBeadId,
+  NewtypeError, ProviderName, QuestionId, RustProfile, SessionId, StepId, Timestamp,
+};
+pub use paths::{SafeExportPath, SafeProjectPath};
 pub use pme_adapter::{AntithesisPoint, CdiEvidence, NfrTradeoffs, PmeEvidence};
 pub use scenario::{Hole, HolePunchingResults, HoleType, ScenarioField};
 pub use straw_man::{validate_limitations, StrawManTrap, StrawManValidation};

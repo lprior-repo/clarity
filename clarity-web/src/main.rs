@@ -11,13 +11,15 @@
 #![forbid(unsafe_code)]
 
 mod interview;
+use clarity_web::domain::newtypes::{RustProfile as DomainRustProfile, SessionId};
+use clarity_web::domain::paths::SafeProjectPath;
 use clarity_web::intent::interview::types::RustProfile;
 use clarity_web::storage::fjall_event_store::FjallStoreError;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use clarity_web::domain::error::ClarityError;
 use clarity_web::storage::{canonical_sha256, EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
@@ -328,7 +330,12 @@ fn run_sessions(command: SessionsCommand) -> Result<CliOutput, CliFailure> {
 
 fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
   const CMD: &str = "interview start";
-  let session_id = format!("clarity-{}", Uuid::new_v4());
+  // §22A.6 boundary: generated session ids and profiles are validated at creation.
+  let session_id = SessionId::new(format!("clarity-{}", Uuid::new_v4()))
+    .map_err(|error| usage_failure(CMD, "InvalidSessionId", &error.to_string()))?
+    .to_string();
+  let profile = DomainRustProfile::new(profile.as_str().to_string())
+    .map_err(|error| usage_failure(CMD, "InvalidProfile", &error.to_string()))?;
   let store = open_store(CMD, None)?;
   store
     .acquire_session_lock(&session_id, std::process::id())
@@ -337,7 +344,7 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
   // InterviewStarted in ONE batch so the lock event and the first event can
   // never be observed half-committed.
   let lock = lock_event(&session_id, 1, "SessionLockAcquired", CMD);
-  let event = interview_started_event(&session_id, profile, 2);
+  let event = interview_started_event(&session_id, profile.as_str(), 2);
   let result = store
     .append_batch_sync_all(&[lock, event.clone()])
     .map_err(|error| write_failure(CMD, &session_id, &error));
@@ -406,7 +413,7 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
   interview::summary(command, session_id, &events)
 }
 
-fn interview_started_event(session_id: &str, profile: RustProfile, seq: u64) -> EventEnvelope {
+fn interview_started_event(session_id: &str, profile: &str, seq: u64) -> EventEnvelope {
   EventEnvelope {
     session_id: session_id.to_string(),
     seq,
@@ -417,7 +424,7 @@ fn interview_started_event(session_id: &str, profile: RustProfile, seq: u64) -> 
       "command": "interview start",
       "source_state": "New",
       "destination_state": "Interviewing",
-      "profile": profile.as_str()
+      "profile": profile
     }),
     created_at: Utc::now().to_rfc3339(),
     idempotency_key: format!("session-start:{session_id}"),
@@ -488,6 +495,22 @@ fn state_after_event(event_type: &str) -> Result<&'static str, String> {
     .ok_or_else(|| event_type.to_string())
 }
 
+/// §6A.2 exit 2 usage failure for boundary validation errors.
+fn usage_failure(command: &'static str, error_code: &'static str, message: &str) -> CliFailure {
+  CliFailure {
+    command,
+    session_id: None,
+    state: None,
+    last_seq: 0,
+    exit_code: 2,
+    error_code,
+    message: message.to_string(),
+    remediation: Some("Check the value and retry."),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
+  }
+}
+
 fn open_store(
   command: &'static str,
   session_id: Option<String>,
@@ -523,7 +546,23 @@ fn open_store(
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&db_root, std::fs::Permissions::from_mode(0o700));
   }
-  let store = FjallEventStore::open(&db_root).map_err(|error| match error {
+  // §22A.6: canonicalize the database root and verify it is a real directory
+  // before opening the event store on it.
+  let root = SafeProjectPath::new(&db_root).map_err(|error| CliFailure {
+    command,
+    session_id: session_id.clone(),
+    state: None,
+    last_seq: 0,
+    exit_code: 9,
+    error_code: "UnsafePathRejected",
+    message: error.to_string(),
+    remediation: Some(
+      "Set CLARITY_FJALL_ROOT to an existing directory without '..' or symlink escapes.",
+    ),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
+  })?;
+  let store = FjallEventStore::open(root.as_path()).map_err(|error| match error {
     FjallStoreError::DatabaseAlreadyOpen { path, pid_hint } => CliFailure {
       command,
       session_id,
@@ -551,7 +590,7 @@ fn open_store(
   // §18A.4: the database holds private transcripts; tighten every file and
   // directory under the root after open so newly created files are 0600/0700.
   #[cfg(unix)]
-  tighten_database_permissions(&db_root);
+  tighten_database_permissions(root.as_path());
   Ok(store)
 }
 
@@ -811,6 +850,10 @@ fn ai_failure(
         "AI JSON repair failed after {repair_attempts} attempt(s): {last_error}"
       ),
       "Re-run with a simpler extraction schema.",
+    ),
+    ClarityError::UnsafePathRejected { path, reason } => (
+      format!("Unsafe path rejected ({path}): {reason}"),
+      "Check CLARITY_FJALL_ROOT and the export target for traversal or symlink escapes.",
     ),
     ClarityError::Internal(_) | ClarityError::Io(_) | ClarityError::Serialization(_) => (
       format!("Clarity failure during AI boundary handling: {error}"),

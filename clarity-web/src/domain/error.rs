@@ -77,4 +77,11 @@ pub enum ClarityError {
     repair_attempts: u32,
     last_error: String,
   },
+
+  /// §22A.6: a filesystem path failed the safe-path contract (non-canonical
+  /// root containment, `..` traversal escape, symlink escape, special-file
+  /// export target, missing/unsafe parent directory). Maps to exit 9 (§6A.2
+  /// security/privacy failure family) and the `UnsafePathRejected` error code.
+  #[error("Unsafe path rejected ({path}): {reason}")]
+  UnsafePathRejected { path: String, reason: String },
 }

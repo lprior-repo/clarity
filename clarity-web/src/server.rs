@@ -845,6 +845,22 @@ fn result_to_value<T: serde::Serialize>(
   })
 }
 
+/// Route the prepared prompt to the provider operation matching `op`.
+async fn dispatch_ai_operation(
+  provider: &OpenCodeProvider,
+  op: &AiOperation,
+  prepared: &PreparedProviderRequest,
+) -> Result<serde_json::Value, ExtractionError> {
+  match op {
+    AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. } => {
+      result_to_value(provider.extract_fields_with_prepared(prepared).await)
+    }
+    AiOperation::AskQuestion { .. } => result_to_value(provider.ask_question(prepared).await),
+    AiOperation::ReviewArtifact { .. } => result_to_value(provider.review_artifact(prepared).await),
+    AiOperation::Summarize { .. } => result_to_value(provider.summarize(prepared).await),
+  }
+}
+
 /// §13: one logical AI effect. Prepares the request once (§22A.2 gate), then
 /// runs the provider through a bounded retry budget: each attempt commits its
 /// own `AiCallRequested` audit event (`SyncAll`) under a shared `effect_id`
@@ -878,16 +894,7 @@ async fn run_ai_call(
     )
     .await?;
 
-    let call_result = match &op {
-      AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. } => {
-        result_to_value(provider.extract_fields_with_prepared(&prepared).await)
-      }
-      AiOperation::AskQuestion { .. } => result_to_value(provider.ask_question(&prepared).await),
-      AiOperation::ReviewArtifact { .. } => {
-        result_to_value(provider.review_artifact(&prepared).await)
-      }
-      AiOperation::Summarize { .. } => result_to_value(provider.summarize(&prepared).await),
-    };
+    let call_result = dispatch_ai_operation(provider, &op, &prepared).await;
 
     match call_result {
       Ok(result_value) => {
@@ -984,7 +991,9 @@ fn ai_call_store() -> Result<Arc<FjallEventStore>, anyhow::Error> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&db_root, std::fs::Permissions::from_mode(0o700));
   }
-  Ok(Arc::new(FjallEventStore::open(&db_root)?))
+  // §22A.6: mirror the CLI's canonical-root validation before opening the store.
+  let root = crate::domain::paths::SafeProjectPath::new(&db_root).map_err(anyhow::Error::new)?;
+  Ok(Arc::new(FjallEventStore::open(root.as_path())?))
 }
 
 /// Global AI provider singleton

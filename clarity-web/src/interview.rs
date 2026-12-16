@@ -5,6 +5,9 @@ use super::{
 };
 use bead::validate_requirement;
 use clarity_web::domain::assessment::{self, round_score, Assessment};
+use clarity_web::domain::error::ClarityError;
+use clarity_web::domain::newtypes::SessionId;
+use clarity_web::domain::paths::{SafeExportPath, SafeProjectPath};
 use clarity_web::domain::pme_adapter::{self, PmeEvidence};
 use clarity_web::domain::HolePunchingResults;
 use clarity_web::kirk::progressive_discover::KirkContract16;
@@ -111,11 +114,35 @@ fn failure(
   }
 }
 
+/// §22A.6/§6A.2: safe-path violations fail closed with exit code 9.
+fn unsafe_path_failure(command: &'static str, id: &str, error: &ClarityError) -> CliFailure {
+  failure(command, id, 9, "UnsafePathRejected", &error.to_string())
+}
+
+/// §22A.6 boundary: every session load passes through the validated id.
+fn validate_session_boundary(cmd: &'static str, id: &str) -> Result<(), CliFailure> {
+  SessionId::new(id.to_string())
+    .map_err(|error| {
+      let mut failure = failure(
+        cmd,
+        id,
+        2,
+        "InvalidSessionId",
+        &format!("Invalid session id {id:?}: {error}"),
+      );
+      failure.remediation =
+        Some("Use a session id printed by `clarity interview start` or `clarity sessions list`.");
+      failure
+    })
+    .map(|_| ())
+}
+
 pub fn load(
   store: &FjallEventStore,
   cmd: &'static str,
   id: &str,
 ) -> Result<Vec<EventEnvelope>, CliFailure> {
+  validate_session_boundary(cmd, id)?;
   let events = store
     .load_events(id)
     .map_err(|e| storage_failure(cmd, Some(id.into()), e.to_string()))?;
@@ -696,7 +723,9 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
       )
     })?;
   validate_answer(CMD, id, index, &text)?;
-  let new_id = format!("clarity-{}", Uuid::new_v4());
+  let new_id = SessionId::new(format!("clarity-{}", Uuid::new_v4()))
+    .map_err(|error| failure(CMD, id, 2, "InvalidSessionId", &error.to_string()))?
+    .to_string();
   let events: Vec<_> = source
     .iter()
     .enumerate()
@@ -902,9 +931,21 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
   // artifacts so the line count equals the recorded interview events.
   let events = without_compile_artifacts(&all);
   let mut out = summary(CMD, id, &all)?;
-  let root = super::default_db_root().map_err(|e| storage_failure(CMD, Some(id.into()), e))?;
-  let path = root.join(format!("clarity-export-{}.jsonl", Uuid::new_v4()));
-  let temp = root.join(format!("clarity-export-{}.jsonl.tmp", Uuid::new_v4()));
+  let root_dir = super::default_db_root().map_err(|e| storage_failure(CMD, Some(id.into()), e))?;
+  // §22A.6: the export root and target must be canonical and contained under
+  // the root, free of `..`, symlink escapes, and special-file targets.
+  let root = SafeProjectPath::new(&root_dir).map_err(|e| unsafe_path_failure(CMD, id, &e))?;
+  let root_path = PathBuf::from(root.as_str());
+  let path = SafeExportPath::new(
+    &root,
+    root_path.join(format!("clarity-export-{}.jsonl", Uuid::new_v4())),
+  )
+  .map_err(|e| unsafe_path_failure(CMD, id, &e))?;
+  let temp = SafeExportPath::new(
+    &root,
+    root_path.join(format!("clarity-export-{}.jsonl.tmp", Uuid::new_v4())),
+  )
+  .map_err(|e| unsafe_path_failure(CMD, id, &e))?;
   // §22A.3: project each payload for the export file. Raw exports write the
   // payload as recorded; sanitized exports run the redaction policy over every
   // string leaf so non-secret product content survives (§22 "Sanitized JSONL may
@@ -926,7 +967,7 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
   });
   let export_meta = json!({
     "kind": "projection",
-    "destination_path_hash": canonical_sha256(path.to_string_lossy().as_bytes()),
+    "destination_path_hash": canonical_sha256(path.as_str().as_bytes()),
     "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
     "source_seq": out.last_seq,
     "source_event_prefix_hash": export_prefix_hash,
@@ -953,17 +994,17 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
   let result_state = reducer_gate(&all, &call)?;
   out.state = Some(result_state.as_str());
   // Shell effect: write the export file atomically with 0600 permissions.
-  write_export_file(&temp, &events, &projection.payloads)
+  write_export_file(temp.as_path(), &events, &projection.payloads)
     .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
   #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+    std::fs::set_permissions(temp.as_path(), std::fs::Permissions::from_mode(0o600))
       .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
   }
-  std::fs::rename(&temp, &path)
+  std::fs::rename(temp.as_path(), path.as_path())
     .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
-  out.data = json!({"export_path":path,"source_seq":out.last_seq,"raw":raw,"redaction_summary":export_redaction});
+  out.data = json!({"export_path":path.as_str(),"source_seq":out.last_seq,"raw":raw,"redaction_summary":export_redaction});
   out.human = format!(
     "Saved {} events {} to {}",
     events.len(),
@@ -972,7 +1013,7 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
     } else {
       "with redacted payloads"
     },
-    path.display()
+    path.as_str()
   );
   Ok(out)
 }

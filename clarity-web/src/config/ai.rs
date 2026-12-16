@@ -70,7 +70,15 @@ impl<'de> Deserialize<'de> for ProviderType {
       {
         match value {
           "opencode" => Ok(ProviderType::Opencode),
-          other => Ok(ProviderType::Other(other.to_string())),
+          other => {
+            // §22A.6 boundary: provider identifiers crossing the config file
+            // are validated as `ProviderName` before being stored.
+            crate::domain::newtypes::ProviderName::new(other.to_string())
+              .map(|_| ProviderType::Other(other.to_string()))
+              .map_err(|error| {
+                serde::de::Error::custom(format!("invalid provider name {other:?}: {error}"))
+              })
+          }
         }
       }
     }

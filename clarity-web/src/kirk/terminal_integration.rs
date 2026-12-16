@@ -159,13 +159,6 @@ impl From<ExtractionError> for TerminalError {
         message: msg,
         status_code: Some(402),
       },
-      ExtractionError::InvalidJsonResponse { raw, detail } => Self::ExtractionFailed(format!(
-        "invalid JSON response ({detail}): {raw}"
-      )),
-      ExtractionError::ResponseTooLarge { bytes, max_bytes } => Self::ServerError {
-        message: format!("response too large: {bytes} bytes > max {max_bytes}"),
-        status_code: Some(413),
-      },
     }
   }
 }
