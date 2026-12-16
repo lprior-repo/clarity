@@ -1187,7 +1187,7 @@ fn compile_reducer_gate(
     .iter()
     .filter(|e| e.event_type == "RepairQuestionsRequested")
     .count();
-  let repair_budget_remaining = 30u32.saturating_sub(repair_rounds as u32);
+  let repair_budget_remaining = 30u32.saturating_sub(u32::try_from(repair_rounds).unwrap_or(u32::MAX));
   let input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
     artifacts_validated: artifacts.validated,
@@ -1673,6 +1673,7 @@ fn verify_schema_manifest(cmd: &'static str, id: &str) -> Result<(), CliFailure>
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
   use super::*;
 
@@ -1698,6 +1699,6 @@ mod tests {
     let err = reducer_gate(&events, &call).unwrap_err();
     assert_eq!(err.exit_code, 11);
     assert_eq!(err.error_code, "RecoveredDegraded");
-    assert_eq!(err.state.as_deref(), Some("RecoveredDegraded"));
+    assert_eq!(err.state, Some("RecoveredDegraded"));
   }
 }

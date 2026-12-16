@@ -1167,7 +1167,7 @@ fn cmd_export(
       seq,
       "RawExportWritten",
       current,
-      meta.clone(),
+      meta,
     ));
   } else {
     d.shell_effects.push(ShellEffect::ExportWrite);
