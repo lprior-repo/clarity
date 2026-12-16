@@ -238,13 +238,17 @@ clarity-web/src/kirk/
 
 ```
 clarity-web/src/server.rs
-├── extract_fields_progressive   # Extract all 5 fields at once
-├── validate_antithesis           # Check null hypothesis quality
-├── validate_straw_man_traps      # Check for persona traps
-├── validate_vorp                 # Check VORP specificity
-├── validate_hole_punching        # Check scenario completeness
-├── compile_to_kirk              # Generate KIRK JSON from transcript
-└── generate_beads_from_kirk     # Atomize into beads, validate CUE
+├── extract_fields_server          # Extract all 5 fields at once
+├── validate_antithesis            # Check null hypothesis quality
+├── validate_straw_man_traps_server  # Check for persona traps
+├── validate_vorp                  # Check VORP specificity
+├── validate_hole_punching_server  # Check scenario completeness
+├── compile_to_kirk                # Generate KIRK JSON from transcript
+└── extract_ears                   # Extract EARS requirements
+
+# Bead atomization lives outside server.rs:
+#   clarity-web/src/intent/beads/templates.rs
+#   └── generate_beads_from_session   # Atomize transcript into beads, validate CUE
 ```
 
 ---
@@ -539,7 +543,8 @@ None planned - using existing infrastructure.
 
 ## References
 
-- PRD: /home/lewis/src/clarity/docs/PRD-ProgressiveDiscover.md
+- Plan: docs/PROGRESSIVE_DISCOVER_PLAN.md
+- Beads: docs/PROGRESSIVE_DISCOVER_BEADS.md
 - Existing code: clarity-web/src/kirk/
 - Server functions: clarity-web/src/server.rs
 - Providers: clarity-web/src/providers/

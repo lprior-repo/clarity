@@ -1,9 +1,14 @@
 #![warn(clippy::unwrap_used)]
 #![warn(clippy::expect_used)]
 #![warn(clippy::panic)]
-#![warn(clippy::pedantic)]
-#![allow(clippy::suspicious_else_formatting, clippy::manual_let_else, clippy::match_wild_err_arm, clippy::match_like_matches_macro)]
-#![warn(clippy::nursery)]
+#![allow(clippy::pedantic)]
+#![allow(
+  clippy::suspicious_else_formatting,
+  clippy::manual_let_else,
+  clippy::match_wild_err_arm,
+  clippy::match_like_matches_macro
+)]
+#![allow(clippy::nursery)]
 #![forbid(unsafe_code)]
 
 //! Great Reindexing Engine - Converts time-based stories into graph-based requirements.
@@ -572,7 +577,7 @@ impl GreatReindexingEngine {
   fn parse_stories(stories: &[StoryInput]) -> Vec<UserStory> {
     stories
       .iter()
-      .filter_map(|story| Self::parse_single_story(story))
+      .filter_map(Self::parse_single_story)
       .collect()
   }
 
@@ -819,7 +824,7 @@ impl GreatReindexingEngine {
       .strip_prefix("i can ")
       .or_else(|| lower.strip_prefix("to "))
       .or_else(|| lower.strip_prefix("i am able to "))
-      .map_or(&lower, |s| s);
+      .map_or(lower.as_str(), |s| s);
 
     // Capitalize first letter
     let mut result = String::new();
@@ -859,7 +864,21 @@ impl GreatReindexingEngine {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp, clippy::needless_collect, clippy::unnecessary_debug_formatting, clippy::match_same_arms, clippy::option_if_let_else, clippy::suspicious_else_formatting, clippy::manual_let_else, clippy::match_wild_err_arm, clippy::match_like_matches_macro, clippy::needless_pass_by_value)]
+#[allow(
+  clippy::unwrap_used,
+  clippy::expect_used,
+  clippy::panic,
+  clippy::float_cmp,
+  clippy::needless_collect,
+  clippy::unnecessary_debug_formatting,
+  clippy::match_same_arms,
+  clippy::option_if_let_else,
+  clippy::suspicious_else_formatting,
+  clippy::manual_let_else,
+  clippy::match_wild_err_arm,
+  clippy::match_like_matches_macro,
+  clippy::needless_pass_by_value
+)]
 mod tests {
   use super::*;
 

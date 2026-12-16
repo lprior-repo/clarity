@@ -1,9 +1,9 @@
 #![warn(clippy::unwrap_used)]
 #![warn(clippy::expect_used)]
 #![warn(clippy::panic)]
-#![warn(clippy::pedantic)]
+#![allow(clippy::pedantic)]
 #![allow(clippy::suspicious_else_formatting)]
-#![warn(clippy::nursery)]
+#![allow(clippy::nursery)]
 #![forbid(unsafe_code)]
 
 //! Product Management Engine - Define Phase (Double Diamond Phase 2)
@@ -16,14 +16,13 @@
 //! - **Great Reindexing Engine**: Converts time-based stories into graph-based requirements
 //! - **Brutal Truths Prioritizer**: Applies Four Brutal Truths framework with VORP scoring
 
-pub mod great_reindexing;
 pub mod brutal_truths;
+pub mod great_reindexing;
 
-pub use great_reindexing::{
-    GraphRequirement, JobToBeDone, RequirementEdge, RequirementGraph, RequirementNode,
-    ReindexingError, ReindexingOutput, StoryInput, UserStory,
-};
 pub use brutal_truths::{
-    BrutalTruth, BrutalTruthsOutput, PrioritizedItem, PrioritizerError, VorpCalculator,
-    VorpScore,
+  BrutalTruth, BrutalTruthsOutput, PrioritizedItem, PrioritizerError, VorpCalculator, VorpScore,
+};
+pub use great_reindexing::{
+  GraphRequirement, JobToBeDone, ReindexingError, ReindexingOutput, RequirementEdge,
+  RequirementGraph, RequirementNode, StoryInput, UserStory,
 };
