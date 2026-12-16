@@ -397,8 +397,9 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
   assert_eq!(path.parent(), Some(db.0));
   let lines = tokio::fs::read_to_string(path).await?;
   assert_eq!(lines.lines().count(), 18);
-  // §22A.1 constraint 5: sanitized exports keep non-secret product content.
-  assert!(lines.contains("Private example for planning"));
+  // §6: the default sanitized export is metadata-only — payloads removed.
+  assert!(!lines.contains("Private example for planning"));
+  assert!(!lines.contains("\"payload\""));
   fail_code(
     db,
     &["interview", "export", sid, "--raw"],

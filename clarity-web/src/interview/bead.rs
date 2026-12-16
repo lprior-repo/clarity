@@ -534,7 +534,7 @@ fn bd_create_branch(
     "BdCreateRequested",
     state_str,
     json!({
-      "kind": "bd_create",
+      "kind": "bd-create-requested",
       "local_bead_id": bundle.local_bead_id,
       "canonical_task_id": TASK,
       "content_hash": bundle.content_hash,
@@ -585,7 +585,7 @@ fn bd_create_branch(
         "BdBeadCreated",
         state_str,
         json!({
-          "kind": "bd_bead",
+          "kind": "bd-terminal",
           "bd_create_requested_event_id": requested.event_id,
           "bd_id": bd_id,
           "local_bead_id": bundle.local_bead_id,
@@ -644,7 +644,7 @@ fn bd_existing_branch(
     "BdBeadSkippedExisting",
     state_str,
     json!({
-      "kind": "bd_bead",
+      "kind": "bd-terminal",
       "bd_id": bd_id,
       "local_bead_id": bundle.local_bead_id,
       "content_hash": content_hash,
@@ -668,7 +668,7 @@ fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) ->
   };
   let terminal_payload = if partial {
     json!({
-      "kind": "bd_emit",
+      "kind": "bd-terminal",
       "created": counts.created.len(),
       "skipped": counts.skipped.len(),
       "failed": counts.failed.len(),
@@ -676,7 +676,7 @@ fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) ->
     })
   } else {
     json!({
-      "kind": "bd_emit",
+      "kind": "bd-terminal",
       "created": counts.created.len(),
       "skipped": counts.skipped.len(),
       "failed": 0,
@@ -721,12 +721,12 @@ pub fn emit(id: &str, consent: bool) -> Output {
   let consent_event = ctx.append(
     "PrivacyConsentRecorded",
     state_str,
-    json!({"kind": "privacy", "consent_kind": "bd_privacy", "granted": true}),
+    json!({"kind": "projection", "consent_kind": "bd_privacy", "granted": true}),
   )?;
   ctx.append(
     "BdEmitStarted",
     state_str,
-    json!({"kind": "bd_emit", "local_bead_id": bundle.local_bead_id}),
+    json!({"kind": "session", "local_bead_id": bundle.local_bead_id}),
   )?;
   // §23 steps 1-4: scan by key, then create, skip, or fail.
   let matches = scan_bd_by_key(id, &bundle.local_bead_id)?;
@@ -741,16 +741,23 @@ pub fn emit(id: &str, consent: bool) -> Output {
     m.insert("local_bead_id".into(), json!(bundle.local_bead_id));
     m.insert("content_hash".into(), json!(bundle.content_hash));
   }
+  if !counts.failed.is_empty() {
+    return Err(failure(
+      EMIT,
+      id,
+      10,
+      "BdEmissionPartialFailure",
+      &format!(
+        "Partial bd emission: {} created, {} skipped, {} failed. Retry to emit only the missing beads.",
+        counts.created.len(),
+        counts.skipped.len(),
+        counts.failed.len()
+      ),
+    ));
+  }
   out.state = Some(state_str);
   out.data = data;
-  out.human = if !counts.failed.is_empty() {
-    format!(
-      "Partial bd emission: {} created, {} skipped, {} failed. Retry to emit only the missing beads.",
-      counts.created.len(),
-      counts.skipped.len(),
-      counts.failed.len()
-    )
-  } else if !counts.skipped.is_empty() {
+  out.human = if !counts.skipped.is_empty() {
     format!(
       "bd issue already present (content match); skipped create. local_bead_id {}",
       bundle.local_bead_id

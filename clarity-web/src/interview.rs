@@ -451,11 +451,13 @@ fn read_answer(cmd: &'static str, id: &str, state: &'static str) -> Result<Strin
     f.state = Some(state);
     f
   };
-  let mut text = String::new();
+  // §6A.5: read one newline-delimited line as raw bytes, size-check before
+  // UTF-8 decoding, require a newline terminator, then decode.
+  let mut raw = Vec::new();
   let bytes_read = std::io::stdin()
     .lock()
     .take((MAX_ANSWER_BYTES + 1) as u64)
-    .read_line(&mut text)
+    .read_until(b'\n', &mut raw)
     .map_err(|e| with_state(failure(cmd, id, 2, "InputEncodingInvalid", &e.to_string())))?;
   if bytes_read == 0 {
     return Err(with_state(failure(
@@ -466,7 +468,7 @@ fn read_answer(cmd: &'static str, id: &str, state: &'static str) -> Result<Strin
       "stdin reached EOF before an answer was provided; no partial answer was recorded",
     )));
   }
-  if text.len() > MAX_ANSWER_BYTES {
+  if raw.len() > MAX_ANSWER_BYTES {
     return Err(with_state(failure(
       cmd,
       id,
@@ -475,7 +477,19 @@ fn read_answer(cmd: &'static str, id: &str, state: &'static str) -> Result<Strin
       &format!("Answer exceeds {MAX_ANSWER_BYTES} bytes after UTF-8 decoding"),
     )));
   }
-  if text.trim().is_empty() || text.trim().chars().any(char::is_control) {
+  if raw.last() != Some(&b'\n') {
+    return Err(with_state(failure(
+      cmd,
+      id,
+      2,
+      "InputFramingInvalid",
+      "Answer line was not terminated by a newline",
+    )));
+  }
+  let text = String::from_utf8(raw)
+    .map_err(|e| with_state(failure(cmd, id, 2, "InputEncodingInvalid", &e.to_string())))?;
+  let trimmed = text.trim();
+  if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
     return Err(with_state(failure(
       cmd,
       id,
@@ -484,7 +498,7 @@ fn read_answer(cmd: &'static str, id: &str, state: &'static str) -> Result<Strin
       "Enter one nonempty line without control characters",
     )));
   }
-  Ok(text.trim().to_owned())
+  Ok(trimmed.to_owned())
 }
 
 /// Derive a best-effort current state from the committed log for stdin failures
@@ -539,9 +553,8 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     load(&store, CMD, id)?
   };
   let state = derive_state(&events);
-  let text = read_answer(CMD, id, state)?;
-  // Compare against the state-bearing head (the same seq `summary` reports as
-  // `last_seq`), so trailing lock/artifact events do not shift the prompt slot.
+  // §6A.5: check staleness before reading stdin so a stale invocation returns
+  // StaleQuestion immediately instead of blocking on input.
   let head_seq = state_bearing_head(&events).map(|e| e.seq);
   if head_seq != Some(expected_seq) {
     return Err(failure(
@@ -552,6 +565,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
       "Question changed. Resume the session to see the current prompt.",
     ));
   }
+  let text = read_answer(CMD, id, state)?;
   // Question position = number of answers already recorded, independent of any
   // leading lock/start events that do not consume a question slot.
   let index = events
@@ -851,7 +865,10 @@ struct ExportLine<'a> {
   event_id: &'a str,
   event_type: &'a str,
   created_at: &'a str,
-  payload: &'a Value,
+  /// §6: the default sanitized export is metadata-only (payload removed). The
+  /// payload is emitted only for an explicit `--raw` export.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  payload: Option<&'a Value>,
 }
 
 /// Export payloads after projection, with the redaction counts they carry.
@@ -897,6 +914,7 @@ fn write_export_file(
   temp: &std::path::Path,
   events: &[EventEnvelope],
   payloads: &[std::borrow::Cow<'_, Value>],
+  raw: bool,
 ) -> std::io::Result<()> {
   let mut file = std::io::BufWriter::new(std::fs::File::create_new(temp)?);
   for (e, payload) in events.iter().zip(payloads) {
@@ -908,7 +926,7 @@ fn write_export_file(
         event_id: &e.event_id,
         event_type: &e.event_type,
         created_at: &e.created_at,
-        payload: payload.as_ref(),
+        payload: raw.then(|| payload.as_ref()),
       },
     )?;
     writeln!(file)?;
@@ -995,7 +1013,7 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
   let result_state = reducer_gate(&all, &call)?;
   out.state = Some(result_state.as_str());
   // Shell effect: write the export file atomically with 0600 permissions.
-  write_export_file(temp.as_path(), &events, &projection.payloads)
+  write_export_file(temp.as_path(), &events, &projection.payloads, raw)
     .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
   #[cfg(unix)]
   {
