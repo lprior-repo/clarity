@@ -313,8 +313,10 @@ pub const REQUIRED_GATES: [&str; 7] = [
 
 /// §14A.6 reviewer↔evidence-family matrix, reduced to one owning gate per
 /// reviewer so a failing gate drives its owning reviewer's confidence below the
-/// §14A.3 0.75 floor. The local compile flow has no live LLM panel; confidence is
-/// derived deterministically from the gate evidence each reviewer owns.
+/// §14A.3 0.75 floor.
+///
+/// The local compile flow has no live LLM panel; confidence is derived
+/// deterministically from the gate evidence each reviewer owns.
 pub const REVIEWER_GATE: [(&str, &str); 6] = [
   ("wardley", "vorp"),
   ("munger", "hole-punching"),

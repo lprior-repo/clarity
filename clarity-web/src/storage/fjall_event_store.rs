@@ -42,6 +42,10 @@ const LOCK_SCHEMA_VERSION: &str = "1.0.0";
 /// §18A.1 stored-value schema version stamped on derived-index records.
 const DERIVED_INDEX_SCHEMA_VERSION: &str = "1.0.0";
 
+/// §18A.1 `gate_results` keyspace cap and stored-value schema version.
+const MAX_GATE_RESULT_VALUE_BYTES: usize = 256 * 1024;
+const GATE_RESULT_SCHEMA_VERSION: &str = "1.0.0";
+
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {
     return false;
@@ -81,6 +85,9 @@ pub enum FjallStoreError {
 
   #[error("session lock value is {size_bytes} bytes, exceeding the 16 KiB locks keyspace cap")]
   LockValueTooLarge { size_bytes: usize },
+
+  #[error("gate result value is {size_bytes} bytes, exceeding the 256 KiB gate_results keyspace cap")]
+  GateResultValueTooLarge { size_bytes: usize },
 
   #[error("a batch must contain 1 to 128 consecutive events from one session")]
   InvalidBatch,
@@ -563,6 +570,82 @@ impl FjallEventStore {
     Ok(())
   }
 
+  /// §18A.1: persist the latest outcome for one gate under the `gate_results`
+  /// keyspace, keyed by `[session_id_hash_16 | gate_id_u16]`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::InvalidBatch`] when `gate_id` is not a canonical
+  /// gate, [`FjallStoreError::GateResultValueTooLarge`] when the record exceeds
+  /// the 256 `KiB` cap, or a storage error on serialization/write failure.
+  #[allow(clippy::too_many_arguments)] // §18A.1 gate outcome carries session, gate, pass flag, evidence, and source seq together.
+  pub fn write_gate_result(
+    &self,
+    session_id: &str,
+    gate_id: &str,
+    passed: bool,
+    evidence_event_ids: &[String],
+    source_seq: u64,
+  ) -> Result<(), FjallStoreError> {
+    let gate_idx = gate_id_to_u16(gate_id).ok_or(FjallStoreError::InvalidBatch)?;
+    let stored = StoredGateResult {
+      gate_id: gate_id.to_string(),
+      passed,
+      evidence_event_ids: evidence_event_ids.to_vec(),
+      source_seq,
+      schema_version: GATE_RESULT_SCHEMA_VERSION.to_string(),
+      updated_at: Utc::now().to_rfc3339(),
+    };
+    let value = serde_json::to_vec(&stored).map_err(|error| FjallStoreError::Serialization {
+      message: error.to_string(),
+    })?;
+    if value.len() > MAX_GATE_RESULT_VALUE_BYTES {
+      return Err(FjallStoreError::GateResultValueTooLarge {
+        size_bytes: value.len(),
+      });
+    }
+    let key = gate_result_key(session_id, gate_idx);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self.gate_results.insert(&key, value).map_err(FjallStoreError::from)?;
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
+    Ok(())
+  }
+
+  /// §18A.1: read the latest gate outcome for one gate. A corrupt record fails
+  /// with [`FjallStoreError::StorageCorruptionDetected`] so callers recompute
+  /// from events instead of trusting the cache.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::StorageCorruptionDetected`] on deserialization
+  /// failure or a storage error on read failure.
+  pub fn read_gate_result(
+    &self,
+    session_id: &str,
+    gate_idx: u16,
+  ) -> Result<Option<StoredGateResult>, FjallStoreError> {
+    let key = gate_result_key(session_id, gate_idx);
+    self
+      .gate_results
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| -> Result<StoredGateResult, FjallStoreError> {
+        serde_json::from_slice(value.as_ref()).map_err(|error| {
+          FjallStoreError::StorageCorruptionDetected {
+            seq: 0,
+            reason: format!("gate_results value is corrupt: {error}"),
+          }
+        })
+      })
+      .transpose()
+  }
+
   /// Return newest sessions first. The exclusive cursor encodes timestamp and
   /// session ID, so ties remain stable and the cursor needs no separate lookup.
   ///
@@ -718,6 +801,36 @@ pub fn event_key(session_id: &str, seq: u64) -> Vec<u8> {
 pub fn session_key_prefix(session_id: &str) -> Vec<u8> {
   let digest = Sha256::digest(session_id.as_bytes());
   digest.iter().take(SESSION_HASH_BYTES).copied().collect()
+}
+
+/// §18A.1 `gate_results` value: the latest gate outcome plus derived-record fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGateResult {
+  gate_id: String,
+  passed: bool,
+  evidence_event_ids: Vec<String>,
+  source_seq: u64,
+  schema_version: String,
+  updated_at: String,
+}
+
+/// §18A.1 `gate_results` key: `[session_id_hash_16 | gate_id_u16_be]`.
+#[must_use]
+fn gate_result_key(session_id: &str, gate_idx: u16) -> Vec<u8> {
+  let mut key = session_key_prefix(session_id);
+  key.extend_from_slice(&gate_idx.to_be_bytes());
+  key
+}
+
+/// §18A.1 `gate_results` key suffix: the index of `gate_id` in the canonical gate
+/// order ([`crate::reducer::REQUIRED_GATES`]).
+#[must_use]
+#[allow(clippy::cast_possible_truncation)] // REQUIRED_GATES is a fixed 7-entry const; the index never exceeds u16::MAX.
+fn gate_id_to_u16(gate_id: &str) -> Option<u16> {
+  crate::reducer::REQUIRED_GATES
+    .iter()
+    .position(|g| *g == gate_id)
+    .map(|idx| idx as u16)
 }
 
 #[must_use]
@@ -1104,6 +1217,48 @@ mod tests {
       .expect_err("oversized lock must be rejected");
     std::env::remove_var("HOSTNAME");
     assert!(matches!(err, FjallStoreError::LockValueTooLarge { .. }));
+  }
+
+  #[test]
+  fn gate_results_round_trip_per_session_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let evidence = vec!["ev-1".to_string()];
+    store
+      .write_gate_result("gate-sess", "vorp", true, &evidence, 7)
+      .expect("write gate result");
+    // "vorp" is index 1 in REQUIRED_GATES.
+    let stored = store
+      .read_gate_result("gate-sess", 1)
+      .expect("read gate result")
+      .expect("gate result present");
+    assert_eq!(stored.gate_id, "vorp");
+    assert!(stored.passed);
+    assert_eq!(stored.source_seq, 7);
+    assert_eq!(stored.evidence_event_ids, evidence);
+    assert_eq!(stored.schema_version, GATE_RESULT_SCHEMA_VERSION);
+    // A different session has no gate result under its own prefix.
+    assert!(store.read_gate_result("other-sess", 1).expect("read").is_none());
+  }
+
+  #[test]
+  fn corrupt_gate_result_fails_read_with_storage_corruption() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    // §18A.1: inject a corrupt gate_results record so the read hits the
+    // deserialization failure path instead of trusting the cache.
+    let key = gate_result_key("corrupt-gate", 2);
+    store
+      .gate_results
+      .insert(&key, b"not-valid-json".to_vec())
+      .expect("inject corrupt gate result");
+    let err = store
+      .read_gate_result("corrupt-gate", 2)
+      .expect_err("corrupt gate result must fail");
+    assert!(matches!(
+      err,
+      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+    ));
   }
 
   #[test]
