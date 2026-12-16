@@ -59,8 +59,8 @@ async fn draft(root: &Path) -> Result<Value> {
   let sid = session["session_id"]
     .as_str()
     .context("missing session ID")?;
-    for seq in 1..=17 {
-      let answer = match seq {
+  for seq in 1..=17 {
+    let answer = match seq {
         5 => {
           "Users are lazy and abandon the tracker after 2 failed runs because there is no clear error."
         }

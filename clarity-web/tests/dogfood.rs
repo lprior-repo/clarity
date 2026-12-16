@@ -379,7 +379,13 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
     )?,
     sid
   );
-  fail_code(db, &["interview", "abort", "clarity-absent"], 7, "InvalidHistory").await?;
+  fail_code(
+    db,
+    &["interview", "abort", "clarity-absent"],
+    7,
+    "InvalidHistory",
+  )
+  .await?;
   let missing = db
     .run(&["interview", "answer", sid], "unguarded", 2)
     .await?;

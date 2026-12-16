@@ -1058,16 +1058,13 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
   let scores = Assessment::from_events(&stripped);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &stripped)));
   let dbg_gates = draft_gates(&stripped, &scores, &evidence);
-  if dbg_gates
-    .iter()
-    .any(|gate| {
-      !gate.passed
-        && matches!(
-          gate.gate_id,
-          "interview-coverage" | "hole-punching" | "straw-man" | "ears"
-        )
-    })
-  {
+  if dbg_gates.iter().any(|gate| {
+    !gate.passed
+      && matches!(
+        gate.gate_id,
+        "interview-coverage" | "hole-punching" | "straw-man" | "ears"
+      )
+  }) {
     return Err(failure(
       cmd,
       id,
@@ -1863,8 +1860,9 @@ pub fn gates(id: &str, draft: bool) -> Output {
     );
     pending.last_seq = out.last_seq;
     pending.state = out.state;
-    pending.remediation =
-      Some(format!("Run clarity gates run {id} --draft to inspect the draft gate checks."));
+    pending.remediation = Some(format!(
+      "Run clarity gates run {id} --draft to inspect the draft gate checks."
+    ));
     pending.evidence_event_ids = evidence_ids.clone();
     return Err(pending);
   }
