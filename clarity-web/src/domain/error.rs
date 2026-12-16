@@ -23,15 +23,9 @@ pub enum ClarityError {
 
   /// §20A: the provider could not serve the operation at all (authentication,
   /// configuration, network, or 5xx). Maps to exit 8 (§6A.2).
-<<<<<<< HEAD
-  #[error("AI provider unavailable ({provider}/{operation}): {message}")]
-  AiProviderUnavailable {
-    message: String,
-=======
   #[error("AI provider unavailable ({provider}/{operation}): {detail}")]
   AiProviderUnavailable {
     detail: String,
->>>>>>> f43559c (clarity-web: implement §13 AI provider boundary)
     provider: String,
     operation: String,
   },
@@ -51,14 +45,10 @@ pub enum ClarityError {
   /// process died between request and terminal). §13: retry as a new attempt
   /// under the same logical `effect_id`, preserving all attempts as evidence.
   #[error("AI effect ambiguous: effect {effect_id}, request event {request_event_id}")]
-<<<<<<< HEAD
-  AiEffectAmbiguous { effect_id: String, request_event_id: String },
-=======
   AiEffectAmbiguous {
     effect_id: String,
     request_event_id: String,
   },
->>>>>>> f43559c (clarity-web: implement §13 AI provider boundary)
 
   /// §20A: the provider response exceeded the byte cap before parsing.
   #[error("AI response too large: effect {effect_id}, {bytes} bytes > max {max_bytes}")]
@@ -69,28 +59,19 @@ pub enum ClarityError {
   },
 
   /// §20A: the response parsed but violated the expected schema.
-<<<<<<< HEAD
-  #[error("AI response schema invalid: effect {effect_id}, schema {schema_hash}: {validation_errors}")]
-=======
   #[error(
     "AI response schema invalid: effect {effect_id}, schema {schema_hash}: {validation_errors}"
   )]
->>>>>>> f43559c (clarity-web: implement §13 AI provider boundary)
   AiResponseSchemaInvalid {
     effect_id: String,
     schema_hash: String,
     validation_errors: String,
   },
 
-<<<<<<< HEAD
-  /// §20A: the §13 repair_json recovery attempt failed.
-  #[error("AI repair failed: effect {effect_id}, {repair_attempts} repair attempt(s): {last_error}")]
-=======
   /// §20A: the §13 `repair_json` recovery attempt failed.
   #[error(
     "AI repair failed: effect {effect_id}, {repair_attempts} repair attempt(s): {last_error}"
   )]
->>>>>>> f43559c (clarity-web: implement §13 AI provider boundary)
   AiRepairFailed {
     effect_id: String,
     repair_attempts: u32,

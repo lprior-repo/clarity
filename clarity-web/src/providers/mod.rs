@@ -17,16 +17,10 @@ pub mod resolution;
 mod r#trait;
 
 #[cfg(not(target_arch = "wasm32"))]
-<<<<<<< HEAD
-pub use opencode::{
-  OpenCodeProvider, OpenCodeProviderOptions, PreparedProviderRequest, ASK_QUESTION_INSTRUCTION,
-  EXTRACTION_INSTRUCTION, REPAIR_JSON_INSTRUCTION, REVIEW_ARTIFACT_INSTRUCTION,
-=======
 pub use opencode::{OpenCodeProvider, OpenCodeProviderOptions, PreparedProviderRequest};
 #[cfg(not(target_arch = "wasm32"))]
 pub use opencode::{
   ASK_QUESTION_INSTRUCTION, REPAIR_JSON_INSTRUCTION, REVIEW_ARTIFACT_INSTRUCTION,
->>>>>>> f43559c (clarity-web: implement §13 AI provider boundary)
   SUMMARIZE_INSTRUCTION,
 };
 pub use r#trait::{
