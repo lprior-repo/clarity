@@ -247,3 +247,20 @@ Do **not** advance to `proof-to-implementation` bridge until (a) Verus verifies 
 ```
 STATUS: REJECTED
 ```
+
+---
+
+## Resolution addendum — 2026-12-16
+
+**Verdict: RESOLVED.** The 2026-06-21 REJECTION was a fix-and-reverify case. The mechanical fix was applied to `proofs/straw_man_verus.rs`: the `assume_specification` for `<[T]>::contains` now pins the return value to `seq_contains(slice@, *value)` with standard `PartialEq` semantics (straw_man_verus.rs:220), making `has_trap`'s postcondition non-vacuous and provable.
+
+**Re-verification evidence (2026-12-16):**
+```
+$ verus proofs/straw_man_verus.rs
+verification results:: 12 verified, 0 errors
+```
+Exit code 0. The only remaining diagnostic is a `non_snake_case` warning on `ALL_LEN` (cosmetic, not a blocker).
+
+**Trust ledger corrected:** `proofs/straw_man-trusted-base.jsonl` created — TB-VV2-1 records the `<[T]>::contains` assume_specification as an honest stdlib trust boundary (NOT in vstd, pinned via assume_specification); TB-VV2-2 records the `Vec::len`/`is_empty` vstd external_type_specification. The writeup §282 already documented this boundary correctly.
+
+**Artifacts completed:** `straw_man-plan-findings.jsonl` (2 findings resolved), `straw_man-verifier-lane-review.jsonl` (4 reviewer dispositions), 37 lane decisions appended to `verifier-lane-decisions.jsonl`.
