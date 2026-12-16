@@ -4,6 +4,8 @@ target/
 
 # Cargo cache
 .cargo/
+.cargo-rustc-info.json
+.cargo_rustc_info.json
 
 # Rust toolchain
 rust-toolchain.toml
@@ -60,13 +62,6 @@ Thumbs.db
 # Dioxus artifacts
 /dioxus/
 /app_assets/
-
-# E2E test artifacts
-e2e-tests/node_modules/
-e2e-tests/test-results/
-e2e-tests/playwright-report/
-e2e-tests/playwright/.cache/
-e2e-tests/coverage/
 
 # Documentation reports (auto-generated) - but keep AGENTS.md and docs/
 AGENT*_REPORT.md

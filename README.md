@@ -34,7 +34,7 @@ Clarity is a CLI-first Rust planning tool. It walks an operator through a 17-pro
 The workspace has two crates:
 
 - **`clarity-web`** — the primary CLI, domain logic, Fjall storage, AI provider integration and server functions
-- **`e2e-tests`** — a Rust e2e library plus Playwright specs
+- **`e2e-tests`** — a Rust e2e library
 
 Design constraints:
 
@@ -77,7 +77,7 @@ clarity/
 │       ├── providers/          # AI provider integration
 │       ├── server.rs           # server functions (rate limited)
 │       └── storage/            # Fjall event store, redb transcript store
-├── e2e-tests/                  # Rust e2e lib + Playwright specs
+├── e2e-tests/                  # Rust e2e lib
 ├── schemas/                    # canonical CUE schemas
 ├── refactor code/              # Next.js web UI prototype
 ├── scripts/                    # launcher wrappers (clarity-plan, clarity-review, local-launcher, package-local)
@@ -104,7 +104,7 @@ The web UI is a React 19 / Next.js app under [`refactor code/`](./refactor%20cod
 
 ### CUE schemas
 
-`schemas/` holds the canonical CUE schemas: `questions`, `kirk`, `enhanced-bead`, `reviewer-report`, `events` and `clarity-spec`. Saved drafts and reviewer reports are validated against them with CUE on PATH; `moon run schema-vet` vets the schemas themselves.
+`schemas/` holds the canonical CUE schemas: `questions`, `kirk`, `enhanced-bead`, `reviewer-report`, `events` and `clarity-spec`. Saved drafts and reviewer reports are validated against them with CUE on PATH; `moon run clarity-web:schema-vet` vets the schemas themselves.
 
 ### Issue tracking and gates
 
@@ -163,22 +163,22 @@ The project uses **MoonRepo** for build operations. Raw cargo commands work but 
 #### Quick iteration loop (cached)
 
 ```bash
-moon run quick    # parallel format + lint check
+moon run clarity-web:quick    # parallel format + lint check
 ```
 
 #### Before committing
 
 ```bash
-moon run fmt-fix  # auto-fix formatting
-moon run ci       # full pipeline: fmt, clippy, test, test-doc
+moon run clarity-web:fmt-fix  # auto-fix formatting
+moon run clarity-web:ci       # full pipeline: fmt, clippy, test, test-doc
 ```
 
 #### Running tests
 
 ```bash
-moon run test       # all tests (workspace, all features)
-moon run test-unit  # unit tests only
-moon run test-doc   # documentation tests
+moon run clarity-web:test       # all tests (workspace, all features)
+moon run clarity-web:test-unit  # unit tests only
+moon run clarity-web:test-doc   # documentation tests
 ```
 
 Targeted runs go straight to cargo, e.g. `cargo test -p clarity-web interview` for the interview BIN-module tests.
@@ -186,23 +186,23 @@ Targeted runs go straight to cargo, e.g. `cargo test -p clarity-web interview` f
 #### Type checking
 
 ```bash
-moon run check   # fast type check
-moon run build   # debug build
+moon run clarity-web:check   # fast type check
+moon run clarity-web:build   # debug build
 ```
 
 ## Available Commands
 
 ### Moon tasks
 
-- **`moon run quick`** — fast format + lint check (cached)
-- **`moon run fmt-fix`** — auto-fix formatting
-- **`moon run fmt`** — check formatting
-- **`moon run clippy`** — Clippy in strict mode (`-D warnings`)
-- **`moon run check`** — fast type check
-- **`moon run schema-vet`** — vet the canonical CUE schemas
-- **`moon run test`** / **`test-unit`** / **`test-doc`** — test suites
-- **`moon run build`** / **`release`** — debug / release builds
-- **`moon run ci`** — full pipeline (fmt, clippy, test, test-doc)
+- **`moon run clarity-web:quick`** — fast format + lint check (cached)
+- **`moon run clarity-web:fmt-fix`** — auto-fix formatting
+- **`moon run clarity-web:fmt`** — check formatting
+- **`moon run clarity-web:clippy`** — Clippy in strict mode (`-D warnings`)
+- **`moon run clarity-web:check`** — fast type check
+- **`moon run clarity-web:schema-vet`** — vet the canonical CUE schemas
+- **`moon run clarity-web:test`** / **`test-unit`** / **`test-doc`** — test suites
+- **`moon run clarity-web:build`** / **`release`** — debug / release builds
+- **`moon run clarity-web:ci`** — full pipeline (fmt, clippy, test, test-doc)
 
 ### clarity-web CLI
 
@@ -290,23 +290,23 @@ fn get_user(id: &str) -> Result<User, DbError> {
 ### Running Tests
 
 ```bash
-moon run test
-moon run test -- user::tests::test_create_user   # specific test
-moon run test -- --nocapture                     # with output
+moon run clarity-web:test
+moon run clarity-web:test -- user::tests::test_create_user   # specific test
+moon run clarity-web:test -- --nocapture                     # with output
 ```
 
 The `interview` modules (`bead.rs`, `assessment.rs`) are BIN modules: their tests run under the `clarity-web` binary target, so use `cargo test -p clarity-web <filter>` for them. For more detailed testing guidelines, see [AGENTS.md](AGENTS.md).
 
 ## CI/CD Pipeline
 
-The gate pipeline is defined in `.moon/tasks/rust.yml` and runs locally with `moon run ci`:
+The gate pipeline is defined in `.moon/tasks/rust.yml` and runs locally with `moon run clarity-web:ci`:
 
 1. `fmt` — rustfmt check
 2. `clippy` — Clippy in strict mode (`-D warnings`); any warning fails
 3. `test` — all workspace tests with all features
 4. `test-doc` — documentation tests
 
-`schema-vet` vets the canonical CUE schemas and runs in CI. Before pushing, always run `moon run ci` and confirm it is green.
+`schema-vet` vets the canonical CUE schemas and runs in CI. Before pushing, always run `moon run clarity-web:ci` and confirm it is green.
 
 ## Project Structure
 
@@ -317,9 +317,8 @@ clarity/
 │   ├── src/bin/                # clarity-plan, clarity-review, package-local
 │   ├── src/server.rs           # server functions (AI providers, rate limiting)
 │   └── src/storage/            # Fjall event store, redb transcript store
-├── e2e-tests/                  # Rust e2e lib + Playwright specs
-│   ├── lib.rs
-│   └── tests/                  # mode-switching, progressive-discover, refine-cycle
+├── e2e-tests/                  # Rust e2e lib
+│   └── lib.rs
 ├── schemas/                    # canonical CUE schemas
 │   ├── questions.cue
 │   ├── kirk.cue
@@ -350,20 +349,20 @@ AI agents should read [AGENTS.md](AGENTS.md) for detailed development practices.
 
 1. **Load Required Skills**: `holzman-rust` and `functional-rust` before any Rust work
 2. **Follow ATDD**: write tests first, follow the RED-GREEN-REFACTOR cycle
-3. **Use Moon Commands**: `moon run ci` before completing work
+3. **Use Moon Commands**: `moon run clarity-web:ci` before completing work
 4. **Zero-Panic Code**: no `unwrap()`, `expect()`, or `panic!()`
 
 ### For Human Contributors
 
 1. **Fork and clone** the repository and create a feature branch
-2. **Verify your setup**: `moon run quick` and `moon run test`
+2. **Verify your setup**: `moon run clarity-web:quick` and `moon run clarity-web:test`
 3. **Write tests first**, then implement
-4. **Run the full pipeline** (`moon run fmt-fix`, `moon run ci`) before pushing
+4. **Run the full pipeline** (`moon run clarity-web:fmt-fix`, `moon run clarity-web:ci`) before pushing
 5. **Open a pull request** with a clear description and reference to related beads issues
 
 Follow conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`.
 
-All submissions go through review: automated gates (`moon run ci`) plus human review for code quality and design.
+All submissions go through review: automated gates (`moon run clarity-web:ci`) plus human review for code quality and design.
 
 We use "beads" (`bd`) for issue tracking. See [AGENTS.md](AGENTS.md) for details on working with beads.
 
@@ -391,7 +390,6 @@ Built with:
 - [Fjall](https://crates.io/crates/fjall) — embedded event store
 - [CUE](https://cuelang.org/) — schema validation
 - [MoonRepo](https://moonrepo.dev/) — build system
-- [Playwright](https://playwright.dev/) — e2e tests
 
 ## Resources
 

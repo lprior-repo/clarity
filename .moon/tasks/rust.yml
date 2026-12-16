@@ -53,6 +53,8 @@ tasks:
       - "/schemas/**/*.cue"
       - "Cargo.toml"
       - "/Cargo.lock"
+      - "/rustfmt.toml"
+      - "/.clippy.toml"
     options:
       cache: true
       runInCI: false
