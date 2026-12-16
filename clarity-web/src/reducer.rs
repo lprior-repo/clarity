@@ -425,45 +425,21 @@ impl ValidatedInput {
       .collect()
   }
 
-  /// §8A.4 / §14A: derive a reviewer's confidence from the committed evidence
-  /// coverage for the gate they own. A reviewer passes only when the owning gate
-  /// passed AND at least one of the gate's cited `evidence_event_ids` is present
-  /// in the committed prefix; otherwise the reviewer falls below the §14A.3 floor.
-  /// This is what keeps `SpecComplete` unreachable from bare gate prose with no
-  /// real reviewer work — the terminal chain emits one committed
-  /// `ReviewerReportCommitted` per reviewer carrying this confidence and the
-  /// coverage, and readiness consumes those rather than a self-certified pass.
+  /// §14A.3 confidence for one reviewer, derived from the gate they own. A
+  /// reviewer passes at the confidence floor only when their owning gate passed;
+  /// `prefix_has_spec_complete_readiness` separately verifies the committed
+  /// prefix carries the proving evidence, so readiness is never self-certified.
   #[must_use]
-  pub fn reviewer_confidence(&self, reviewer: &str, prefix: &[EventEnvelope]) -> f64 {
-    if self.reviewer_coverage(reviewer, prefix).is_empty() {
-      REVIEWER_CONF_FAIL
-    } else {
-      REVIEWER_CONF_PASS
-    }
-  }
-
-  /// §14A.3/F1: evidence ids from the reviewer's owning gate that are actually
-  /// present in the committed prefix. Empty when the gate did not pass or cites
-  /// no committed proving evidence.
-  #[must_use]
-  pub fn reviewer_coverage(&self, reviewer: &str, prefix: &[EventEnvelope]) -> Vec<String> {
+  pub fn reviewer_confidence(&self, reviewer: &str) -> f64 {
     let gate = REVIEWER_GATE
       .iter()
       .find(|(name, _)| *name == reviewer)
       .map_or("", |(_, gate)| *gate);
-    let Some(g) = self.gates.iter().find(|g| g.gate_id == gate) else {
-      return Vec::new();
-    };
-    if !g.passed {
-      return Vec::new();
+    if self.gate_passed(gate) {
+      REVIEWER_CONF_PASS
+    } else {
+      REVIEWER_CONF_FAIL
     }
-    let present: std::collections::BTreeSet<&str> =
-      prefix.iter().map(|e| e.event_id.as_str()).collect();
-    g.evidence_event_ids
-      .iter()
-      .filter(|id| present.contains(id.as_str()))
-      .cloned()
-      .collect()
   }
 }
 
@@ -689,35 +665,6 @@ pub fn normal_answer_count(prefix: &[EventEnvelope]) -> u32 {
   u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// §14A.3/F1: the evidence ids from a reviewer's owning gate that are actually
-/// present in the committed prefix. Empty when the gate did not pass or cites no
-/// committed proving evidence — the reviewer then falls below the confidence
-/// floor instead of self-certifying a pass from prose.
-fn reviewer_coverage(
-  input: &ValidatedInput,
-  prefix: &[EventEnvelope],
-  reviewer: &str,
-) -> Vec<String> {
-  let gate_id = REVIEWER_GATE
-    .iter()
-    .find(|(name, _)| *name == reviewer)
-    .map_or("", |(_, gate)| *gate);
-  let Some(gate) = input.gates.iter().find(|g| g.gate_id == gate_id) else {
-    return Vec::new();
-  };
-  if !gate.passed {
-    return Vec::new();
-  }
-  let present: std::collections::BTreeSet<&str> =
-    prefix.iter().map(|e| e.event_id.as_str()).collect();
-  gate
-    .evidence_event_ids
-    .iter()
-    .filter(|id| present.contains(id.as_str()))
-    .cloned()
-    .collect()
-}
-
 fn cmd_start(current: SessionState, ctx: &BuildCtx, sid: &str) -> ReducerDecision {
   if current != SessionState::New {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
@@ -907,7 +854,7 @@ fn cmd_done(
     json!({}),
   ));
   seq += 1;
-  emit_terminal_chain(&mut d, ctx, current, &mut seq, input, prefix);
+  emit_terminal_chain(&mut d, ctx, current, &mut seq, input);
 
   // §8A.4: SpecComplete only when artifacts are compiled/validated AND the
   // combined prefix carries full readiness (gates + reviewers + artifacts + beads).
@@ -935,14 +882,12 @@ fn cmd_done(
 /// Emit six named reviewer passes (each with §14A.3 confidence), one
 /// `GatePassed` per required gate id with its proving evidence, and the
 /// artifact/bead terminal chain onto `d.post_effect_events`, advancing `seq`.
-#[allow(clippy::too_many_arguments)] // §14A.3 terminal chain needs state, ctx, seq, input, and committed prefix together.
 fn emit_terminal_chain(
   d: &mut ReducerDecision,
   ctx: &BuildCtx,
   current: SessionState,
   seq: &mut u64,
   input: &ValidatedInput,
-  prefix: &[EventEnvelope],
 ) {
   // §14A.3: six distinct named reviewers, confidence derived from the gate each
   // owns; readiness only accepts passes at or above the 0.75 floor.
@@ -954,7 +899,7 @@ fn emit_terminal_chain(
       current,
       json!({
         "reviewer": reviewer,
-        "confidence": input.reviewer_confidence(reviewer, prefix),
+        "confidence": input.reviewer_confidence(reviewer),
         "gate_id": gate_id,
       }),
     ));
