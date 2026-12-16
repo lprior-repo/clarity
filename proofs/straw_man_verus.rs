@@ -107,7 +107,7 @@ impl StrawManTrap {
     pub const fn all() -> (r: &'static [Self])
         ensures
             r@.len() == ALL_LEN(),
-            forall|i: int| 0 <= i < r@.len() ==> r@[i] == all_variant_at(i),
+            forall|i: int| 0 <= i < r@.len() ==> #[trigger] all_variant_at(i) == r@[i],
     {
         // VERBATIM body from straw_man.rs:37-42.
         &[
@@ -222,12 +222,25 @@ pub assume_specification<T: PartialEq>[ <[T]>::contains ]
     (slice: &[T], value: &T) -> (b: bool)
     ensures b == seq_contains(slice@, *value);
 
+/// Closed spec projection: detected-trap count (spec mirror of `trap_count`).
+pub closed spec fn spec_smv_trap_count(v: StrawManValidation) -> nat {
+    v.traps_detected@.len() as nat
+}
+
+/// Closed spec projection: trap containment (spec mirror of `has_trap`).
+pub closed spec fn spec_smv_has_trap(v: StrawManValidation, trap: StrawManTrap) -> bool {
+    seq_contains(v.traps_detected@, trap)
+}
+
 impl StrawManValidation {
 
     /// Mirror of `StrawManValidation::new()`. Source: `straw_man.rs:108-114`.
     /// Spec: constructor enforces `passed == traps_detected.is_empty()`.
     pub const fn new(traps_detected: Vec<StrawManTrap>) -> (r: Self)
-        ensures validation_invariant_holds(r),
+        ensures
+            validation_invariant_holds(r),
+            r.traps_detected@ == traps_detected@,
+            r.passed == (traps_detected@.len() == 0),
     {
         // VERBATIM body from straw_man.rs:109-113.
         let passed = traps_detected.is_empty();  // straw_man.rs:109
@@ -290,6 +303,52 @@ impl StrawManValidation {
     {
         // VERBATIM body from straw_man.rs:141.
         self.passed == self.traps_detected.is_empty()
+    }
+
+    /// PO-SM-V11 boundary pin: the empty trap list reports no traps for any
+    /// variant, zero count, and passes. Non-vacuous: has_trap reduces to
+    /// seq_contains(empty_seq, trap), false for every trap; passed follows
+    /// from validation_invariant_holds + len == 0.
+    pub fn lemma_empty_list_boundary(trap: StrawManTrap) -> (v: StrawManValidation)
+        ensures
+            spec_smv_has_trap(v, trap) == false,
+            spec_smv_trap_count(v) == 0nat,
+            v.passed == true,
+            validation_invariant_holds(v),
+    {
+        let v = StrawManValidation::new(Vec::new());
+        proof {
+            assert(v.traps_detected@.len() == 0);
+            assert(spec_smv_has_trap(v, trap) == false);
+            assert(v.passed == true);
+            assert(validation_invariant_holds(v));
+        }
+        v
+    }
+
+    /// PO-SM-V12 boundary pin: a single-element list contains exactly its
+    /// element and fails. Non-vacuous: has_trap(trap)==true via witness index
+    /// 0; has_trap(other)==(trap==other) because the singleton seq admits
+    /// only index 0; passed==false via invariant + len==1.
+    pub fn lemma_single_element_boundary(trap: StrawManTrap, other: StrawManTrap) -> (v: StrawManValidation)
+        ensures
+            spec_smv_has_trap(v, trap) == true,
+            spec_smv_has_trap(v, other) == (trap == other),
+            spec_smv_trap_count(v) == 1nat,
+            v.passed == false,
+    {
+        let mut traps = Vec::new();
+        traps.push(trap);
+        let v = StrawManValidation::new(traps);
+        proof {
+            assert(v.traps_detected@.len() == 1);
+            assert(v.traps_detected@[0] == trap);
+            assert(spec_smv_has_trap(v, trap) == true);
+            assert(spec_smv_has_trap(v, other) == (trap == other));
+            assert(v.passed == false);
+            assert(spec_smv_trap_count(v) == 1nat);
+        }
+        v
     }
 }
 

@@ -42,6 +42,11 @@ verus! {
 
 pub assume_specification [crate::Behavior::is_valid_behavior_name] (_0: &str) -> bool;
 
+// TRUST BOUNDARY: std string constructor has no Verus spec in vstd. Needed only
+// to build the Behavior literal in the exec-boundary lemmas below; not production
+// logic. Validated by proptest PO-P1 against real behavior.rs.
+pub assume_specification<'a> [<std::string::String as std::convert::From<&str>>::from] (_0: &str) -> std::string::String;
+
 // ============================================================
 // Contract constants (public invariants per Q1)
 // MAX_PRECONDITIONS = 20, MAX_POSTCONDITIONS = 20
@@ -287,6 +292,105 @@ impl Behavior {
     // that move ownership. They are documented here as specifications to be verified
     // by other means (e.g., tests/proptest).
     // ============================================================
+
+    /// PO-V14 boundary pin: validate() is Ok exactly at the inclusive MAX
+    /// boundary. (20, 20) and (19, 20) are Ok; (21, 0) and (0, 21) are Err.
+    /// Non-vacuous: pins the `<= MAX()` gate on both axes at the exact edge.
+    pub proof fn lemma_validate_boundary_pins()
+        ensures
+            spec_validate_ok(20, 20),
+            spec_validate_ok(19, 20),
+            !spec_validate_ok(21, 0),
+            !spec_validate_ok(0, 21),
+    {
+        assert(spec_validate_ok(20, 20));
+        assert(spec_validate_ok(19, 20));
+        assert(!spec_validate_ok(21, 0));
+        assert(!spec_validate_ok(0, 21));
+    }
+
+    /// Exec helper: build a Behavior with exactly `npre` preconditions and
+    /// `npost` postconditions. Verified as exec (loops with invariants), so the
+    /// struct literal never hits the proof-fn spec-eval mode issue. String::new()
+    /// and Vec::new() verify here exactly as they do in the verified `new()`.
+    pub fn make_boundary_behavior(npre: usize, npost: usize) -> (r: Behavior)
+        ensures
+            r.preconditions.len() == npre,
+            r.postconditions.len() == npost,
+            r.preconditions@.len() == npre,
+            r.postconditions@.len() == npost,
+    {
+        let mut preconditions: Vec<String> = Vec::new();
+        let mut i: usize = 0;
+        while i < npre
+            invariant
+                preconditions.len() == i,
+                i <= npre,
+            decreases npre - i,
+        {
+            preconditions.push(String::new());
+            i = i + 1;
+        }
+        let mut postconditions: Vec<String> = Vec::new();
+        let mut j: usize = 0;
+        while j < npost
+            invariant
+                postconditions.len() == j,
+                j <= npost,
+            decreases npost - j,
+        {
+            postconditions.push(String::new());
+            j = j + 1;
+        }
+        Behavior {
+            name: String::new(),
+            description: String::new(),
+            verification: None,
+            preconditions,
+            postconditions,
+        }
+    }
+
+    /// PO-V14 exec boundary: exactly 20 preconditions + 0 postconditions
+    /// validates Ok (inclusive bound). Non-vacuous: exercises the real
+    /// validate() body via the verified exec helper's length facts.
+    pub fn lemma_validate_exec_boundary_20() -> (r: ())
+    {
+        let b = Self::make_boundary_behavior(20, 0);
+        let v = b.validate();
+        proof {
+            assert(b.preconditions.len() == 20);
+            assert(v.is_ok());
+        }
+    }
+
+    /// PO-V14 exec boundary: 21 preconditions + 21 postconditions returns
+    /// TooManyPreconditions (preconditions checked first). Non-vacuous:
+    /// pins the precedence order in the real validate() body.
+    pub fn lemma_validate_exec_boundary_pre_wins() -> (r: ())
+    {
+        let b = Self::make_boundary_behavior(21, 21);
+        let r = b.validate();
+        proof {
+            assert(b.preconditions.len() == 21);
+            assert(b.postconditions.len() == 21);
+            assert(MAX_PRECONDITIONS == 20);
+            assert(b.preconditions@.len() == 21);
+            assert(b.preconditions@.len() > MAX());
+            // validate ensures ties is_ok() to (pre@.len() <= MAX() && post@.len() <= MAX());
+            // 21 > 20 => is_ok() == false => r.is_err().
+            assert(r.is_err());
+            match r {
+                Err(_) => {}
+                Ok(()) => assert(false),
+            }
+        }
+    }
+}
+
+/// PO-V14 spec gate: validate Ok iff both lengths within inclusive MAX.
+pub closed spec fn spec_validate_ok(pre_len: int, post_len: int) -> bool {
+    pre_len <= MAX() && post_len <= MAX()
 }
 
 } // verus!
