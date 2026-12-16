@@ -1,308 +1,169 @@
-# Type Contract — `clarity-web/src/intent/types/behavior.rs`
+# Intent Contract — `clarity-web/src/intent/types/behavior.rs`
 
 | Field | Value |
 |---|---|
 | **Bead** | `cl-ooz` |
 | **Module** | `clarity-web/src/intent/types/behavior.rs` |
-| **Artifact version** | `contract/v1` |
+| **Contract status** | **AUTHORED** (supersedes `INFERRED` clauses in `proofs/behavior-obligations.planned.jsonl`) |
 | **Author** | `rust-contract` |
-| **Date** | 2026-06-21 |
-| **Supersedes** | All 14 `INFERRED` clauses in `proofs/behavior-proof-plan.md §3` |
+| **Date** | 2026-12-16 |
 
 ---
 
 ## 1. Ubiquitous Language
 
-| Term | Type | Definition |
+### 1.1 Aggregate Root
+
+#### `Behavior` — a single verifiable behavior with criteria
+- **Fields**: `name: String` (snake_case), `description: String` (`#[serde(default)]`), `verification: Option<Verification>` (`#[serde(default)]`), `preconditions: Vec<String>` (`#[serde(default)]`), `postconditions: Vec<String>` (`#[serde(default)]`).
+- **Serde**: derived `Serialize`/`Deserialize`; all non-`name` fields default on absence. JSON round-trip is identity for a `Behavior::new`-constructed value.
+
+### 1.2 Name Classifier — `is_valid_behavior_name(name: &str) -> bool`
+
+Predicate, private to the module. Contract:
+- **Ok iff** first char is ASCII lowercase letter **AND** every char is ASCII lowercase letter | ASCII digit | `_`.
+- Empty string → `false` (`chars.next()` is `None`).
+- Uppercase first char → `false`. Non-ASCII bytes → `false`.
+
+### 1.3 Error Variant
+
+#### `TypeError::InvalidBehaviorName(String)`
+Fires from `Behavior::new` when `is_valid_behavior_name` is `false`. Carries the offending input string verbatim.
+
+#### `TypeError::TooManyPreconditions(name, len, MAX)` / `TooManyPostconditions(name, len, MAX)`
+Fire from `Behavior::validate` when the respective `Vec` length **exceeds** `MAX = 20` (i.e. `len > 20`; `len == 20` is valid).
+
+### 1.4 Trait Surface
+
+| Trait / method | For | Contract |
 |---|---|---|
-| `Behavior` | Struct | A named, verifiable unit of intent; the primitive of the DSL type algebra |
-| `Behavior::new(name)` | Constructor | Total-on-valid-names partial function; produces the canonical empty element |
-| `canonical-empty element` | Law L1 | `Behavior::new(s)` when it succeeds yields `description == ""`, `verification == None`, `preconditions == []`, `postconditions == []` |
-| `snake_case name` | Predicate | `is_ascii_lowercase(first_char) ∧ all(subsequent_chars ∈ {lowercase, digit, '_'})` |
-| `MAX_PRECONDITIONS` | Contract constant | Exact numeric bound = **20**; part of the public contract |
-| `MAX_POSTCONDITIONS` | Contract constant | Exact numeric bound = **20**; part of the public contract |
-| `with_description` | Builder | Owned (consumes `self`); replaces `description` only; must-use disabled intentionally (not annotated `#[must_use]`) |
-| `with_verification` | Builder | Owned (consumes `self`); replaces `verification` only; sets to `Some(v)` |
-| `add_precondition` | Builder | Mutable fluent (`&mut self -> &mut self`); appends one `String`; **public contract** |
-| `add_postcondition` | Builder | Symmetric to `add_precondition` |
-| `validate` | Predicate | `Ok(())` ⇔ `preconditions.len() ≤ 20 ∧ postconditions.len() ≤ 20` |
-| `Behavior` serde surface | Law L7 | `Serialize + Deserialize` derived; round-trip is a structural isomorphism |
+| `Behavior::new(name)` | — | `Ok(Self)` iff `is_valid_behavior_name(name)`; `Ok`-arm is canonical-empty (`description` empty, `verification` `None`, both `Vec`s empty); `Err(InvalidBehaviorName(name))` otherwise |
+| `with_description(self, desc)` | `Behavior` | Replaces **only** `description` (struct update `description: desc, ..self`); all other fields preserved verbatim |
+| `with_verification(self, v)` | `Behavior` | Replaces **only** `verification` to `Some(v)`; all other fields preserved |
+| `add_precondition(&mut self, c)` | `Behavior` | `push` to tail; preserves insertion order; **no deduplication**; returns `&mut Self` |
+| `add_postcondition(&mut self, c)` | `Behavior` | Symmetric to `add_precondition` on `postconditions` |
+| `validate(&self)` | `Behavior` | `Ok(())` iff `preconditions.len() <= 20 ∧ postconditions.len() <= 20`; else the first-exceeded bound's error |
+| `Serialize`/`Deserialize` | `Behavior` | Round-trip identity (PO-P1) |
 
 ---
 
-## 2. Algebraic Structure
+## 2. Typestates
 
-The module forms a **monoid-like type algebra** with two layers:
+`Behavior` is **conditionally-valid**: `new` guarantees a valid name and canonical-empty remainder, but `validate` is a separate, opt-in check for the condition-count bounds. A `Behavior` built by `new` and never mutated always passes `validate` (both `Vec`s length 0 ≤ 20). After `add_precondition`/`add_postcondition` pushes, `validate` may fail only if the bound is exceeded.
 
-### Layer 1 — Field-replace monoid (disjoint fields)
-
-`with_description` and `with_verification` are **commutative field-replacers**:
-
-- They touch disjoint fields (`description` vs `verification`).
-- Two calls to the same builder compose with **right-most-wins** (second explicit field shadows first).
-- `b.with_description(d1).with_verification(v) == b.with_verification(v).with_description(d1)` — commutative.
-
-### Layer 2 — List append monoid (preconditions / postconditions)
-
-`add_precondition` and `add_postcondition` are **order-preserving appenders**:
-
-- They append in call order; no deduplication.
-- The `&mut Self -> &mut Self` signature is **part of the public contract** — callers rely on fluent chaining.
-- `Vec::push` is the stdlib contract; no dedup logic exists in the source.
-
-### Boundary — validate predicate
-
-`validate` is a **monotone predicate**: adding a precondition keeps `Ok(())` while `len < MAX`; flipping to `Err` exactly when `len == MAX + 1`.
+There is no way to construct a `Behavior` with an invalid name through the public API — `new` is the sole constructor and enforces the name predicate.
 
 ---
 
-## 3. Contract Clauses (AUTHORED)
+## 3. Error Taxonomy
 
-Each clause is keyed to its requirement ID and obligation ID from the proof plan.
+### 3.1 Variant Inventory (behavior-scoped)
 
-### REQ-BH-1 / PO-V1
-
-**Clause:** `is_valid_behavior_name(s: &str) -> bool`
-
-`is_valid_behavior_name(s)` returns `true` **iff**:
-- `s.chars().next()` is `Some(first)` and `first.is_ascii_lowercase()`, **and**
-- `s.chars().skip(1).all(|ch| ch.is_ascii_lowercase() ∨ ch.is_ascii_digit() ∨ ch == '_')`
-
-**Invariants:**
-- The predicate is **total**: defined for all `&str` including `""`.
-- A `""` name fails (no first character).
-
-**Proof seed lane:** Verus — case analysis over `chars.next()` plus `chars.all(...)`.
-
----
-
-### REQ-BH-2 / PO-V2
-
-**Clause:** `Behavior::new(name: String) -> Result<Self, TypeError>`
-
-- `Behavior::new(s).is_ok() ⇔ is_valid_behavior_name(&s)`
-- When `is_err()`: `err == TypeError::InvalidBehaviorName(s)` exactly (the sole `Err` arm).
-- No other `TypeError` variant is reachable from `new`.
-
-**Proof seed lane:** Verus — `ensures`/`requires` linking `Result` arm to `is_valid_behavior_name`.
-
----
-
-### REQ-BH-3 / PO-V3 (L1 — Canonical Empty Element)
-
-**Clause:** If `Behavior::new(s) = Ok(b)` then:
-- `b.name == s`
-- `b.description == ""`
-- `b.verification == None`
-- `b.preconditions == []`
-- `b.postconditions == []`
-
-This is the **identity element** for the builder algebra: composing any `Behavior` with the result of `new` and then applying field-replacers yields the field-replacer result.
-
-**Proof seed lane:** Verus — struct literal equality proof.
-
----
-
-### REQ-BH-4 / PO-V4 (L4 — Append Order)
-
-**Clause:** After `b.add_precondition(c)`:
-- `b.preconditions == old(b.preconditions) ++ [c]` (exactly one element appended)
-- All other fields (`name`, `description`, `verification`, `postconditions`) are **byte-equal** to `old(...)`.
-- No deduplication occurs; `Vec::len` increases by exactly 1.
-
-**Note on `&mut Self`:** `add_precondition(&mut self, c) -> &mut self` is part of the **public contract** (public visibility, no `#[doc(hidden)]`). The fluent return enables call-site chaining like `b.add_precondition("x").add_precondition("y")`.
-
-**Proof seed lane:** Verus — `old(self.preconditions) ++ [c]` postcondition via `old`/`*self'` pattern.
-
----
-
-### REQ-BH-5 / PO-V5 (L4 — Symmetric Append)
-
-**Clause:** Symmetric to REQ-BH-4 for `add_postcondition` on `postconditions`.
-
-**Proof seed lane:** Verus.
-
----
-
-### REQ-BH-6 / PO-V6 (L2 — Field Replace)
-
-**Clause:** `b.with_description(d)` returns `Self` where:
-- `result.description == d`
-- `result.name == old(b.name)`
-- `result.verification == old(b.verification)`
-- `result.preconditions == old(b.preconditions)`
-- `result.postconditions == old(b.postconditions)`
-
-**Proof seed lane:** Verus — field-by-field copy proof.
-
----
-
-### REQ-BH-7 / PO-V7 (L2 — Field Replace, Verification)
-
-**Clause:** `b.with_verification(v)` returns `Self` where:
-- `result.verification == Some(v)`
-- All other fields copied from `old(b)`.
-
-**Proof seed lane:** Verus.
-
----
-
-### REQ-BH-8 / PO-V8 (validate — Bounded Predicate)
-
-**Clause:** `validate(&self) -> Result<(), TypeError>`
-
-`validate(&self).is_ok() ⇔`
-- `self.preconditions.len() ≤ 20` **and**
-- `self.postconditions.len() ≤ 20`
-
-**Error cases:**
-- If `self.preconditions.len() > 20`: `Err(TypeError::TooManyPreconditions(name, n, 20))` where `n = self.preconditions.len()`.
-- If `self.postconditions.len() > 20`: `Err(TypeError::TooManyPostconditions(name, n, 20))` where `n = self.postconditions.len()`.
-- The `name` in the error is `self.name.clone()`.
-
-**On `MAX_*` as contract constants:** `MAX_PRECONDITIONS = 20` and `MAX_POSTCONDITIONS = 20` are **contractual invariants**, not implementation details. They are observable via `TypeError` payloads and the `#[error(...maximum {2}...)]` format string. Changing these constants requires a breaking change to the error surface. The proof specs should use a named bound (`validate::MAX` or equivalent) rather than the literal `20`, so that spec and source stay in sync if the bound changes.
-
-**Proof seed lane:** Verus — two `>` comparisons and error-payload structural equality.
-
----
-
-### REQ-BH-9 / PO-V9 (L2 — Commutativity)
-
-**Clause:** For any `b`, `d`, `v`:
 ```
-b.with_description(d).with_verification(v) == b.with_verification(v).with_description(d)
-```
-Equality is extensional across all 5 fields.
-
-**Proof seed lane:** Verus — extensional equality proof on all 5 fields.
-
----
-
-### REQ-BH-10 / PO-V10 (L3 — Right-Most-Wins)
-
-**Clause:**
-```
-b.with_description(d1).with_description(d2) == b.with_description(d2)
-b.with_verification(v1).with_verification(v2) == b.with_verification(v2)
-```
-Equality is extensional across all 5 fields.
-
-**Proof seed lane:** Verus — idempotence proof via struct expression semantics.
-
----
-
-### REQ-BH-11 / PO-V11 (L4 — Append Order via Fluent Chain)
-
-**Clause:** For any `b`, `x`, `y`:
-```
-b.add_precondition(x).add_precondition(y).preconditions == [x, y]
+TypeError::InvalidBehaviorName(name)      ← new(), name fails classifier
+TypeError::TooManyPreconditions(name,len,20)   ← validate(), preconditions.len() > 20
+TypeError::TooManyPostconditions(name,len,20)  ← validate(), postconditions.len() > 20
 ```
 
-**Proof seed lane:** Verus — fluent chaining proof via `old`/`*self'` pattern with two sequential pushes.
+### 3.2 Error Fires When
 
----
-
-### REQ-BH-12 / PO-V12 (L5 — No Deduplication)
-
-**Clause:** For any `b`, `s`:
-```
-b.add_precondition(s).add_precondition(s).preconditions.len() == 2
-```
-Both entries compare equal to `s`.
-
-**Proof seed lane:** Verus — absence of dedup proven by source inspection (no `contains`, no `if` guard on the push).
-
----
-
-### REQ-BH-13 / PO-V13 (L6 — Validate Monotonicity)
-
-**Clause:**
-1. If `b.preconditions.len() < 20 ∧ validate(b).is_ok()` then `validate(b.add_precondition(s)).is_ok()`.
-2. If `b.preconditions.len() == 20` then `validate(b.add_precondition(s)) == Err(TooManyPreconditions(name, 21, 20))`.
-3. Symmetric for `postconditions`.
-
-**Proof seed lane:** Verus — boundary case proof combining PO-V4 (strict `len += 1`) and PO-V8 (inclusive bound).
-
----
-
-### REQ-BH-14 / PO-P1 (L7 — Serde Round-Trip)
-
-**Clause:** For all `b: Behavior`:
-```
-serde_json::from_str::<Behavior>(&serde_json::to_string(&b).unwrap()) == Ok(b)
-```
-- All 5 fields (`name: String`, `description: String`, `verification: Option<Verification>`, `preconditions: Vec<String>`, `postconditions: Vec<String>`) are serde-compatible.
-- `Verification` (from `verification.rs`) also derives `Serialize + Deserialize` and contains only `String` fields.
-- The round-trip is a **structural isomorphism** — no information is lost or transformed.
-
-**Proof seed lane:** proptest — strategy covering snake_case names, arbitrary descriptions, optional `Verification`, and vectors of pre/postconditions with lengths in `[0, MAX+1]` to exercise both valid and boundary-rejected constructions.
-
----
-
-## 4. Error Taxonomy
-
-| Error variant | Origin | Payload |
+| Call site | Condition | Variant |
 |---|---|---|
-| `TypeError::InvalidBehaviorName(String)` | `Behavior::new` | The rejected name |
-| `TypeError::TooManyPreconditions(String, usize, usize)` | `Behavior::validate` | `(name, actual_count, MAX=20)` |
-| `TypeError::TooManyPostconditions(String, usize, usize)` | `Behavior::validate` | `(name, actual_count, MAX=20)` |
-
-All `TypeError` variants in this module are **deterministic** — same input always produces same error. No probabilistic or timing-variant errors.
+| `Behavior::new("Foo")` | first char not lowercase | `InvalidBehaviorName("Foo")` |
+| `Behavior::new("my-behavior")` | `-` not in allowed set | `InvalidBehaviorName("my-behavior")` |
+| `Behavior::new("")` | empty → classifier `false` | `InvalidBehaviorName("")` |
+| `Behavior::new("snake_case_1")` | all chars valid | `Ok` |
+| `validate` after 21 `add_precondition` | `21 > 20` | `TooManyPreconditions(name, 21, 20)` |
+| `validate` after exactly 20 pushes | `20 > 20` false | `Ok` |
 
 ---
 
-## 5. Boundary Map
+## 4. Workflows
+
+### 4.1 Construction + Validation Workflow
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│  IMPERATIVE SHELL (serde boundaries)                            │
-│  Input:  JSON → serde_json::from_str → Behavior                 │
-│  Output: Behavior → serde_json::to_string → JSON                │
-│  Trust basis: serde library contract; exercised by PO-P1        │
-├─────────────────────────────────────────────────────────────────┤
-│  PURE CORE                                                      │
-│  Behavior::new → is_valid_behavior_name (pure char classifier)  │
-│  Behavior::with_description / with_verification (owned builders)│
-│  Behavior::add_precondition / add_postcondition (fluent append) │
-│  Behavior::validate (pure predicate on bounded Vec lengths)      │
-│  #![forbid(unsafe_code)] — no unsafe in this module             │
-└─────────────────────────────────────────────────────────────────┘
+name: String
+    │
+    ▼
+is_valid_behavior_name(name)?  ──false──►  Err(InvalidBehaviorName(name))
+    │
+   true
+    │
+    ▼
+Ok(Behavior { name, description:"", verification:None,
+              preconditions:[], postconditions:[] })   ← canonical-empty
+    │
+    ▼ (optional builder chain)
+with_description / with_verification   ← replace-one-field, preserve rest
+    │
+    ▼ (optional mutators)
+add_precondition / add_postcondition   ← push, order-preserving, no dedup
+    │
+    ▼ (opt-in)
+validate()  ──len>20?──► TooMany{Pre,Post}conditions
+    │
+   len<=20
+    │
+    ▼
+Ok(())
 ```
 
-No async, no concurrency, no storage, no network, no FFI, no time boundaries in this module.
+### 4.2 Commutation (PO-V9 / PO-V10)
+
+`with_description` and `with_verification` touch disjoint fields (struct update), so they **commute**: `b.with_description(d).with_verification(v) == b.with_verification(v).with_description(d)`. `with_description` applied twice is **right-most-wins** (PO-V10): the second `description` overwrites the first.
 
 ---
 
-## 6. Hazard Analysis
+## 5. Hazards
 
-| Hazard | Category | Present? | Mitigation |
-|---|---|---|---|
-| Bounded arithmetic overflow | `MAX_*` arithmetic | No | `MAX_*` are `usize` compile-time constants; `Vec::len` returns `usize` with no overflow risk at ≤20 elements |
-| String injection in error messages | Hostile input | No | `is_valid_behavior_name` rejects non-snake_case; error messages embed the raw name via `{}` formatter, not interpolation |
-| Deserialization corruption | Serde boundary | No | L7 round-trip proven; `#[serde(default)]` on optional fields preserves absent fields as `None`/empty |
-| Temporal: Behavior lifecycle | Temporal workflow | No | `Behavior` is constructed and consumed in one call; no retained state within the module |
-| Concurrency: shared-mutable access | Concurrency | No | `#![forbid(unsafe_code)]`; no `Send+Sync` concerns; `&mut self` is single-threaded by construction |
-| Fluent builder aliasing | Rust lifetime | Mitigated | `add_precondition(&mut self) -> &mut Self` is self-aliasing; the `old`/`*self'` pattern in Verus proofs tracks aliasing precisely |
+### 5.1 Trusted Boundary Hazards
 
----
+| Boundary | Trust | Hazard if violated |
+|---|---|---|
+| `char::is_ascii_lowercase` / `is_ascii_digit` | stdlib contract | Classifier mis-evaluates; invalid names accepted or valid rejected |
+| `serde_json` round-trip (PO-P1) | extern library contract | JSON identity breaks; stored behavior diverges from constructed behavior |
+| `Vec::push` order preservation | stdlib contract | PO-V11 order-preservation claim void |
 
-## 7. Ownership and Mutation Policy
+### 5.2 Panic-Prone Sites
 
-| Method | Consumes self? | Returns `&mut Self`? | Notes |
-|---|---|---|---|
-| `Behavior::new` | N/A (constructor) | No | Partial function total on valid names |
-| `with_description` | **Yes** (owned) | No | Move semantics; `#[must_use]` deliberately absent |
-| `with_verification` | **Yes** (owned) | No | Move semantics |
-| `add_precondition` | **No** (`&mut self`) | **Yes** | Fluent; **public contract**; `#[must_use]` deliberately absent |
-| `add_postcondition` | **No** (`&mut self`) | **Yes** | Fluent; symmetric |
-| `validate` | **No** (`&self`) | No | Read-only predicate |
+This module has **zero** panic-prone sites: no `.unwrap()`, no `.expect()`, no `panic!`, no `todo!`, no `unsafe` (`#![forbid(unsafe_code)]` active). The `#[cfg(test)] mod tests` carries a broad `#[allow(...)]` block but that is test-only and does not affect production panic-freedom.
+
+### 5.3 Bound Edge (PO-F1 refinement)
+
+`validate` uses strict `>` against `MAX_PRECONDITIONS = 20`. The refinement `preconditions.len() <= 20` (PO-F1) is exactly the complement of the error condition; `len == 20` is **valid**, `len == 21` is **invalid**. Any proof must not confuse `<=` with `<`.
 
 ---
 
-## 8. Type-System Invariants (Closed Set)
+## 6. Proof Seeds
 
-At time of contract writing, `Behavior` has exactly **5 fields**. The contract clauses PO-V3, V6, V7 enumerate them explicitly. Adding a 6th field will break the Verus specs at compile time (the struct literal patterns in the specs would become non-exhaustive), which is the correct enforcement mechanism.
+| # | Source location | Property | Lane | Clause / Obligation |
+|---|---|---|---|---|
+| PS-BH-01 | `behavior.rs:17-24` (`is_valid_behavior_name`) | classifier shape: first lowercase ∧ rest lowercase∣digit∣`_` | V | REQ-BH-1 / PO-V1, PO-K1 |
+| PS-BH-02 | `behavior.rs:54-65` (`new`) | `Ok ⇔ is_valid_behavior_name`; `Err` arm carries input verbatim | V | REQ-BH-2 / PO-V2 |
+| PS-BH-03 | `behavior.rs:58-64` (`new` Ok-arm) | canonical-empty construction | V | REQ-BH-3 / PO-V3 |
+| PS-BH-04 | `behavior.rs:86-90` (`add_precondition`) | push appends, preserves other fields | V | REQ-BH-4 / PO-V4 |
+| PS-BH-05 | `behavior.rs:92-96` (`add_postcondition`) | symmetric to add_precondition | V | REQ-BH-5 / PO-V5 |
+| PS-BH-06 | `behavior.rs:69-75` (`with_description`) | replaces only description | V | REQ-BH-6 / PO-V6 |
+| PS-BH-07 | `behavior.rs:78-84` (`with_verification`) | replaces only verification | V | REQ-BH-7 / PO-V7 |
+| PS-BH-08 | `behavior.rs:101-118` (`validate`) | `Ok ⇔ len<=20 ∧ len<=20`; correct error variant | V | REQ-BH-8 / PO-V8, PO-F1 |
+| PS-BH-09 | `behavior.rs:69-84` | with_description ∘ with_verification commutes | V | REQ-BH-9 / PO-V9 |
+| PS-BH-10 | `behavior.rs:69-75` | with_description right-most-wins | V | REQ-BH-10 / PO-V10 |
+| PS-BH-11 | `behavior.rs:86-90` | precondition order preservation | V | REQ-BH-11 / PO-V11 |
+| PS-BH-12 | `behavior.rs:86-90` | no deduplication | V | REQ-BH-12 / PO-V12 |
+| PS-BH-13 | `behavior.rs:101-118` | validate monotonic w.r.t. add_precondition | V | REQ-BH-13 / PO-V13 |
+| PS-BH-14 | `behavior.rs:29-44` (serde derives) | serde_json round-trip identity | P | REQ-BH-14 / PO-P1, PO-Z1 |
+| PS-BH-15 | whole module | concurrency / UB / temporal / exercise coverage | V/P/L/M/T/X | PO-L1, PO-M1, PO-T1, PO-X1 |
 
 ---
 
-*End of contract. Proof seeds emitted separately in `proof-seeds.jsonl`.*
+## 7. Open Domain Decisions
+
+### Q1 — Bound inclusivity
+**RATIFIED AS-IS**: `validate` rejects only `len > 20`; `len == 20` is valid. Proof seeds must encode `<=` not `<`.
+
+### Q2 — Error variant granularity
+**RATIFIED AS-IS**: precondition and postcondition overflow are distinct variants (`TooManyPreconditions` vs `TooManyPostconditions`), each carrying `(name, len, MAX)`. `validate` checks preconditions first, so a behavior exceeding both bounds reports the precondition error.
+
+### Q3 — `with_*` field-replacement semantics
+**RATIFIED AS-IS**: `with_description`/`with_verification` use struct-update syntax, guaranteeing disjoint-field replacement and commutation. No validation is performed on the replaced value.

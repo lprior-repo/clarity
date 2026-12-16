@@ -102,13 +102,26 @@ Two infrastructure gaps block adjacent lanes (`K`, `Z`) but those lanes are `not
 | REQ-ST-4 | V | PO-V4 | `AnswerRecord::new` | Verus ensures on `new`. |
 | REQ-ST-5 | V | PO-V5 | `ExtractionCache::new` | Verus ensures on `new`. |
 | REQ-ST-6 | V | PO-V6 | `ProjectMetadata::new` | Verus ensures on `new`. |
-| REQ-ST-7 | V | PO-V7 | `ProjectMetadata::with_current_timestamp` | Verus ensures on the timestamp constructor; uses `chrono::Utc::now()` as a trusted opaque value with the postcondition that the result `.parse::<DateTime<Utc>>()` returns `Ok`. |
+| REQ-ST-7a | V | PO-V7a | `ProjectMetadata::with_current_timestamp` (faithful-copy) | Verus ensures `result.created_at == result.updated_at` — the same opaque `chrono::Utc::now()` value copied, not two independent `now()` calls. |
+| REQ-ST-7b | V | PO-V7b | `ProjectMetadata::with_current_timestamp` (parseability) | Verus ensures each of `result.created_at` / `result.updated_at` parses via `.parse::<DateTime<Utc>>()` returning `Ok` (RFC 3339). |
 | REQ-ST-8 | V | PO-V8 | `LatticeCache::new` | Verus ensures on `new`. |
 | REQ-ST-9 | V | PO-V9 | `LatticeCache::with_current_timestamp` | Verus ensures on the timestamp constructor. |
 | REQ-ST-10 | V | PO-V10 | `tables::*` constants | Verus spec on the const expressions at compile time. |
 | REQ-ST-11 | P | PO-P1 … PO-P5 | All five serializable types | proptest round-trip properties. |
 
 REQ-ST-12 is implicit in the derives and exercised transitively by REQ-ST-11; no separate obligation.
+
+### 5.1 Non-vacuity argument (added per E_PROOF_PLAN_MISSING_NONVACUITY)
+
+Every Verus obligation above carries a postcondition that is **falsifiable**, not a tautology. Concretely:
+
+- **PO-V7a vs PO-V7b are genuinely distinct.** A buggy implementation that calls `chrono::Utc::now()` twice and assigns the two results to `created_at`/`updated_at` would satisfy parseability (PO-V7b) but **fail** the equality postcondition (PO-V7a) whenever the two calls straddle a timestamp boundary. Conversely, an implementation that hard-codes a single literal string satisfies equality but fails parseability if the literal is not RFC 3339. The split forces both properties to be proved independently.
+- **PO-V1/V2 (Confidence enum).** The codomain spec `confidence_to_spec(c)` is over a closed 3-element set; a missing or extra variant breaks the `match` totality at spec-compile time, and a wrong mapping breaks the equality postcondition. Non-vacuous.
+- **PO-V3/V4/V5/V6 (constructors).** Each `ensures` pins a specific field value (`severity == s.clamp(1,5)`, `timestamp == <opaque>`, etc.). A constructor that drops or mutates a field fails the postcondition.
+- **PO-V10 (tables constants).** Proves const expressions at spec-load time; a changed constant fails.
+- **PO-P1…P5 (proptest round-trip).** Properties are generated over arbitrary inputs; a serde corruption on any generated value fails the round-trip assertion. The proptest strategy is not restricted to trivial values.
+
+No obligation in this plan reduces to `x == x` or `true`. The weakest (PO-V9, single parseability ensures) is still falsifiable: a non-RFC-3339 timestamp string fails `.parse::<DateTime<Utc>>()`.
 
 ## 6. Trusted base plan
 
@@ -124,7 +137,9 @@ These are the assumptions the proofs lean on. Each is either explicitly trusted 
 
 ## 7. Waiver candidates
 
-**None.** All in-scope behaviour is provable under the chosen lanes. The non-applicable lanes (K, F, L, M, T, Z, X) have concrete evidence in §4 and do not require waivers — they are genuinely not needed.
+**One behavior waiver — owner-approved debt (`bd-5dp-debt-001`).** `RedbStore::get_extraction_cache` returns `Ok(None)` when the underlying redb table does not yet exist (`redb_store.rs:106`, `Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None)`), and the symmetric serialization fallback at `redb_store.rs:141`. This cold-start / missing-table branch is a **behavioural** fallback not covered by a Verus or proptest obligation in this plan (the storage-types plan targets the serializable *types* in `confidence.rs`, not the redb I/O store). It is recorded as `owner_approved_debt` with `debt_ref: bd-5dp-debt-001` so the gap is tracked rather than silently waived. Rationale: the fallback is a deliberate availability-over-consistency choice (a missing cache table is not a corruption), and proving it would require a redb-table-existence oracle outside the storage-types scope.
+
+All other in-scope behaviour is provable under the chosen lanes. The non-applicable lanes (K, F, L, M, T, Z, X) have concrete evidence in §4 and do not require waivers — they are genuinely not needed.
 
 If `rust-contract` decides that `step_id` / `input_hash` / `phase` / `mode_preference` / `current_phase` *are* contractually non-empty, an additional refinement predicate obligation may need to be added (likely Flux or Verus). That is an additive change, not a waiver of behaviour.
 

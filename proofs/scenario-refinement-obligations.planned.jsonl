@@ -1,0 +1,762 @@
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V01",
+  "obligation_id": "PO-SC-V-01",
+  "requirement_id": "REQ-SC-1",
+  "contract_clause": "HoleType is exactly the closed 3-variant enum {DiscoveryHole, EdgeCaseHole, MotivationDropOff}.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HoleType enum",
+  "source_artifact": "proofs/verus/scenario_hole_type_enum.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V02",
+  "obligation_id": "PO-SC-V-02",
+  "requirement_id": "REQ-SC-2",
+  "contract_clause": "HoleType::all() returns a static slice of length 3 equal to &[DiscoveryHole, EdgeCaseHole, MotivationDropOff]; for every ht in HoleType, all().contains(&ht).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HoleType::all",
+  "source_artifact": "proofs/verus/scenario_hole_type_all.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V03",
+  "obligation_id": "PO-SC-V-03",
+  "requirement_id": "REQ-SC-3",
+  "contract_clause": "HoleType::label is a total map: DiscoveryHole -> 'Discovery Hole', EdgeCaseHole -> 'Edge Case Hole', MotivationDropOff -> 'Motivation Drop-off'. Each output is non-empty.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HoleType::label",
+  "source_artifact": "proofs/verus/scenario_hole_type_label.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V04",
+  "obligation_id": "PO-SC-V-04",
+  "requirement_id": "REQ-SC-4",
+  "contract_clause": "HoleType::description is a total map returning a non-empty &str for each variant.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HoleType::description",
+  "source_artifact": "proofs/verus/scenario_hole_type_description.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V05",
+  "obligation_id": "PO-SC-V-05",
+  "requirement_id": "REQ-SC-5",
+  "contract_clause": "impl Display for HoleType writes self.label() to the formatter.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Display for HoleType",
+  "source_artifact": "proofs/verus/scenario_hole_type_display.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Rust stdlib Display for &str"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V06",
+  "obligation_id": "PO-SC-V-06",
+  "requirement_id": "REQ-SC-6",
+  "contract_clause": "Hole::new(ht, d) returns Hole { hole_type: ht, description: d, severity: 3 } (default medium severity).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Hole::new",
+  "source_artifact": "proofs/verus/scenario_hole_new.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V07",
+  "obligation_id": "PO-SC-V-07",
+  "requirement_id": "REQ-SC-7",
+  "contract_clause": "Hole::with_severity(ht, d, s) returns Hole with severity == s.clamp(1, 5) and other fields byte-equal to (ht, d).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Hole::with_severity",
+  "source_artifact": "proofs/verus/scenario_hole_with_severity.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Rust stdlib u8::clamp"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V08",
+  "obligation_id": "PO-SC-V-08",
+  "requirement_id": "REQ-SC-8",
+  "contract_clause": "Hole::is_high_severity() returns true iff self.severity >= 4 (inclusive threshold).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Hole::is_high_severity",
+  "source_artifact": "proofs/verus/scenario_hole_is_high_severity.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Rust stdlib u8 PartialOrd"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V09",
+  "obligation_id": "PO-SC-V-09",
+  "requirement_id": "REQ-SC-9",
+  "contract_clause": "HolePunchingResults::default() returns HolePunchingResults with all 3 fields == None.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::default",
+  "source_artifact": "proofs/verus/scenario_hole_punching_default.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V10",
+  "obligation_id": "PO-SC-V-10",
+  "requirement_id": "REQ-SC-10",
+  "contract_clause": "HolePunchingResults::new() and HolePunchingResults::empty() both return HolePunchingResults::default().",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::new / empty",
+  "source_artifact": "proofs/verus/scenario_hole_punching_new_empty.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V11",
+  "obligation_id": "PO-SC-V-11",
+  "requirement_id": "REQ-SC-11",
+  "contract_clause": "HolePunchingResults::normalize_explanation(s) returns None iff s.trim().is_empty(); otherwise returns Some(s) verbatim (no trim, no copy beyond the move).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::normalize_explanation",
+  "source_artifact": "proofs/verus/scenario_normalize_explanation.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V12",
+  "obligation_id": "PO-SC-V-12",
+  "requirement_id": "REQ-SC-12",
+  "contract_clause": "HolePunchingResults::is_addressed(ht) returns the per-axis addressed predicate: for each variant, returns self.<field-for-ht>.as_ref().is_some_and(|s| !s.trim().is_empty()).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::is_addressed",
+  "source_artifact": "proofs/verus/scenario_is_addressed.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib Option::is_some_and",
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V13",
+  "obligation_id": "PO-SC-V-13",
+  "requirement_id": "REQ-SC-13",
+  "contract_clause": "HolePunchingResults::is_complete() returns true iff is_addressed(DiscoveryHole) && is_addressed(EdgeCaseHole) && is_addressed(MotivationDropOff).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::is_complete",
+  "source_artifact": "proofs/verus/scenario_is_complete.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib Option::is_some_and",
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V14",
+  "obligation_id": "PO-SC-V-14",
+  "requirement_id": "REQ-SC-14",
+  "contract_clause": "HolePunchingResults::address(self, ht, e) returns self with exactly one field updated: the field corresponding to ht is set to normalize_explanation(e); the other two fields are byte-equal to those of self.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::address",
+  "source_artifact": "proofs/verus/scenario_address.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib Option",
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V15",
+  "obligation_id": "PO-SC-V-15",
+  "requirement_id": "REQ-SC-15",
+  "contract_clause": "For any r, ht, e1, e2: r.address(ht, e1).address(ht, e2) == r.address(ht, e2) on all 3 fields (right-most-wins per axis, Law L1).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::address (composed twice)",
+  "source_artifact": "proofs/verus/scenario_address_right_most_wins.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V16",
+  "obligation_id": "PO-SC-V-16",
+  "requirement_id": "REQ-SC-16",
+  "contract_clause": "For any r, ht, e: r.address(ht, e).address(ht, e) == r.address(ht, e) (idempotence per axis, Law L2).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::address (composed twice with same explanation)",
+  "source_artifact": "proofs/verus/scenario_address_idempotent.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V17",
+  "obligation_id": "PO-SC-V-17",
+  "requirement_id": "REQ-SC-17",
+  "contract_clause": "HolePunchingResults::explanation(ht) returns self.<field-for-ht>.as_deref() (observer).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::explanation",
+  "source_artifact": "proofs/verus/scenario_explanation.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib Option::as_deref"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V18",
+  "obligation_id": "PO-SC-V-18",
+  "requirement_id": "REQ-SC-18",
+  "contract_clause": "HolePunchingResults::unaddressed_holes() returns HoleType::all().iter().filter(|&&ht| !self.is_addressed(ht)).copied().collect(); output length in 0..=3; idempotent under repeated call.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::unaddressed_holes",
+  "source_artifact": "proofs/verus/scenario_unaddressed_holes.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib Vec::filter",
+    "Verus stdlib Vec::collect"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V19",
+  "obligation_id": "PO-SC-V-19",
+  "requirement_id": "REQ-SC-19",
+  "contract_clause": "HolePunchingResults::addressed_count() returns a value in 0..=3 equal to the count of HoleType variants where is_addressed returns true.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::addressed_count",
+  "source_artifact": "proofs/verus/scenario_addressed_count.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib Iterator::count"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V20",
+  "obligation_id": "PO-SC-V-20",
+  "requirement_id": "REQ-SC-20",
+  "contract_clause": "HolePunchingResults::from_strings(d, e, m) returns HolePunchingResults { discovery_hole: normalize_explanation(d), edge_case_hole: normalize_explanation(e), motivation_dropoff: normalize_explanation(m) }; equivalent to three sequential address calls from default().",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::from_strings",
+  "source_artifact": "proofs/verus/scenario_from_strings.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V21",
+  "obligation_id": "PO-SC-V-21",
+  "requirement_id": "REQ-SC-21",
+  "contract_clause": "ScenarioField::new(t, v, f) returns ScenarioField { trigger: t, value_moment: v, feeling: f, hole_punching: HolePunchingResults::default() }. Bullet fields are stored verbatim (no trim).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField::new",
+  "source_artifact": "proofs/verus/scenario_scenario_field_new.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V22",
+  "obligation_id": "PO-SC-V-22",
+  "requirement_id": "REQ-SC-22",
+  "contract_clause": "ScenarioField::is_bullets_complete() returns true iff !self.trigger.trim().is_empty() && !self.value_moment.trim().is_empty() && !self.feeling.trim().is_empty().",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField::is_bullets_complete",
+  "source_artifact": "proofs/verus/scenario_is_bullets_complete.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V24",
+  "obligation_id": "PO-SC-V-24",
+  "requirement_id": "REQ-SC-24",
+  "contract_clause": "ScenarioField::is_complete() returns true iff self.is_bullets_complete() && self.hole_punching.is_complete(); equivalently, iff self.is_bullets_complete() && self.hole_punching.addressed_count() == 3.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField::is_complete",
+  "source_artifact": "proofs/verus/scenario_scenario_field_is_complete.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V25",
+  "obligation_id": "PO-SC-V-25",
+  "requirement_id": "REQ-SC-25",
+  "contract_clause": "ScenarioField::empty() == ScenarioField::default().",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField::empty",
+  "source_artifact": "proofs/verus/scenario_scenario_field_empty.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P01",
+  "obligation_id": "PO-SC-P-01",
+  "requirement_id": "REQ-SC-26",
+  "contract_clause": "HoleType round-trips through serde_json for all 3 variants.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HoleType serde",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "serde_json library contract"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P02",
+  "obligation_id": "PO-SC-P-02",
+  "requirement_id": "REQ-SC-26",
+  "contract_clause": "Hole round-trips through serde_json; the raw severity u8 in 0..=255 is preserved (NOT clamped — clamping only applies to with_severity constructor).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Hole serde",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "serde_json library contract"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P03",
+  "obligation_id": "PO-SC-P-03",
+  "requirement_id": "REQ-SC-26,REQ-SC-12,REQ-SC-14",
+  "contract_clause": "HolePunchingResults serde round-trip + address idempotence (L2) + addressed_count monotonicity (L3).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults serde + address + addressed_count",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "serde_json library contract"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P04",
+  "obligation_id": "PO-SC-P-04",
+  "requirement_id": "REQ-SC-26,REQ-SC-22,REQ-SC-24",
+  "contract_clause": "ScenarioField serde round-trip + state-machine law L6 (is_complete == bullets_complete && addressed_count == 3).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField serde + is_complete",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "serde_json library contract"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P05",
+  "obligation_id": "PO-SC-P-05",
+  "requirement_id": "REQ-SC-5,REQ-SC-26",
+  "contract_clause": "Display for HoleType writes self.label() for all 3 variants (round-trip between Display and label).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Display for HoleType",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Rust stdlib format!/Display contract"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P06",
+  "obligation_id": "PO-SC-P-06",
+  "requirement_id": "REQ-SC-15",
+  "contract_clause": "For all r, ht, e1, e2: r.address(ht, e1).address(ht, e2) == r.address(ht, e2) on all 3 axes (right-most-wins per axis, Law L1, property-test variant).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::address (composed twice)",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P07",
+  "obligation_id": "PO-SC-P-07",
+  "requirement_id": "REQ-SC-7",
+  "contract_clause": "Hole::with_severity(ht, d, s).severity == s.clamp(1, 5) for all s in 0..=255; boundary cases at s in {0, 1, 5, 6, 254, 255}.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Hole::with_severity",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Rust stdlib u8::clamp"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-P08",
+  "obligation_id": "PO-SC-P-08",
+  "requirement_id": "REQ-SC-13,REQ-SC-19",
+  "contract_clause": "For all r: r.is_complete() == (r.addressed_count() == 3) (Law L6 equivalence).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::{is_complete, addressed_count}",
+  "source_artifact": "clarity-web/src/domain/scenario.rs::tests_proptest (extended)",
+  "lane": "proptest",
+  "bridge_kind": "proptest_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-K1",
+  "obligation_id": "PO-SC-K1",
+  "requirement_id": "REQ-SC-7",
+  "contract_clause": "Bounded arithmetic on Hole::with_severity clamp(1, 5).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "Hole::with_severity",
+  "source_artifact": null,
+  "lane": "kani",
+  "bridge_kind": "exec_refinement",
+  "behavior_affecting": false,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-F1",
+  "obligation_id": "PO-SC-F1",
+  "requirement_id": "REQ-SC-7,REQ-SC-12",
+  "contract_clause": "Refinement on non-empty trimmed String and clamped u8 severity.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults + Hole",
+  "source_artifact": null,
+  "lane": "flux",
+  "bridge_kind": "exec_refinement",
+  "behavior_affecting": false,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-L1",
+  "obligation_id": "PO-SC-L1",
+  "requirement_id": "REQ-SC-14",
+  "contract_clause": "Concurrency invariants on HolePunchingResults::address (consumed-self builder).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "HolePunchingResults::address",
+  "source_artifact": null,
+  "lane": "loom",
+  "bridge_kind": "exec_refinement",
+  "behavior_affecting": false,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-M1",
+  "obligation_id": "PO-SC-M1",
+  "requirement_id": "REQ-SC-1",
+  "contract_clause": "UB safety on scenario.rs.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "(whole module)",
+  "source_artifact": null,
+  "lane": "miri",
+  "bridge_kind": "exec_refinement",
+  "behavior_affecting": false,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-T1",
+  "obligation_id": "PO-SC-T1",
+  "requirement_id": "REQ-SC-13,REQ-SC-24",
+  "contract_clause": "Temporal/state-machine invariants on ScenarioField transitions Empty -> BulletsComplete -> Complete.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField + HolePunchingResults",
+  "source_artifact": null,
+  "lane": "tlaplus",
+  "bridge_kind": "exec_refinement",
+  "behavior_affecting": false,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-Z1",
+  "obligation_id": "PO-SC-Z1",
+  "requirement_id": "REQ-SC-26",
+  "contract_clause": "Robustness against adversarial serde input to ScenarioField / HolePunchingResults / Hole / HoleType.",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "serde Deserialize for all 4 types",
+  "source_artifact": null,
+  "lane": "cargo-fuzz",
+  "bridge_kind": "exec_refinement",
+  "behavior_affecting": false,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-X1",
+  "obligation_id": "PO-SC-X1",
+  "requirement_id": "REQ-SC-1",
+  "contract_clause": "Glue / serde-only / Dioxus-shell code (none in this module).",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "(whole module)",
+  "source_artifact": null,
+  "lane": "exercise-only",
+  "bridge_kind": "exec_refinement",
+  "behavior_affecting": false,
+  "trusted_base_refs": [],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V23A",
+  "obligation_id": "PO-SC-V-23a",
+  "requirement_id": "REQ-SC-23a",
+  "contract_clause": "ScenarioField::is_trigger_empty() == self.trigger.trim().is_empty().",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField::is_trigger_empty",
+  "source_artifact": "proofs/verus/scenario_is_trigger_empty.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V23B",
+  "obligation_id": "PO-SC-V-23b",
+  "requirement_id": "REQ-SC-23b",
+  "contract_clause": "ScenarioField::is_value_moment_empty() == self.value_moment.trim().is_empty().",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField::is_value_moment_empty",
+  "source_artifact": "proofs/verus/scenario_is_value_moment_empty.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
+{
+  "schema_version": "rust-refinement-obligation/v1",
+  "refinement_id": "RF-SC-V23C",
+  "obligation_id": "PO-SC-V-23c",
+  "requirement_id": "REQ-SC-23c",
+  "contract_clause": "ScenarioField::is_feeling_empty() == self.feeling.trim().is_empty().",
+  "contract_ref": "clarity-web/src/domain/scenario_contract.md",
+  "refinement_target": "ScenarioField::is_feeling_empty",
+  "source_artifact": "proofs/verus/scenario_is_feeling_empty.rs",
+  "lane": "verus",
+  "bridge_kind": "verus_spec_refinement",
+  "behavior_affecting": true,
+  "trusted_base_refs": [
+    "Verus stdlib String::trim spec"
+  ],
+  "implementation_status": "pending_bridge",
+  "reviewer_role": "proof-to-implementation",
+  "status": "prestage"
+}
