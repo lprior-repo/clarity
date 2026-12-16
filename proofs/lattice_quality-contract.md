@@ -36,7 +36,7 @@ Proof-side companion to the production contract `clarity-web/src/lattice/quality
 ## Lane coverage (48 obligations)
 
 - **V — Verus**: 14 (V-01..V-14). Pure local invariants; spec-only artifact `proofs/lattice_quality_verus.rs`; `verus_mode="exec+spec"`.
-- **P — proptest**: 27 (P-01..P-27). Artifact `proofs/lattice_quality_proptest.rs`; `model_bounds={"cases":256}`.
+- **P — proptest**: 27 (P-01..P-27). Artifact `proofs/lattice_quality_proptest.rs`; `model_bounds=["proptest default 256 cases; default shrink budget"]`.
 - **not_applicable**: 7 — K1/kani, F1/flux, Z1/cargo-fuzz (REQ-LQ-10 overflow/refinement/robustness); L1/loom, M1/miri, T1/tlaplus, X1/cargo-test (REQ-LQ-1 concurrency/temporal/UB/exercise-only). Not installed / not applicable per `verification-targets.md` §3; `status="not_applicable"`, `required=false`.
 
 ## Trusted boundaries
