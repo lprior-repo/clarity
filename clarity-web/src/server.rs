@@ -228,14 +228,25 @@ impl RateLimiter {
   /// Returns `Ok(())` if allowed, `Err` with remaining seconds if rate limited.
   async fn check_rate_limit(&self, session_id: &str) -> Result<(), u64> {
     let now = Instant::now();
-    let one_minute_ago = now.checked_sub(Duration::from_mins(1)).map_or(now, |t| t);
+    let window = Duration::from_mins(1);
+    // `saturating_duration_since` returns ZERO when the monotonic clock is
+    // younger than a recorded timestamp (freshly booted host), so those
+    // timestamps stay in the window instead of being silently dropped — the
+    // old `checked_sub(...).map_or(now, ...)` clamp discarded every entry and
+    // let the limiter never reject (F1).
+    let in_window = |timestamp: Instant| now.saturating_duration_since(timestamp) < window;
     let mut requests = self.requests.write().await;
+
+    // Evict sessions whose activity has aged out of the window so a long-lived
+    // server's map stays bounded by sessions active within it (F2, PoT rule 6/8).
+    requests.retain(|_, timestamps| timestamps.last().is_some_and(|&t| in_window(t)));
+
     let session_requests = requests
       .entry(session_id.to_string())
       .or_insert_with(Vec::new);
 
     // Remove old requests outside the 1-minute window
-    session_requests.retain(|&timestamp| timestamp > one_minute_ago);
+    session_requests.retain(|&timestamp| in_window(timestamp));
 
     if session_requests.len() < self.max_requests_per_minute as usize {
       session_requests.push(now);
