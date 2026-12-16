@@ -2249,7 +2249,9 @@ fn reject_unknown_keys(
   object
     .keys()
     .find(|key| !allowed.contains(&key.as_str()))
-    .map_or(Ok(()), |key| Err(format!("payload.{key} is not a declared field")))
+    .map_or(Ok(()), |key| {
+      Err(format!("payload.{key} is not a declared field"))
+    })
 }
 
 /// §19A.1: a required payload field must be present.
@@ -2387,7 +2389,6 @@ fn optional_enum(
     )),
   }
 }
-
 
 fn optional_str_array(
   object: &serde_json::Map<String, serde_json::Value>,
