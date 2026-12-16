@@ -302,6 +302,9 @@ fn format_question_category(category: QuestionCategory) -> String {
     QuestionCategory::Constraint => "Constraint",
     QuestionCategory::Dependency => "Dependency",
     QuestionCategory::NonFunctional => "Non-Functional",
+    QuestionCategory::Security => "Security",
+    QuestionCategory::Verification => "Verification",
+    QuestionCategory::Recovery => "Recovery",
   };
   label.to_string()
 }

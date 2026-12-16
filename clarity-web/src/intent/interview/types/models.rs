@@ -79,6 +79,29 @@ pub struct ConflictResolution {
   pub recommendation: bool,
 }
 
+/// A gate reference attached to a question, mirroring `#GateRef` in
+/// `schemas/questions.cue`. `required` defaults to true per the canonical
+/// schema (`required: bool | *true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateRef {
+  pub gate_id: String,
+  #[serde(default = "default_gate_required")]
+  pub required: bool,
+}
+
+const fn default_gate_required() -> bool {
+  true
+}
+
+impl Default for GateRef {
+  fn default() -> Self {
+    Self {
+      gate_id: String::new(),
+      required: true,
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
   pub id: String,
@@ -93,6 +116,8 @@ pub struct Question {
   pub extract_into: Vec<String>,
   pub depends_on: Vec<String>,
   pub blocks: Vec<String>,
+  #[serde(default)]
+  pub gates: Vec<GateRef>,
 }
 
 impl Default for Question {
@@ -110,6 +135,7 @@ impl Default for Question {
       extract_into: Vec::new(),
       depends_on: Vec::new(),
       blocks: Vec::new(),
+      gates: Vec::new(),
     }
   }
 }

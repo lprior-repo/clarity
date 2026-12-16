@@ -10,6 +10,13 @@
       "validation_command": "cue vet schemas/questions.cue"
     },
     {
+      "path": "schemas/custom-questions.cue",
+      "semantic_version": "1.0.0",
+      "sha256": "1234bcdb2d27f904af18bd8ced7edc7ade9539774320e138b2005ebbfb278fe2",
+      "required_definitions": ["#CustomQuestions", "#ProfileCustom", "#CommonCustom"],
+      "validation_command": "cue vet schemas/questions.cue schemas/custom-questions.cue"
+    },
+    {
       "path": "schemas/kirk.cue",
       "semantic_version": "1.0.0",
       "sha256": "5df21bcfc75792b1900f93f681981d3ec2f03c24077a1e6a85b848c097500fd8",

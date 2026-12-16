@@ -119,6 +119,7 @@ pub enum Perspective {
   Ops,
   Security,
   Business,
+  Reviewer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -142,4 +143,7 @@ pub enum QuestionCategory {
   Constraint,
   Dependency,
   NonFunctional,
+  Security,
+  Verification,
+  Recovery,
 }

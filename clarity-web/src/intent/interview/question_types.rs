@@ -25,6 +25,7 @@ pub enum QuestionPerspective {
   Ops,
   Security,
   Business,
+  Reviewer,
 }
 
 impl QuestionPerspective {
@@ -37,6 +38,7 @@ impl QuestionPerspective {
       Self::Ops => "ops",
       Self::Security => "security",
       Self::Business => "business",
+      Self::Reviewer => "reviewer",
     }
   }
 
@@ -48,9 +50,11 @@ impl QuestionPerspective {
     match s.to_lowercase().as_str() {
       "user" => Ok(Self::User),
       "developer" => Ok(Self::Developer),
-      "ops" => Ok(Self::Ops),
+      // Canonical questions.cue uses "operator"; legacy intent-cli uses "ops".
+      "ops" | "operator" => Ok(Self::Ops),
       "security" => Ok(Self::Security),
       "business" => Ok(Self::Business),
+      "reviewer" => Ok(Self::Reviewer),
       _ => Err(QuestionParseError::InvalidPerspective(s.to_string())),
     }
   }
@@ -67,6 +71,9 @@ pub enum QuestionCategoryType {
   Constraint,
   Dependency,
   NonFunctional,
+  Security,
+  Verification,
+  Recovery,
 }
 
 impl QuestionCategoryType {
@@ -80,6 +87,9 @@ impl QuestionCategoryType {
       Self::Constraint => "constraint",
       Self::Dependency => "dependency",
       Self::NonFunctional => "non_functional",
+      Self::Security => "security",
+      Self::Verification => "verification",
+      Self::Recovery => "recovery",
     }
   }
 
@@ -95,6 +105,9 @@ impl QuestionCategoryType {
       "constraint" => Ok(Self::Constraint),
       "dependency" => Ok(Self::Dependency),
       "non_functional" | "nonfunctional" => Ok(Self::NonFunctional),
+      "security" => Ok(Self::Security),
+      "verification" => Ok(Self::Verification),
+      "recovery" => Ok(Self::Recovery),
       _ => Err(QuestionParseError::InvalidCategory(s.to_string())),
     }
   }

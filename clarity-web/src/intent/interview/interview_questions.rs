@@ -71,6 +71,7 @@ fn fallback_questions(profile: RustProfile, round: u32) -> Vec<Question> {
       extract_into: vec!["name".to_string()],
       depends_on: Vec::new(),
       blocks: Vec::new(),
+      gates: Vec::new(),
     }],
     _ => Vec::new(),
   }

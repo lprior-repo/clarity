@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use super::types::{Perspective, Question, QuestionCategory, QuestionPriority, RustProfile};
+use super::types::{
+  GateRef, Perspective, Question, QuestionCategory, QuestionPriority, RustProfile,
+};
 use crate::intent::interview::question_types::{
   QuestionCategoryType, QuestionPerspective, QuestionPriorityType,
 };
@@ -29,6 +31,9 @@ const QUESTIONS_SCHEMA_PATH: &str = "schemas/questions.cue";
 
 /// Workspace-root-relative path to the custom question overrides schema.
 const CUSTOM_QUESTIONS_SCHEMA_PATH: &str = "schemas/custom-questions.cue";
+
+/// Workspace-root-relative path to the canonical schema trust manifest.
+const MANIFEST_PATH: &str = "schemas/manifest.json";
 
 /// Resolve a workspace-root-relative path (e.g. `schemas/questions.cue`)
 /// against the workspace root.
@@ -71,6 +76,19 @@ pub enum QuestionLoadError {
 
   #[error("security error: {message}")]
   SecurityError { message: String },
+
+  /// §17A.6: the override's declared canonical schema hash is absent,
+  /// mismatched, or the manifest itself is untrustworthy.
+  #[error("schema trust manifest mismatch for {schema_path}: declared {declared}, manifest expects {expected}")]
+  SchemaTrustManifestMismatch {
+    schema_path: String,
+    declared: String,
+    expected: String,
+  },
+
+  /// §17A.9.5: a custom override weakened a canonical question gate.
+  #[error("custom question override weakens canonical gate: {detail}")]
+  OverrideWeakensGate { detail: String },
 }
 
 /// Loaded questions database
@@ -150,11 +168,13 @@ pub fn load_default_questions() -> Result<QuestionsDatabase, QuestionLoadError> 
   // Load built-in questions first
   let db = load_questions(&resolve_schema_path(QUESTIONS_SCHEMA_PATH).to_string_lossy())?;
 
-  // Try to load custom questions and merge them
+  // Merge project-local overrides; only a missing custom file is tolerated.
+  // §17A.6/§17A.8: trust-manifest and strengthening failures fail closed.
   match load_custom_questions(&resolve_schema_path(CUSTOM_QUESTIONS_SCHEMA_PATH).to_string_lossy())
   {
-    Ok(custom) => Ok(merge_custom_questions(&db, &custom)),
-    Err(_) => Ok(db), // No custom questions or error loading - use defaults
+    Ok(custom) => merge_custom_questions(&db, &custom),
+    Err(QuestionLoadError::FileNotFound { .. }) => Ok(db),
+    Err(error) => Err(error),
   }
 }
 
@@ -172,6 +192,10 @@ pub fn load_custom_questions(path: &str) -> Result<CustomQuestions, QuestionLoad
   let contents = std::fs::read_to_string(path).map_err(|_| QuestionLoadError::FileNotFound {
     path: path.to_string(),
   })?;
+
+  // §17A.6: fail closed unless the override declares the canonical
+  // questions.cue hash recorded in schemas/manifest.json.
+  validate_schema_hash(&contents)?;
 
   parse_custom_questions_json(&contents)
 }
@@ -296,6 +320,7 @@ fn parse_question(value: &serde_json::Value) -> Result<Question, QuestionLoadErr
     extract_into: get_optional_string_list(obj, "extract_into").unwrap_or_default(),
     depends_on: get_optional_string_list(obj, "depends_on").unwrap_or_default(),
     blocks: get_optional_string_list(obj, "blocks").unwrap_or_default(),
+    gates: parse_gate_list(obj.get("gates")),
   })
 }
 
@@ -306,6 +331,7 @@ fn convert_perspective(s: &str) -> Perspective {
     Ok(QuestionPerspective::Ops) => Perspective::Ops,
     Ok(QuestionPerspective::Security) => Perspective::Security,
     Ok(QuestionPerspective::Business) => Perspective::Business,
+    Ok(QuestionPerspective::Reviewer) => Perspective::Reviewer,
     Ok(QuestionPerspective::User) | Err(_) => Perspective::User,
   }
 }
@@ -318,6 +344,9 @@ fn convert_category(s: &str) -> QuestionCategory {
     Ok(QuestionCategoryType::Constraint) => QuestionCategory::Constraint,
     Ok(QuestionCategoryType::Dependency) => QuestionCategory::Dependency,
     Ok(QuestionCategoryType::NonFunctional) => QuestionCategory::NonFunctional,
+    Ok(QuestionCategoryType::Security) => QuestionCategory::Security,
+    Ok(QuestionCategoryType::Verification) => QuestionCategory::Verification,
+    Ok(QuestionCategoryType::Recovery) => QuestionCategory::Recovery,
     Ok(QuestionCategoryType::HappyPath) | Err(_) => QuestionCategory::HappyPath,
   }
 }
@@ -380,6 +409,133 @@ fn get_optional_string_list(
         .collect()
     })
   })
+}
+
+/// Parse the canonical `gates` list from a question object, mirroring
+/// `#GateRef` in schemas/questions.cue. Missing gates parse as empty.
+fn parse_gate_list(value: Option<&serde_json::Value>) -> Vec<GateRef> {
+  value
+    .and_then(|v| v.as_array())
+    .map_or_else(Vec::new, |arr| {
+      arr.iter().filter_map(parse_gate_ref).collect()
+    })
+}
+
+/// Parse one `#GateRef` entry; `required` defaults to true per the schema.
+fn parse_gate_ref(value: &serde_json::Value) -> Option<GateRef> {
+  let obj = value.as_object()?;
+  let gate_id = obj.get("gate_id")?.as_str()?;
+  let required = obj
+    .get("required")
+    .and_then(serde_json::Value::as_bool)
+    .unwrap_or(true);
+  Some(GateRef {
+    gate_id: gate_id.to_string(),
+    required,
+  })
+}
+
+/// §17A.6: fail closed unless the override declares the canonical
+/// questions.cue hash recorded in schemas/manifest.json.
+fn validate_schema_hash(contents: &str) -> Result<(), QuestionLoadError> {
+  let expected = canonical_questions_schema_hash()?;
+  let declared = extract_declared_schema_hash(contents);
+  match declared.as_deref().map(normalize_schema_hash) {
+    Some(declared_hash) if declared_hash == expected => Ok(()),
+    _ => Err(QuestionLoadError::SchemaTrustManifestMismatch {
+      schema_path: QUESTIONS_SCHEMA_PATH.to_string(),
+      declared: declared.unwrap_or_else(|| "<absent>".to_string()),
+      expected,
+    }),
+  }
+}
+
+/// Read the canonical questions.cue SHA-256 from schemas/manifest.json.
+/// An unreadable or entry-less manifest fails closed as a trust mismatch.
+fn canonical_questions_schema_hash() -> Result<String, QuestionLoadError> {
+  let trust_failure = |declared: &str| QuestionLoadError::SchemaTrustManifestMismatch {
+    schema_path: QUESTIONS_SCHEMA_PATH.to_string(),
+    declared: declared.to_string(),
+    expected: "<unavailable: manifest untrusted>".to_string(),
+  };
+
+  let manifest_path = resolve_schema_path(MANIFEST_PATH);
+  let text =
+    std::fs::read_to_string(&manifest_path).map_err(|_| trust_failure("<manifest unreadable>"))?;
+  let manifest: serde_json::Value =
+    serde_json::from_str(&text).map_err(|_| trust_failure("<manifest invalid>"))?;
+
+  let entries: Vec<serde_json::Value> = manifest
+    .get("schemas")
+    .and_then(|value| value.as_array())
+    .cloned()
+    .unwrap_or_default();
+
+  for entry in entries {
+    let rel = entry
+      .get("path")
+      .and_then(|value| value.as_str())
+      .unwrap_or("");
+    if rel == QUESTIONS_SCHEMA_PATH {
+      if let Some(hash) = entry.get("sha256").and_then(|value| value.as_str()) {
+        return Ok(normalize_schema_hash(hash));
+      }
+    }
+  }
+
+  Err(QuestionLoadError::SchemaTrustManifestMismatch {
+    schema_path: QUESTIONS_SCHEMA_PATH.to_string(),
+    declared: "<absent>".to_string(),
+    expected: "<absent from manifest>".to_string(),
+  })
+}
+
+/// Extract the declared `schema_hash` from override content, tolerating both
+/// JSON (`"schema_hash": "..."`) and CUE text (`schema_hash: "..."`) shapes.
+/// Comment lines are skipped so prose cannot spoof the declaration.
+fn extract_declared_schema_hash(contents: &str) -> Option<String> {
+  if let Ok(value) = serde_json::from_str::<serde_json::Value>(contents) {
+    if let Some(hash) = value.get("schema_hash").and_then(|value| value.as_str()) {
+      return Some(hash.to_string());
+    }
+  }
+
+  for line in contents.lines() {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") {
+      continue;
+    }
+    let value_part = if let Some(rest) = trimmed.strip_prefix("schema_hash:") {
+      rest
+    } else if let Some(rest) = trimmed.strip_prefix("\"schema_hash\":") {
+      rest
+    } else {
+      continue;
+    };
+
+    let after = value_part.trim_start();
+    if let Some(quoted) = after.strip_prefix('"') {
+      if let Some(end) = quoted.find('"') {
+        return Some(quoted[..end].to_string());
+      }
+    }
+
+    let end = after.find(['\n', ',', '}']).unwrap_or(after.len());
+    let token = after[..end].trim();
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+      return Some(token.to_string());
+    }
+  }
+  None
+}
+
+/// Normalize a schema hash: strip a `sha256:` prefix, trim, lowercase.
+fn normalize_schema_hash(hash: &str) -> String {
+  hash
+    .strip_prefix("sha256:")
+    .unwrap_or(hash)
+    .trim()
+    .to_lowercase()
 }
 
 /// Parse custom questions JSON
@@ -458,63 +614,148 @@ fn parse_custom_common_questions(
 
 /// Merge custom questions with built-in questions
 /// Custom questions with same ID override built-ins; new IDs are added
-fn merge_custom_questions(db: &QuestionsDatabase, custom: &CustomQuestions) -> QuestionsDatabase {
-  let profiles = RustProfile::ALL
-    .into_iter()
-    .map(|profile| {
-      let base = db.profiles.get(&profile).cloned().unwrap_or_default();
-      (profile, merge_profile(&base, custom.profiles.get(&profile)))
-    })
-    .collect();
-  QuestionsDatabase {
-    profiles,
-    common: merge_common(&db.common, custom.common.as_ref()),
+///
+/// # Errors
+/// Returns `QuestionLoadError::OverrideWeakensGate` (§17A.9.5) when an
+/// override weakens a canonical question.
+fn merge_custom_questions(
+  db: &QuestionsDatabase,
+  custom: &CustomQuestions,
+) -> Result<QuestionsDatabase, QuestionLoadError> {
+  let mut profiles = HashMap::with_capacity(RustProfile::ALL.len());
+  for profile in RustProfile::ALL {
+    let base = db.profiles.get(&profile).cloned().unwrap_or_default();
+    profiles.insert(
+      profile,
+      merge_profile(&base, custom.profiles.get(&profile))?,
+    );
   }
+  Ok(QuestionsDatabase {
+    profiles,
+    common: merge_common(&db.common, custom.common.as_ref())?,
+  })
 }
 
 /// Merge profile questions
 fn merge_profile(
   base: &ProfileQuestions,
   custom: Option<&CustomProfileQuestions>,
-) -> ProfileQuestions {
-  custom.map_or_else(
-    || base.clone(),
-    |c| ProfileQuestions {
-      round_1: merge_question_list(&base.round_1, c.round_1.as_deref()),
-      round_2: merge_question_list(&base.round_2, c.round_2.as_deref()),
-    },
-  )
+) -> Result<ProfileQuestions, QuestionLoadError> {
+  match custom {
+    None => Ok(base.clone()),
+    Some(c) => Ok(ProfileQuestions {
+      round_1: merge_question_list(&base.round_1, c.round_1.as_deref())?,
+      round_2: merge_question_list(&base.round_2, c.round_2.as_deref())?,
+    }),
+  }
 }
 
 /// Merge common questions
-fn merge_common(base: &CommonQuestions, custom: Option<&CustomCommonQuestions>) -> CommonQuestions {
-  custom.map_or_else(
-    || base.clone(),
-    |c| CommonQuestions {
-      round_3: merge_question_list(&base.round_3, c.round_3.as_deref()),
-      round_4: merge_question_list(&base.round_4, c.round_4.as_deref()),
-      round_5: merge_question_list(&base.round_5, c.round_5.as_deref()),
-    },
-  )
+fn merge_common(
+  base: &CommonQuestions,
+  custom: Option<&CustomCommonQuestions>,
+) -> Result<CommonQuestions, QuestionLoadError> {
+  match custom {
+    None => Ok(base.clone()),
+    Some(c) => Ok(CommonQuestions {
+      round_3: merge_question_list(&base.round_3, c.round_3.as_deref())?,
+      round_4: merge_question_list(&base.round_4, c.round_4.as_deref())?,
+      round_5: merge_question_list(&base.round_5, c.round_5.as_deref())?,
+    }),
+  }
 }
 
-/// Merge question lists, with custom overriding by ID
-fn merge_question_list(base: &[Question], custom: Option<&[Question]>) -> Vec<Question> {
-  custom.map_or_else(
-    || base.to_vec(),
-    |custom_questions| {
-      base
-        .iter()
-        .filter(|question| {
-          custom_questions
-            .iter()
-            .all(|custom_question| custom_question.id != question.id)
-        })
-        .cloned()
-        .chain(custom_questions.iter().cloned())
-        .collect()
-    },
-  )
+/// Merge question lists, with custom overriding by ID.
+///
+/// §17A.9.5 strengthening-only: overriding a canonical question may
+/// strengthen gates, but shall not weaken them.
+fn merge_question_list(
+  base: &[Question],
+  custom: Option<&[Question]>,
+) -> Result<Vec<Question>, QuestionLoadError> {
+  let Some(custom_questions) = custom else {
+    return Ok(base.to_vec());
+  };
+
+  let mut merged = Vec::with_capacity(base.len() + custom_questions.len());
+  for base_question in base {
+    match custom_questions.iter().find(|cq| cq.id == base_question.id) {
+      Some(override_question) => {
+        validate_override(base_question, override_question)?;
+        merged.push(override_question.clone());
+      }
+      None => merged.push(base_question.clone()),
+    }
+  }
+  for custom_question in custom_questions {
+    if !base.iter().any(|bq| bq.id == custom_question.id) {
+      merged.push(custom_question.clone());
+    }
+  }
+  Ok(merged)
+}
+
+/// §17A.9.5: reject overrides that weaken a canonical question.
+///
+/// Weakening forms: blanked question text, dropped required gates, priority
+/// downgrade, or swapping a security/verification category.
+fn validate_override(base: &Question, custom: &Question) -> Result<(), QuestionLoadError> {
+  if !base.question.trim().is_empty() && custom.question.trim().is_empty() {
+    return Err(QuestionLoadError::OverrideWeakensGate {
+      detail: format!("question {}: override blanks the question text", base.id),
+    });
+  }
+
+  for gate in &base.gates {
+    if !gate.required {
+      continue;
+    }
+    let kept = custom
+      .gates
+      .iter()
+      .any(|g| g.gate_id == gate.gate_id && g.required);
+    if !kept {
+      return Err(QuestionLoadError::OverrideWeakensGate {
+        detail: format!(
+          "question {}: override drops required gate {}",
+          base.id, gate.gate_id
+        ),
+      });
+    }
+  }
+
+  if priority_rank(base.priority) > priority_rank(custom.priority) {
+    return Err(QuestionLoadError::OverrideWeakensGate {
+      detail: format!(
+        "question {}: override downgrades priority from {:?} to {:?}",
+        base.id, base.priority, custom.priority
+      ),
+    });
+  }
+
+  if matches!(
+    base.category,
+    QuestionCategory::Security | QuestionCategory::Verification
+  ) && base.category != custom.category
+  {
+    return Err(QuestionLoadError::OverrideWeakensGate {
+      detail: format!(
+        "question {}: override swaps {:?} category for {:?}",
+        base.id, base.category, custom.category
+      ),
+    });
+  }
+
+  Ok(())
+}
+
+/// Severity rank for priority-downgrade detection: higher is stronger.
+const fn priority_rank(priority: QuestionPriority) -> u8 {
+  match priority {
+    QuestionPriority::Critical => 3,
+    QuestionPriority::Important => 2,
+    QuestionPriority::NiceToHave => 1,
+  }
 }
 
 /// Get questions for a specific profile and round from a loaded database
@@ -542,6 +783,18 @@ pub fn format_error(error: &QuestionLoadError) -> String {
       format!("Question parse error: {message}")
     }
     QuestionLoadError::SecurityError { message } => message.clone(),
+    QuestionLoadError::SchemaTrustManifestMismatch {
+      schema_path,
+      declared,
+      expected,
+    } => {
+      format!(
+        "Schema trust manifest mismatch for {schema_path}: declared {declared}, manifest expects {expected}"
+      )
+    }
+    QuestionLoadError::OverrideWeakensGate { detail } => {
+      format!("Custom question override weakens canonical gates: {detail}")
+    }
   }
 }
 
@@ -638,7 +891,7 @@ mod tests {
       id: "base".to_string(),
       ..Question::default()
     }];
-    let merged = merge_question_list(&base, None);
+    let merged = merge_question_list(&base, None).unwrap();
     assert_eq!(merged.len(), 1);
   }
 
@@ -654,7 +907,7 @@ mod tests {
       question: "custom question".to_string(),
       ..Question::default()
     }];
-    let merged = merge_question_list(&base, Some(&custom));
+    let merged = merge_question_list(&base, Some(&custom)).unwrap();
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].question, "custom question");
   }
@@ -669,7 +922,7 @@ mod tests {
       id: "q2".to_string(),
       ..Question::default()
     }];
-    let merged = merge_question_list(&base, Some(&custom));
+    let merged = merge_question_list(&base, Some(&custom)).unwrap();
     assert_eq!(merged.len(), 2);
   }
 
@@ -748,5 +1001,230 @@ mod tests {
     let path = resolve_schema_path(QUESTIONS_SCHEMA_PATH);
     assert!(path.is_absolute());
     assert!(path.parent().is_some_and(|dir| dir.ends_with("schemas")));
+  }
+
+  /// SHA-256 of the canonical questions.cue as recorded in manifest.json.
+  fn manifest_questions_sha256() -> String {
+    let manifest_path = resolve_schema_path(MANIFEST_PATH);
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let entries = manifest.get("schemas").and_then(|v| v.as_array()).unwrap();
+    for entry in entries {
+      if entry.get("path").and_then(|v| v.as_str()) == Some(QUESTIONS_SCHEMA_PATH) {
+        return entry
+          .get("sha256")
+          .and_then(|v| v.as_str())
+          .unwrap()
+          .to_string();
+      }
+    }
+    panic!("questions.cue absent from manifest");
+  }
+
+  fn write_temp_custom(name: &str, body: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("clarity-question-loader-{name}.json"));
+    std::fs::write(&path, body).unwrap();
+    path
+  }
+
+  fn security_base_question() -> Question {
+    Question {
+      id: "q-rust-web-service-security".to_string(),
+      round: 4,
+      perspective: Perspective::Security,
+      category: QuestionCategory::Security,
+      priority: QuestionPriority::Critical,
+      question: "Which secret boundary must this service never violate?".to_string(),
+      context: "Security gate".to_string(),
+      example: "No raw keys in prompts".to_string(),
+      gates: vec![GateRef {
+        gate_id: "security".to_string(),
+        required: true,
+      }],
+      ..Question::default()
+    }
+  }
+
+  #[test]
+  fn test_load_custom_questions_schema_hash_mismatch_fails_closed() {
+    let path = write_temp_custom(
+      "hash-mismatch",
+      r#"{"schema_hash": "0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    );
+    let result = load_custom_questions(path.to_str().unwrap());
+    std::fs::remove_file(&path).ok();
+    assert!(matches!(
+      result,
+      Err(QuestionLoadError::SchemaTrustManifestMismatch { .. })
+    ));
+  }
+
+  #[test]
+  fn test_load_custom_questions_missing_schema_hash_fails_closed() {
+    let path = write_temp_custom("hash-absent", r#"{"rust-web-service": {"round_1": []}}"#);
+    let result = load_custom_questions(path.to_str().unwrap());
+    std::fs::remove_file(&path).ok();
+    assert!(matches!(
+      result,
+      Err(QuestionLoadError::SchemaTrustManifestMismatch { .. })
+    ));
+  }
+
+  #[test]
+  fn test_load_custom_questions_matching_schema_hash_succeeds() {
+    let expected = manifest_questions_sha256();
+    let body = format!(r#"{{"schema_hash": "{expected}", "rust-web-service": {{"round_1": []}}}}"#);
+    let path = write_temp_custom("hash-match", &body);
+    let result = load_custom_questions(path.to_str().unwrap());
+    std::fs::remove_file(&path).ok();
+    let custom = result.unwrap();
+    assert!(custom.profiles.contains_key(&RustProfile::RustWebService));
+  }
+
+  #[test]
+  fn test_questions_schema_bytes_match_manifest_hash() {
+    let path = resolve_schema_path(QUESTIONS_SCHEMA_PATH);
+    let bytes = std::fs::read(&path).unwrap();
+    let actual = crate::storage::canonical_sha256(&bytes);
+    let actual_hex = actual.strip_prefix("sha256:").unwrap_or(&actual);
+    assert_eq!(actual_hex, manifest_questions_sha256());
+  }
+
+  #[test]
+  fn test_merge_rejects_blank_security_override() {
+    let base = vec![security_base_question()];
+    let custom = vec![Question {
+      id: "q-rust-web-service-security".to_string(),
+      question: "   ".to_string(),
+      gates: vec![GateRef {
+        gate_id: "security".to_string(),
+        required: true,
+      }],
+      ..Question::default()
+    }];
+    let result = merge_question_list(&base, Some(&custom));
+    assert!(matches!(
+      result,
+      Err(QuestionLoadError::OverrideWeakensGate { .. })
+    ));
+  }
+
+  #[test]
+  fn test_merge_rejects_dropped_required_gate() {
+    let base = vec![security_base_question()];
+    let custom = vec![Question {
+      id: "q-rust-web-service-security".to_string(),
+      question: "Sharper security question text".to_string(),
+      gates: vec![GateRef {
+        gate_id: "ears".to_string(),
+        required: true,
+      }],
+      ..Question::default()
+    }];
+    let result = merge_question_list(&base, Some(&custom));
+    assert!(matches!(
+      result,
+      Err(QuestionLoadError::OverrideWeakensGate { detail }) if detail.contains("security")
+    ));
+  }
+
+  #[test]
+  fn test_merge_rejects_priority_downgrade() {
+    let base = vec![security_base_question()]; // Critical
+    let custom = vec![Question {
+      id: "q-rust-web-service-security".to_string(),
+      priority: QuestionPriority::NiceToHave,
+      question: "Same text kept".to_string(),
+      gates: vec![GateRef {
+        gate_id: "security".to_string(),
+        required: true,
+      }],
+      ..Question::default()
+    }];
+    let result = merge_question_list(&base, Some(&custom));
+    assert!(matches!(
+      result,
+      Err(QuestionLoadError::OverrideWeakensGate { .. })
+    ));
+  }
+
+  #[test]
+  fn test_merge_rejects_security_category_swap() {
+    let base = vec![security_base_question()];
+    let custom = vec![Question {
+      id: "q-rust-web-service-security".to_string(),
+      category: QuestionCategory::HappyPath,
+      question: "Same text kept".to_string(),
+      gates: vec![GateRef {
+        gate_id: "security".to_string(),
+        required: true,
+      }],
+      ..Question::default()
+    }];
+    let result = merge_question_list(&base, Some(&custom));
+    assert!(matches!(
+      result,
+      Err(QuestionLoadError::OverrideWeakensGate { .. })
+    ));
+  }
+
+  #[test]
+  fn test_merge_accepts_strengthening_override() {
+    let base = vec![security_base_question()];
+    let custom = vec![Question {
+      id: "q-rust-web-service-security".to_string(),
+      question: "Sharper security question text".to_string(),
+      priority: QuestionPriority::Critical,
+      category: QuestionCategory::Security,
+      gates: vec![
+        GateRef {
+          gate_id: "security".to_string(),
+          required: true,
+        },
+        GateRef {
+          gate_id: "kirk16".to_string(),
+          required: true,
+        },
+      ],
+      ..Question::default()
+    }];
+    let merged = merge_question_list(&base, Some(&custom)).unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].gates.len(), 2);
+    assert_eq!(merged[0].question, "Sharper security question text");
+  }
+
+  #[test]
+  fn test_custom_questions_schema_aliases_canonical_question() {
+    let path = resolve_schema_path(CUSTOM_QUESTIONS_SCHEMA_PATH);
+    let text = std::fs::read_to_string(&path).unwrap();
+    // §17A.1: the override schema must not define a competing #Question.
+    assert!(
+      !text.contains("#Question: {"),
+      "custom-questions.cue must not redefine #Question"
+    );
+    // §17A.6: the declared canonical hash must match the manifest.
+    assert!(
+      text.contains(&manifest_questions_sha256()),
+      "custom-questions.cue schema_hash must match manifest.json"
+    );
+    // Overrides must bind the canonical contract.
+    assert!(
+      text.contains("[...#Question]"),
+      "custom-questions.cue must reference the canonical #Question"
+    );
+  }
+
+  #[test]
+  fn test_format_error_schema_trust_mismatch() {
+    let error = QuestionLoadError::SchemaTrustManifestMismatch {
+      schema_path: "schemas/questions.cue".to_string(),
+      declared: "abc".to_string(),
+      expected: "def".to_string(),
+    };
+    let text = format_error(&error);
+    assert!(text.contains("Schema trust manifest mismatch"));
+    assert!(text.contains("abc"));
+    assert!(text.contains("def"));
   }
 }
