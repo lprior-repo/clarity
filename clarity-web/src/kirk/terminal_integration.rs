@@ -40,6 +40,8 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+use crate::redaction;
+
 use crate::providers::{
   ExtractedFields, ExtractionContext, ExtractionError, ExtractionProvider, FieldType,
   OpenCodeProvider, SchemaField,
@@ -108,6 +110,11 @@ pub enum TerminalError {
   /// Extraction failed
   #[error("Extraction failed: {0}")]
   ExtractionFailed(String),
+
+  /// §22A.2 item 5: an essential provider field still carries a secret after the
+  /// deterministic redaction pass.
+  #[error("Secret detected in provider request: {0}")]
+  SecretDetected(String),
 }
 
 impl From<ExtractionError> for TerminalError {
@@ -598,6 +605,16 @@ impl OpenCodeTerminalClient {
       }
     }
 
+    // §22A.2: scan and redact before the provider request leaves the process.
+    let mut gated_context = context.clone();
+    redaction::redact_value(&mut gated_context.extra);
+    let gated_text = redaction::redact(text).text;
+    if redaction::contains_unredactable(text) {
+      return Err(TerminalError::SecretDetected(
+        "essential provider prompt carries a secret (§22A.2)".to_string(),
+      ));
+    }
+
     let mut last_error: Option<TerminalError> = None;
     let mut attempts = 0u32;
 
@@ -608,7 +625,7 @@ impl OpenCodeTerminalClient {
 
       match self
         .provider
-        .extract_fields_with_schema(text, schema, context)
+        .extract_fields_with_schema(gated_text.as_str(), schema, &gated_context)
         .await
       {
         Ok(fields) => {

@@ -43,6 +43,7 @@ use crate::providers::{
   ExtractedFields, ExtractionContext, ExtractionError, FieldExtraction, FieldType,
   OpenCodeProviderOptions, SchemaField,
 };
+use crate::redaction;
 
 /// A planning bead (atomic work unit)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,6 +332,32 @@ fn map_extraction_error(error: ExtractionError) -> anyhow::Error {
     }
     _ => anyhow::anyhow!("Extraction failed: {error}"),
   }
+}
+
+/// §22A.2 item 5: an essential provider field still carries a secret after the
+/// deterministic redaction pass, so the request is refused before it leaves the
+/// process.
+#[derive(Debug, thiserror::Error)]
+#[error("secret detected in provider request (§22A.2)")]
+pub struct SecretDetectedInProviderRequest;
+
+/// §22A.2 provider pre-request secret gate. Redacts every string leaf of the
+/// extraction context and refuses when the essential prompt carries a detectable
+/// secret, returning the redacted prompt for the provider call.
+fn gate_provider_request(
+  prompt_text: &str,
+  context: &mut ExtractionContext,
+) -> Result<String, anyhow::Error> {
+  // §22A.2 item 4: redact non-essential context string leaves in place.
+  redaction::redact_value(&mut context.extra);
+  // §22A.2 item 5: the prompt is the essential content the provider sees; refuse
+  // the request rather than leak a detectable secret.
+  if redaction::contains_unredactable(prompt_text) {
+    return Err(anyhow::Error::new(SecretDetectedInProviderRequest)
+      .context("essential provider prompt carries a secret (§22A.2)"));
+  }
+  // No secret: hand the provider the deterministically redacted form.
+  Ok(redaction::redact(prompt_text).text)
 }
 
 /// Global AI provider singleton
@@ -814,6 +841,11 @@ pub async fn suggest_field_server(
       .map_or("", |s| s)
   );
 
+  // §22A.2: scan and redact the essential prompt + context before the provider
+  // request leaves the process.
+  let mut context = context;
+  let prompt_text = gate_provider_request(&prompt_text, &mut context)?;
+
   // Call provider
   let provider = ai_provider()?;
   let result = provider
@@ -1064,6 +1096,10 @@ pub async fn validate_straw_man_traps_server(
         Provide specific suggestions for any detected traps."
   );
 
+  // §22A.2: scan and redact before the provider request leaves the process.
+  let mut context = context;
+  let analysis_prompt = gate_provider_request(&analysis_prompt, &mut context)?;
+
   // Call AI provider
   let provider = ai_provider()?;
   let result = provider
@@ -1165,6 +1201,10 @@ pub async fn validate_hole_punching_server(
   let schema = build_hole_punching_schema();
   let context = build_hole_punching_context(schema.clone());
   let analysis_prompt = build_hole_punching_prompt(&scenario);
+
+  // §22A.2: scan and redact before the provider request leaves the process.
+  let mut context = context;
+  let analysis_prompt = gate_provider_request(&analysis_prompt, &mut context)?;
 
   // Call AI provider
   let provider = ai_provider()?;
@@ -1807,6 +1847,44 @@ mod integration_tests {
   use crate::domain::straw_man::StrawManTrap;
   use crate::providers::FieldExtraction;
   use serde_json::json;
+
+  /// §22A.2: a prompt carrying a detectable secret is refused before the provider
+  /// request leaves the process, and the context leaves are redacted regardless.
+  #[test]
+  fn secret_gate_refuses_prompt_carrying_token() {
+    let token = "ghp_0123456789abcdef0123456789abcdefABCD";
+    let mut context = ExtractionContext {
+      document_type: None,
+      locale: None,
+      schema: None,
+      extra: json!({ "prior_answers": format!("key={token}") }),
+    };
+    let prompt = format!("Suggest a field given prior answer: {token}");
+    let err = gate_provider_request(&prompt, &mut context).unwrap_err();
+    assert!(
+      err.downcast_ref::<SecretDetectedInProviderRequest>().is_some(),
+      "expected SecretDetectedInProviderRequest, got {err:?}"
+    );
+    // Context leaves were redacted before the refusal.
+    let redacted_extra = context.extra.to_string();
+    assert!(!redacted_extra.contains(token), "context leaked raw token");
+    assert!(redacted_extra.contains("REDACTED_SECRET"), "context not redacted");
+  }
+
+  /// §22A.2: a secret-free prompt passes through with deterministic redaction
+  /// normalization applied to the context leaves.
+  #[test]
+  fn secret_gate_passes_clean_prompt() {
+    let mut context = ExtractionContext {
+      document_type: None,
+      locale: None,
+      schema: None,
+      extra: json!({ "prior_answers": "I want faster deploys" }),
+    };
+    let prompt = "Suggest a field given prior answer: I want faster deploys";
+    let gated = gate_provider_request(prompt, &mut context).unwrap();
+    assert_eq!(gated, prompt, "clean prompt must pass through unchanged");
+  }
 
   /// Test rate limiter allows requests under limit
   #[tokio::test]
