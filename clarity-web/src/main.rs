@@ -417,6 +417,15 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
     let payload_hash = event.event_hash.as_deref().unwrap_or("sha256:unsealed");
     let _ = store.write_artifact(session_id, 0, &event.event_id, payload_hash);
   }
+  if let Some(head) = events.last() {
+    let prefix_hash = head.event_hash.as_deref().unwrap_or("sha256:unsealed");
+    let _ = store.write_snapshot(
+      session_id,
+      head.seq,
+      prefix_hash,
+      serde_json::json!({ "event_count": events.len() }),
+    );
+  }
   interview::summary(command, session_id, &events)
 }
 

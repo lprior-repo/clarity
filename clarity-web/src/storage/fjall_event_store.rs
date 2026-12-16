@@ -58,6 +58,9 @@ const BD_MAPPING_SCHEMA_VERSION: &str = "1.0.0";
 const MAX_ARTIFACT_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const ARTIFACT_SCHEMA_VERSION: &str = "1.0.0";
 
+const MAX_SNAPSHOT_VALUE_BYTES: usize = 8 * 1024 * 1024;
+const SNAPSHOT_SCHEMA_VERSION: &str = "1.0.0";
+
 fn valid_cursor(cursor: &str) -> bool {
   let Some((stamp, id)) = cursor.split_once('/') else {
     return false;
@@ -111,6 +114,17 @@ pub enum FjallStoreError {
 
   #[error("artifact value is {size_bytes} bytes, exceeding the 4 MiB artifacts keyspace cap")]
   ArtifactValueTooLarge { size_bytes: usize },
+
+  #[error("snapshot value is {size_bytes} bytes, exceeding the 8 MiB snapshots keyspace cap")]
+  SnapshotValueTooLarge { size_bytes: usize },
+
+  #[error("session {session_id} snapshot at sequence {source_seq} has prefix hash {actual}, expected {expected}")]
+  SnapshotHashMismatch {
+    session_id: String,
+    source_seq: u64,
+    expected: String,
+    actual: String,
+  },
 
   #[error("a batch must contain 1 to 128 consecutive events from one session")]
   InvalidBatch,
@@ -894,6 +908,72 @@ impl FjallEventStore {
       .transpose()
   }
 
+  pub fn write_snapshot(
+    &self,
+    session_id: &str,
+    source_seq: u64,
+    prefix_hash: &str,
+    payload: serde_json::Value,
+  ) -> Result<(), FjallStoreError> {
+    let stored = StoredSnapshot {
+      source_seq,
+      prefix_hash: prefix_hash.to_string(),
+      payload,
+      schema_version: SNAPSHOT_SCHEMA_VERSION.to_string(),
+      created_at: Utc::now().to_rfc3339(),
+    };
+    let value = serde_json::to_vec(&stored).map_err(|error| FjallStoreError::Serialization {
+      message: error.to_string(),
+    })?;
+    if value.len() > MAX_SNAPSHOT_VALUE_BYTES {
+      return Err(FjallStoreError::SnapshotValueTooLarge {
+        size_bytes: value.len(),
+      });
+    }
+    let key = snapshot_key(session_id, source_seq);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self.snapshots.insert(&key, value).map_err(FjallStoreError::from)?;
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
+    Ok(())
+  }
+
+  pub fn read_snapshot(
+    &self,
+    session_id: &str,
+    source_seq: u64,
+    expected_prefix_hash: &str,
+  ) -> Result<Option<StoredSnapshot>, FjallStoreError> {
+    let key = snapshot_key(session_id, source_seq);
+    match self.snapshots.get(&key).map_err(FjallStoreError::from)? {
+      None => Ok(None),
+      Some(value) => {
+        let stored: StoredSnapshot = serde_json::from_slice(value.as_ref()).map_err(|error| {
+          FjallStoreError::SnapshotHashMismatch {
+            session_id: session_id.to_string(),
+            source_seq,
+            expected: expected_prefix_hash.to_string(),
+            actual: format!("corrupt: {error}"),
+          }
+        })?;
+        if stored.prefix_hash != expected_prefix_hash {
+          return Err(FjallStoreError::SnapshotHashMismatch {
+            session_id: session_id.to_string(),
+            source_seq,
+            expected: expected_prefix_hash.to_string(),
+            actual: stored.prefix_hash,
+          });
+        }
+        Ok(Some(stored))
+      }
+    }
+  }
+
   /// Return newest sessions first. The exclusive cursor encodes timestamp and
   /// session ID, so ties remain stable and the cursor needs no separate lookup.
   ///
@@ -1132,6 +1212,22 @@ fn artifact_key(session_id: &str, artifact_kind: u8, artifact_id: &str) -> Vec<u
       .copied()
       .collect::<Vec<u8>>(),
   );
+  key
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSnapshot {
+  pub source_seq: u64,
+  pub prefix_hash: String,
+  pub payload: serde_json::Value,
+  pub schema_version: String,
+  pub created_at: String,
+}
+
+#[must_use]
+fn snapshot_key(session_id: &str, source_seq: u64) -> Vec<u8> {
+  let mut key = session_key_prefix(session_id);
+  key.extend_from_slice(&source_seq.to_be_bytes());
   key
 }
 
@@ -1685,6 +1781,64 @@ mod tests {
       err,
       FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
     ));
+  }
+
+  #[test]
+  fn snapshots_round_trip_with_prefix_hash_verification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    store
+      .write_snapshot(
+        "snap-sess",
+        42,
+        "sha256:prefix",
+        serde_json::json!({ "event_count": 42 }),
+      )
+      .expect("write snapshot");
+    let stored = store
+      .read_snapshot("snap-sess", 42, "sha256:prefix")
+      .expect("read snapshot")
+      .expect("snapshot present");
+    assert_eq!(stored.source_seq, 42);
+    assert_eq!(stored.prefix_hash, "sha256:prefix");
+    assert_eq!(stored.payload["event_count"], 42);
+    assert_eq!(stored.schema_version, SNAPSHOT_SCHEMA_VERSION);
+  }
+
+  #[test]
+  fn snapshot_prefix_hash_mismatch_fails_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    store
+      .write_snapshot(
+        "mismatch-sess",
+        7,
+        "sha256:actual",
+        serde_json::json!({ "event_count": 7 }),
+      )
+      .expect("write snapshot");
+    let err = store
+      .read_snapshot("mismatch-sess", 7, "sha256:expected")
+      .expect_err("hash mismatch must fail");
+    assert!(matches!(
+      err,
+      FjallStoreError::SnapshotHashMismatch { source_seq: 7, .. }
+    ));
+  }
+
+  #[test]
+  fn corrupt_snapshot_fails_read_with_hash_mismatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let key = snapshot_key("corrupt-snap", 3);
+    store
+      .snapshots
+      .insert(&key, b"not-valid-json".to_vec())
+      .expect("inject corrupt snapshot");
+    let err = store
+      .read_snapshot("corrupt-snap", 3, "sha256:any")
+      .expect_err("corrupt snapshot must fail");
+    assert!(matches!(err, FjallStoreError::SnapshotHashMismatch { source_seq: 3, .. }));
   }
 
   #[test]
