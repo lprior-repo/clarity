@@ -630,12 +630,32 @@ impl PersonaForge {
 
         let validations: Vec<ValidationResult> = personas.iter().map(|p| Self::validate(p)).collect();
 
+        // Guard against an empty set: the `u8::try_from` divisor collapses to 0
+        // for `len == 0`, which would make `0.0 / 0.0` produce NaN stats.
+        let count = personas.len();
+        let avg_friction = if count == 0 {
+            0.0
+        } else {
+            personas
+                .iter()
+                .map(|p| p.friction_score())
+                .sum::<f64>()
+                / f64::from(u8::try_from(count).map_or(1, |v| v))
+        };
+        let avg_realism = if count == 0 {
+            0.0
+        } else {
+            validations
+                .iter()
+                .map(|v| v.realism_score)
+                .sum::<f64>()
+                / f64::from(u8::try_from(validations.len()).map_or(1, |v| v))
+        };
+
         let stats = PersonaStats {
-            total_personas: personas.len(),
-            avg_friction: personas.iter().map(|p| p.friction_score()).sum::<f64>()
-                / f64::from(u8::try_from(personas.len()).map_or(1, |v| v)),
-            avg_realism: validations.iter().map(|v| v.realism_score).sum::<f64>()
-                / f64::from(u8::try_from(validations.len()).map_or(1, |v| v)),
+            total_personas: count,
+            avg_friction,
+            avg_realism,
             severe_limitation_count: personas.iter().filter(|p| p.has_severe_limitation(0.7)).count(),
             high_authority_count: personas.iter().filter(|p| p.decision_authority > 0.7).count(),
         };
@@ -897,5 +917,176 @@ mod tests {
         let persona = Persona::new("Test".to_string()).with_decision_authority(-0.5);
 
         assert!((persona.decision_authority - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_with_limitation_negative_clamping() {
+        let persona =
+            Persona::new("Test".to_string()).with_limitation(HumanLimitation::Lazy, -0.5);
+
+        assert!((persona.get_limitation(HumanLimitation::Lazy) - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_with_tech_comfort_negative_clamping() {
+        let persona = Persona::new("Test".to_string()).with_tech_comfort(-0.5);
+
+        assert!((persona.tech_comfort - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_human_limitation_names_and_descriptions_are_distinct() {
+        let mut names: Vec<&str> = Vec::new();
+        for limitation in &HumanLimitation::all() {
+            assert!(!limitation.name().is_empty(), "name empty for {:?}", limitation);
+            assert!(
+                !limitation.description().is_empty(),
+                "description empty for {:?}",
+                limitation
+            );
+            names.push(limitation.name());
+        }
+
+        names.sort_unstable();
+        let mut deduped = names.clone();
+        deduped.dedup();
+        assert_eq!(names.len(), deduped.len(), "limitation names must be distinct");
+    }
+
+    #[test]
+    fn test_friction_score_stays_within_unit_bounds() {
+        let minimal = Persona::new("Minimal".to_string());
+        let low = Persona::new("Low".to_string())
+            .with_limitation(HumanLimitation::Lazy, 0.0)
+            .with_decision_authority(1.0)
+            .with_resources(Resources {
+                time: 1.0,
+                budget: 1.0,
+                skill: 1.0,
+                social_capital: 1.0,
+            });
+        let high = Persona::new("High".to_string())
+            .with_limitation(HumanLimitation::Lazy, 1.0)
+            .with_decision_authority(0.0)
+            .with_resources(Resources {
+                time: 0.0,
+                budget: 0.0,
+                skill: 0.0,
+                social_capital: 0.0,
+            });
+
+        for persona in [&minimal, &low, &high] {
+            let score = persona.friction_score();
+            assert!(
+                (0.0..=1.0).contains(&score),
+                "friction_score {score} outside [0.0, 1.0]"
+            );
+        }
+    }
+
+    #[test]
+    fn test_persona_new_starts_with_balanced_defaults() {
+        let persona = Persona::new("Fresh".to_string());
+
+        assert_eq!(persona.limitations.len(), HumanLimitation::all().len());
+        for (_, severity) in &persona.limitations {
+            assert!(
+                (severity - 0.5).abs() < 0.01,
+                "default limitation severity should be 0.5, got {severity}"
+            );
+        }
+        assert!((persona.tech_comfort - 0.5).abs() < 0.01);
+        assert!((persona.decision_authority - 0.5).abs() < 0.01);
+        assert!(persona.demographics.is_empty());
+        assert!(persona.goals.is_empty());
+        assert!(persona.pain_points.is_empty());
+        assert!(persona.current_behaviors.is_empty());
+    }
+
+    #[test]
+    fn test_with_limitation_updates_in_place_without_duplicating() {
+        let persona = Persona::new("Test".to_string())
+            .with_limitation(HumanLimitation::Lazy, 0.7)
+            .with_limitation(HumanLimitation::Lazy, 0.9);
+
+        assert_eq!(
+            persona.limitations.len(),
+            HumanLimitation::all().len(),
+            "re-setting a limitation must not add a duplicate entry"
+        );
+        assert!((persona.get_limitation(HumanLimitation::Lazy) - 0.9).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_create_persona_set_aggregate_stats() {
+        let high_authority = Persona::new("Executive".to_string()).with_decision_authority(0.9);
+        let severe_limitations = Persona::new("Struggling".to_string())
+            .with_limitation(HumanLimitation::Lazy, 0.8)
+            .with_limitation(HumanLimitation::Impatient, 0.9);
+
+        let output = PersonaForge::create_persona_set(vec![high_authority, severe_limitations])
+            .expect("valid persona set should succeed");
+
+        assert_eq!(output.stats.total_personas, 2);
+        assert_eq!(output.stats.high_authority_count, 1);
+        assert_eq!(output.stats.severe_limitation_count, 1);
+    }
+
+    #[test]
+    fn test_create_persona_set_empty_produces_finite_stats() {
+        let output = PersonaForge::create_persona_set(vec![]).expect("empty set should be Ok");
+
+        assert_eq!(output.stats.total_personas, 0);
+        assert!(
+            !output.stats.avg_friction.is_nan(),
+            "avg_friction must not be NaN for an empty set"
+        );
+        assert!(
+            !output.stats.avg_realism.is_nan(),
+            "avg_realism must not be NaN for an empty set"
+        );
+        assert!(output.stats.avg_friction.abs() < 0.01);
+        assert!(output.stats.avg_realism.abs() < 0.01);
+        assert_eq!(output.stats.severe_limitation_count, 0);
+        assert_eq!(output.stats.high_authority_count, 0);
+    }
+
+    #[test]
+    fn test_design_recommendations_empty_when_no_severe_limitations() {
+        let persona = Persona::new("Balanced".to_string())
+            .with_limitation(HumanLimitation::Lazy, 0.3)
+            .with_limitation(HumanLimitation::Distracted, 0.2)
+            .with_limitation(HumanLimitation::RiskAverse, 0.1)
+            .with_limitation(HumanLimitation::Impatient, 0.4)
+            .with_limitation(HumanLimitation::Forgetful, 0.3);
+
+        let recommendations = PersonaForge::generate_design_recommendations(&persona);
+
+        assert!(
+            recommendations.is_empty(),
+            "no recommendations expected when all limitations <= 0.5 and resources are default; got {recommendations:?}"
+        );
+    }
+
+    #[test]
+    fn test_design_recommendations_surface_resource_constraints() {
+        let persona = Persona::new("TimePoor".to_string())
+            .with_limitation(HumanLimitation::Lazy, 0.1)
+            .with_resources(Resources {
+                time: 0.1,
+                budget: 0.2,
+                ..Resources::default()
+            });
+
+        let recommendations = PersonaForge::generate_design_recommendations(&persona);
+
+        assert!(
+            recommendations.iter().any(|r| r.contains("limited time")),
+            "expected a limited-time recommendation, got {recommendations:?}"
+        );
+        assert!(
+            recommendations.iter().any(|r| r.contains("limited budget")),
+            "expected a limited-budget recommendation, got {recommendations:?}"
+        );
     }
 }

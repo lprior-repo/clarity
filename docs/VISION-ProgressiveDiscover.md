@@ -236,16 +236,26 @@ clarity-web/src/kirk/
 
 ### Server Functions
 
+The Progressive Discover flow is served by these functions in
+`clarity-web/src/server.rs`:
+
 ```
 clarity-web/src/server.rs
-├── extract_fields_progressive   # Extract all 5 fields at once
-├── validate_antithesis           # Check null hypothesis quality
-├── validate_straw_man_traps      # Check for persona traps
-├── validate_vorp                 # Check VORP specificity
-├── validate_hole_punching        # Check scenario completeness
-├── compile_to_kirk              # Generate KIRK JSON from transcript
-└── generate_beads_from_kirk     # Atomize into beads, validate CUE
+├── extract_fields_server            # Extract all 5 fields at once
+├── suggest_field_server             # Suggest a value for a single field
+├── calculate_quality_server         # Score the quality of collected answers
+├── validate_antithesis              # Check null hypothesis quality
+├── validate_straw_man_traps_server  # Check for persona straw-man traps
+├── validate_vorp                    # Check VORP specificity
+├── validate_hole_punching_server    # Check scenario completeness
+├── validate_hole_punching_v2        # Validate hole-punching results (v2)
+├── extract_ears                     # Extract EARS requirements from transcript
+└── compile_to_kirk                  # Generate KIRK JSON from transcript
 ```
+
+Bead atomization is not a server function: `generate_beads_from_session` lives
+in `clarity-web/src/intent/beads/templates.rs` and turns the locked session
+into `BeadTemplate`s.
 
 ---
 
@@ -539,7 +549,6 @@ None planned - using existing infrastructure.
 
 ## References
 
-- PRD: /home/lewis/src/clarity/docs/PRD-ProgressiveDiscover.md
 - Existing code: clarity-web/src/kirk/
 - Server functions: clarity-web/src/server.rs
 - Providers: clarity-web/src/providers/
