@@ -12,6 +12,8 @@ use tempfile::TempDir;
 use tokio::{process::Command, time::timeout};
 
 const PRIVATE: &str = "Private local example";
+const FRICTION: &str =
+  "Users are lazy and abandon the CLI after 2 failed runs because there is no clear error message.";
 const REVIEWER: &str = "/reviewers/wardley";
 
 fn at<'a>(data: &'a Value, pointer: &str) -> Result<&'a Value> {
@@ -62,16 +64,15 @@ impl Interview {
     let bundle = root.path().join("saved plan");
     let source = root.path().join("review.json");
     let mut answers = tempfile::tempfile()?;
-    for index in 0..14 {
-      // Q5 (index 4) must model human friction so the straw-man gate passes:
-      // the friction keyword plus "because" drives calculate_specificity above
-      // MIN_REALISM_SEVERITY, and Impatient contradicts the StoicMonk trap.
-      let text = if index == 4 {
-        "impatient teams abandon half-built workflows because the payoff is too far away and friction compounds quickly"
-      } else {
-        PRIVATE
-      };
-      writeln!(answers, "{text}")?;
+    // Q5 (index 4) must model human friction so the straw-man gate passes:
+    // the friction keyword plus "because" drives calculate_specificity above
+    // MIN_REALISM_SEVERITY.
+    for _ in 0..4 {
+      writeln!(answers, "{PRIVATE}")?;
+    }
+    writeln!(answers, "{FRICTION}")?;
+    for _ in 0..9 {
+      writeln!(answers, "{PRIVATE}")?;
     }
     writeln!(answers, "The CLI shall preserve local drafts.")?;
     writeln!(answers, "When resumed, the CLI shall show progress.")?;
