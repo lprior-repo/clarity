@@ -678,7 +678,8 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
         json!({
           "kind":"session", "command":CMD, "source_state":"New",
           "destination_state":"Interviewing", "profile":original.payload.get("profile"),
-          "revision_of":id, "source_seq":expected_seq, "changed_question":question
+          "revision_of":id, "source_seq":expected_seq,
+          "changed_question":question.to_string()
         })
       } else {
         let answer = if position == question {
@@ -1377,8 +1378,10 @@ fn reducer_gate(
         call.cmd,
         current.as_str(),
       );
-      ev.payload =
-        serde_json::to_value(risks).unwrap_or_else(|_| json!({ "antithesis_points": [] }));
+      // §19A.1: the payload must be a JSON object — nest the risk array under
+      // `antithesis_points` rather than serializing the bare array, which the
+      // store's events.cue validation rejects.
+      ev.payload = json!({ "antithesis_points": risks });
       store
         .append_event_sync_all(&ev)
         .map_err(|e| super::write_failure(call.cmd, call.id, &e))?;
