@@ -2013,7 +2013,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
 
 /// Derive the current session state from the committed prefix via the reducer's
 /// canonical event-type derivation (§8A.0 reducer-first).
-pub(super) fn reducer_current_state(
+pub fn reducer_current_state(
   events: &[EventEnvelope],
 ) -> clarity_web::reducer::SessionState {
   state_bearing_head(events)

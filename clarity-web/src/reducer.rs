@@ -355,9 +355,11 @@ pub struct GateResult {
   pub evidence_event_ids: Vec<String>,
 }
 
-/// §14A.4 typed reviewer failure outcomes. The review checker classifies each
-/// report into one of these; the reducer commits the classification verbatim
-/// onto `ReviewerFailed` so the exhaustion path is attributable.
+/// §14A.4 typed reviewer failure outcomes.
+///
+/// The review checker classifies each report into one of these; the reducer
+/// commits the classification verbatim onto `ReviewerFailed` so the exhaustion
+/// path is attributable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewerFailureOutcome {
   /// Recoverable findings with reviewer-required repair questions.
@@ -721,6 +723,15 @@ fn next_base_seq(prefix: &[EventEnvelope]) -> u64 {
   prefix.last().map_or(1, |e| e.seq + 1)
 }
 
+/// §8A.2: the committed suffix after the most recent `UserAnswerRecorded`, or
+/// the whole prefix when no answer is committed yet.
+fn suffix_after_last_answer(prefix: &[EventEnvelope]) -> &[EventEnvelope] {
+  prefix
+    .iter()
+    .rposition(|e| e.event_type == "UserAnswerRecorded")
+    .map_or(prefix, |last| &prefix[last + 1..])
+}
+
 /// §8A.2 monotonic derived head.
 ///
 /// Fold `after_event` results over the state-bearing events of a committed log.
@@ -763,10 +774,11 @@ pub fn normal_answer_count(prefix: &[EventEnvelope]) -> u32 {
   u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-/// §8A.0 single-source state derivation: fold the canonical event-type
-/// derivation over the state-bearing events of a committed log with the
-/// monotonic head rule. Shells use this instead of bespoke counters so every
-/// view agrees on the session state.
+/// §8A.0 single-source state derivation.
+///
+/// Fold the canonical event-type derivation over the state-bearing events of a
+/// committed log with the monotonic head rule. Shells use this instead of
+/// bespoke counters so every view agrees on the session state.
 #[must_use]
 pub fn derive_session_state(prefix: &[EventEnvelope]) -> SessionState {
   monotonic_state(
@@ -890,13 +902,26 @@ fn cmd_resume(
   // same logical effect id, retrying within the attempt budget.
   let mut d = ReducerDecision::accept(current, LockAction::Acquire);
   let mut seq = next_base_seq(prefix);
+  append_orphaned_ai_effect_recovery(&mut d, ctx, current, prefix, &mut seq);
+  d
+}
+
+/// §20A: for every committed `AiCallRequested` with no following terminal AI
+/// event, append an `AiEffectAmbiguous` recovery event and, while the attempt
+/// budget allows, a retry `AiCallRequested` under the same logical effect id.
+fn append_orphaned_ai_effect_recovery(
+  d: &mut ReducerDecision,
+  ctx: &BuildCtx,
+  current: SessionState,
+  prefix: &[EventEnvelope],
+  seq: &mut u64,
+) {
   for request in prefix.iter().filter(|e| e.event_type == "AiCallRequested") {
     let effect_id = request
       .payload
       .get("effect_id")
       .and_then(Value::as_str)
-      .map(str::to_string)
-      .unwrap_or_else(|| request.event_id.clone());
+      .map_or_else(|| request.event_id.clone(), str::to_string);
     let resolved = prefix.iter().any(|e| {
       AI_TERMINAL_EVENTS.contains(&e.event_type.as_str())
         && e.seq > request.seq
@@ -909,19 +934,22 @@ fn cmd_resume(
     if resolved {
       continue;
     }
-    let attempts = prefix
-      .iter()
-      .filter(|e| e.event_type == "AiCallRequested")
-      .filter(|e| {
-        e.payload
-          .get("effect_id")
-          .and_then(Value::as_str)
-          .is_some_and(|id| id == effect_id)
-      })
-      .count() as u32;
+    let attempts = u32::try_from(
+      prefix
+        .iter()
+        .filter(|e| e.event_type == "AiCallRequested")
+        .filter(|e| {
+          e.payload
+            .get("effect_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == effect_id)
+        })
+        .count(),
+    )
+    .unwrap_or(u32::MAX);
     d.pre_effect_events.push(build_event(
       ctx,
-      seq,
+      *seq,
       "AiEffectAmbiguous",
       current,
       json!({
@@ -932,7 +960,7 @@ fn cmd_resume(
         "validation_result": "fail",
       }),
     ));
-    seq += 1;
+    *seq += 1;
     if attempts < MAX_AI_EFFECT_ATTEMPTS {
       let operation = request
         .payload
@@ -948,7 +976,7 @@ fn cmd_resume(
       // §20A: retry under the same logical effect_id with the next attempt.
       d.pre_effect_events.push(build_event(
         ctx,
-        seq,
+        *seq,
         "AiCallRequested",
         current,
         json!({
@@ -966,10 +994,9 @@ fn cmd_resume(
           "timeout_ms": 30_000,
         }),
       ));
-      seq += 1;
+      *seq += 1;
     }
   }
-  d
 }
 
 fn cmd_answer(
@@ -1136,92 +1163,7 @@ fn cmd_done(
   // carrying its id so the failure is attributable and readiness cannot pass.
   let failed = input.failed_gates();
   if !failed.is_empty() {
-    for gid in &failed {
-      d.post_effect_events.push(build_event(
-        ctx,
-        seq,
-        "GateFailed",
-        current,
-        json!({ "gate_id": gid }),
-      ));
-      seq += 1;
-      // §297: a failing gate drives its owning reviewer below the §14A.3 floor;
-      // record the reviewer failure explicitly so it blocks SpecComplete and is
-      // attributable, rather than silently self-certifying a pass.
-      if let Some((reviewer, _)) = REVIEWER_GATE.iter().find(|(_, g)| g == gid) {
-        // §14A.4: commit the typed failure outcome from the validated input;
-        // without one, derive it from the repair budget (charged on questions
-        // asked, §14A.4).
-        let committed = input.reviewer_outcomes.iter().find(|o| o.gate_id == *gid);
-        let failure_outcome =
-          committed
-            .map(|o| o.outcome)
-            .unwrap_or(if input.repair_budget_remaining == 0 {
-              ReviewerFailureOutcome::Unrecoverable
-            } else {
-              ReviewerFailureOutcome::RecoverableQuestions
-            });
-        let evidence_event_ids = committed
-          .map(|o| o.evidence_event_ids.clone())
-          .unwrap_or_default();
-        d.post_effect_events.push(build_event(
-          ctx,
-          seq,
-          "ReviewerFailed",
-          current,
-          json!({
-            "reviewer": reviewer,
-            "confidence": REVIEWER_CONF_FAIL,
-            "gate_id": gid,
-            "failure_outcome": failure_outcome.as_str(),
-            "evidence_event_ids": evidence_event_ids
-          }),
-        ));
-        seq += 1;
-      }
-    }
-    // §8A.3/§14A.4: an unrecoverable blocking finding ends the session revision;
-    // otherwise route by the repair budget.
-    let unrecoverable = input
-      .reviewer_outcomes
-      .iter()
-      .any(|o| o.outcome == ReviewerFailureOutcome::Unrecoverable);
-    if unrecoverable || input.repair_budget_remaining == 0 {
-      // §9: budget exhausted or unrecoverable finding, exhausted for this revision.
-      d.result_state = SessionState::InterviewExhausted;
-      d.post_effect_events.push(build_event(
-        ctx,
-        seq,
-        "InterviewExhausted",
-        SessionState::InterviewExhausted,
-        interview_exhausted_payload(input, prefix, &failed),
-      ));
-    } else {
-      // §8A.3: recoverable failure routes to repair questioning with the failed
-      // gate ids as the repair target and the committed repair questions (§14A.4).
-      d.result_state = SessionState::RepairQuestioning;
-      let repair_questions: Vec<String> = input
-        .reviewer_outcomes
-        .iter()
-        .filter(|o| o.outcome == ReviewerFailureOutcome::RecoverableQuestions)
-        .flat_map(|o| o.repair_questions.clone())
-        .collect();
-      let repair_questions = if repair_questions.is_empty() {
-        failed
-          .iter()
-          .map(|g| format!("Repair the failing gate: {g}"))
-          .collect()
-      } else {
-        repair_questions
-      };
-      d.post_effect_events.push(build_event(
-        ctx,
-        seq,
-        "RepairQuestionsRequested",
-        SessionState::RepairQuestioning,
-        json!({ "failed_gates": failed, "repair_questions": repair_questions }),
-      ));
-    }
+    route_failed_gates(&mut d, ctx, current, input, prefix, &failed, &mut seq);
     return d;
   }
 
@@ -1260,6 +1202,110 @@ fn cmd_done(
     d.result_state = SessionState::Reviewing;
   }
   d
+}
+
+/// §26.2–7 / §14A.4: route a failed-gate completion. Emit one `GateFailed` per
+/// failing gate, record its owning reviewer's typed failure outcome, then end
+/// the revision (exhausted) or route to repair questioning by repair budget.
+// The failed-gate routing needs the decision, build context, state, validated
+// input, committed prefix, failing ids, and the mutable seq; the param count
+// exceeds the pedantic threshold by two.
+#[allow(clippy::too_many_arguments)]
+fn route_failed_gates(
+  d: &mut ReducerDecision,
+  ctx: &BuildCtx,
+  current: SessionState,
+  input: &ValidatedInput,
+  prefix: &[EventEnvelope],
+  failed: &[&str],
+  seq: &mut u64,
+) {
+  for gid in failed {
+    d.post_effect_events.push(build_event(
+      ctx,
+      *seq,
+      "GateFailed",
+      current,
+      json!({ "gate_id": gid }),
+    ));
+    *seq += 1;
+    // §297: a failing gate drives its owning reviewer below the §14A.3 floor;
+    // record the reviewer failure explicitly so it blocks SpecComplete and is
+    // attributable, rather than silently self-certifying a pass.
+    if let Some((reviewer, _)) = REVIEWER_GATE.iter().find(|(_, g)| g == gid) {
+      // §14A.4: commit the typed failure outcome from the validated input;
+      // without one, derive it from the repair budget (charged on questions
+      // asked, §14A.4).
+      let committed = input.reviewer_outcomes.iter().find(|o| o.gate_id == *gid);
+      let failure_outcome = committed.map_or(
+        if input.repair_budget_remaining == 0 {
+          ReviewerFailureOutcome::Unrecoverable
+        } else {
+          ReviewerFailureOutcome::RecoverableQuestions
+        },
+        |o| o.outcome,
+      );
+      let evidence_event_ids = committed
+        .map(|o| o.evidence_event_ids.clone())
+        .unwrap_or_default();
+      d.post_effect_events.push(build_event(
+        ctx,
+        *seq,
+        "ReviewerFailed",
+        current,
+        json!({
+          "reviewer": reviewer,
+          "confidence": REVIEWER_CONF_FAIL,
+          "gate_id": gid,
+          "failure_outcome": failure_outcome.as_str(),
+          "evidence_event_ids": evidence_event_ids
+        }),
+      ));
+      *seq += 1;
+    }
+  }
+  // §8A.3/§14A.4: an unrecoverable blocking finding ends the session revision;
+  // otherwise route by the repair budget.
+  let unrecoverable = input
+    .reviewer_outcomes
+    .iter()
+    .any(|o| o.outcome == ReviewerFailureOutcome::Unrecoverable);
+  if unrecoverable || input.repair_budget_remaining == 0 {
+    // §9: budget exhausted or unrecoverable finding, exhausted for this revision.
+    d.result_state = SessionState::InterviewExhausted;
+    d.post_effect_events.push(build_event(
+      ctx,
+      *seq,
+      "InterviewExhausted",
+      SessionState::InterviewExhausted,
+      interview_exhausted_payload(input, prefix, failed),
+    ));
+  } else {
+    // §8A.3: recoverable failure routes to repair questioning with the failed
+    // gate ids as the repair target and the committed repair questions (§14A.4).
+    d.result_state = SessionState::RepairQuestioning;
+    let repair_questions: Vec<String> = input
+      .reviewer_outcomes
+      .iter()
+      .filter(|o| o.outcome == ReviewerFailureOutcome::RecoverableQuestions)
+      .flat_map(|o| o.repair_questions.clone())
+      .collect();
+    let repair_questions = if repair_questions.is_empty() {
+      failed
+        .iter()
+        .map(|g| format!("Repair the failing gate: {g}"))
+        .collect()
+    } else {
+      repair_questions
+    };
+    d.post_effect_events.push(build_event(
+      ctx,
+      *seq,
+      "RepairQuestionsRequested",
+      SessionState::RepairQuestioning,
+      json!({ "failed_gates": failed, "repair_questions": repair_questions }),
+    ));
+  }
 }
 
 /// Emit six named reviewer passes (each with §14A.3 confidence), one
@@ -1379,12 +1425,10 @@ fn gate_evidence_families(gid: &str) -> &'static [&'static str] {
   // types are accepted alongside so a citation from a dedicated proving event
   // (e.g. `KirkCompiled`, `PmeVorpScored`) is also valid.
   match gid {
-    "required-fields" => &["UserAnswerRecorded"],
+    "required-fields" | "antithesis" | "ears" => &["UserAnswerRecorded"],
     "vorp" => &["UserAnswerRecorded", "PmeVorpScored"],
     "straw-man" => &["UserAnswerRecorded", "ArtifactCompileRequested"],
-    "antithesis" => &["UserAnswerRecorded"],
     "hole-punching" => &["UserAnswerRecorded", "PmeFailureCategoriesMapped"],
-    "ears" => &["UserAnswerRecorded"],
     "kirk16" => &["UserAnswerRecorded", "KirkCompiled"],
     "pme" => &[
       "UserAnswerRecorded",
@@ -1449,13 +1493,7 @@ fn cmd_gates(
   // though compile artifacts sit behind the gate block.
   let gate_count = input.gates.len();
   if gate_count > 0 {
-    let suffix = match prefix
-      .iter()
-      .rposition(|e| e.event_type == "UserAnswerRecorded")
-    {
-      Some(last) => &prefix[last + 1..],
-      None => prefix,
-    };
+    let suffix = suffix_after_last_answer(prefix);
     // Scan the suffix for any consecutive run of gate events that matches the
     // requested gate sequence. A prior `gates run` may sit behind a
     // NormalQuestioningFrozen marker or compile artifacts, so the matching run
@@ -1534,13 +1572,7 @@ fn cmd_spec_compile(
   // `ArtifactCompileRequested`; a prior compile may sit behind gate events, so
   // the marker need not be at the suffix head. When present with no answer
   // after it, the compile is a no-op so review replays stay byte-stable.
-  let compile_suffix = match prefix
-    .iter()
-    .rposition(|e| e.event_type == "UserAnswerRecorded")
-  {
-    Some(last) => &prefix[last + 1..],
-    None => prefix,
-  };
+  let compile_suffix = suffix_after_last_answer(prefix);
   let compile_already = compile_suffix
     .iter()
     .any(|e| e.event_type == "ArtifactCompileRequested");
@@ -1623,13 +1655,7 @@ fn cmd_beads_generate(
   // must not re-append the bead block. When the suffix after the most recent
   // answer already carries a bead generation marker, the command is a no-op so
   // review replays stay byte-stable.
-  let bead_suffix = match prefix
-    .iter()
-    .rposition(|e| e.event_type == "UserAnswerRecorded")
-  {
-    Some(last) => &prefix[last + 1..],
-    None => prefix,
-  };
+  let bead_suffix = suffix_after_last_answer(prefix);
   if bead_suffix
     .iter()
     .any(|e| e.event_type == "BeadGenerationRequested")
