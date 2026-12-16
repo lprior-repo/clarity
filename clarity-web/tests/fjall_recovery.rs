@@ -156,7 +156,7 @@ fn reject_mislabeled_answer_before_replay() -> TestResult {
   let root = tempfile::tempdir()?;
   let db = FjallEventStore::open(root.path())?;
   let mut misplaced = event(2, "second");
-  misplaced.event_type = "AnswerRecorded".into();
+  misplaced.event_type = "UserAnswerRecorded".into();
   misplaced.payload = json!({"answer":"A user", "section":"Target Persona"});
   db.append_batch_sync_all(&[event(1, "first"), misplaced])?;
   drop(db);

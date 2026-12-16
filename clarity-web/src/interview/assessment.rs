@@ -113,7 +113,7 @@ impl Assessment {
     let answer = |n: usize| {
       events
         .get(n)
-        .filter(|e| e.event_type == "AnswerRecorded")
+        .filter(|e| e.event_type == "UserAnswerRecorded")
         .and_then(|e| e.payload.get("answer"))
         .and_then(serde_json::Value::as_str)
     };

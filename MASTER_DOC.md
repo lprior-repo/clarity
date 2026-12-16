@@ -364,7 +364,7 @@ The commands below are the current `clarity` CLI surface. Sections 6A, 8, and 8A
 
 `clarity interview start --profile <profile>` starts a new session and appends `InterviewStarted`.
 
-`clarity interview answer <session_id> --expected-seq <seq>` reads one answer line from stdin and appends `AnswerRecorded`. A missing `--expected-seq` fails with `ExpectedSequenceRequired` (exit 2); a session head past `seq` fails with `StaleQuestion` (exit 3).
+`clarity interview answer <session_id> --expected-seq <seq>` reads one answer line from stdin and appends `UserAnswerRecorded`. A missing `--expected-seq` fails with `ExpectedSequenceRequired` (exit 2); a session head past `seq` fails with `StaleQuestion` (exit 3).
 
 `clarity interview revise <session_id> --question <index> --expected-seq <seq>` reads one replacement answer from stdin and creates a new session replaying the answered prefix with that answer replaced; `revision_of` records the source session, which remains replayable.
 

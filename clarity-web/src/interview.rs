@@ -124,7 +124,7 @@ pub fn load(
       continue;
     }
     match event.event_type.as_str() {
-      "AnswerRecorded"
+      "UserAnswerRecorded"
         if index
           .checked_sub(1)
           .and_then(|n| QUESTIONS.get(n))
@@ -175,7 +175,7 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   let state = state_after_event(&head.event_type);
   let count = events
     .iter()
-    .filter(|e| e.event_type == "AnswerRecorded")
+    .filter(|e| e.event_type == "UserAnswerRecorded")
     .count();
   let profile = events.first().and_then(|e| e.payload.get("profile"));
   let question = QUESTIONS
@@ -286,7 +286,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
   let mut event = session_event(
     id,
     next_seq(&events)?,
-    "AnswerRecorded",
+    "UserAnswerRecorded",
     CMD,
     "Interviewing",
   );
@@ -497,7 +497,7 @@ struct DraftGate<'a> {
 fn draft_gates(events: &[EventEnvelope]) -> Vec<DraftGate<'_>> {
   let answers: Vec<_> = events
     .iter()
-    .filter(|e| e.event_type == "AnswerRecorded")
+    .filter(|e| e.event_type == "UserAnswerRecorded")
     .collect();
   let answer = |i: usize| {
     answers

@@ -291,7 +291,7 @@ mod tests {
       event_type: if seq == 0 {
         "InterviewStarted".to_string()
       } else {
-        "AnswerRecorded".to_string()
+        "UserAnswerRecorded".to_string()
       },
       payload,
       created_at: "2026-12-15T00:00:00Z".to_string(),
