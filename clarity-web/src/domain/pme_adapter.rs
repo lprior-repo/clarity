@@ -616,6 +616,7 @@ fn parse_outcome(raw: &str) -> InterviewOutcome {
     "declined" => InterviewOutcome::Declined,
     "no_response" => InterviewOutcome::NoResponse,
     "rescheduled" => InterviewOutcome::Rescheduled,
+    // "completed" and any unknown outcome default to Completed.
     _ => InterviewOutcome::Completed,
   }
 }

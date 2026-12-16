@@ -100,7 +100,7 @@ impl StrawManTrap {
   pub const fn contradicted_by(self) -> &'static [HumanLimitation] {
     match self {
       // A risk-averse user protects their own interests and resists change;
-      // they neither act against them nor love everything.
+      // they neither act against them nor love everything without discernment.
       Self::IrrationalActor | Self::ManicPixieDreamUser => &[HumanLimitation::RiskAverse],
       // Lazy, distracted, and impatient users abandon friction; they are not
       // stoic monks.
@@ -116,7 +116,7 @@ impl StrawManTrap {
 }
 
 /// Validate a persona's modeled human limitations against the straw man
-/// traps (§12 HumanLimitation↔StrawManTrap composition).
+/// traps (§12 `HumanLimitation`↔`StrawManTrap` composition).
 ///
 /// A persona that models no friction at all, or whose limitations average
 /// below [`MIN_REALISM_SEVERITY`], falls into the [`StrawManTrap::StoicMonk`]
@@ -131,6 +131,7 @@ pub fn validate_limitations(limitations: &[(HumanLimitation, f64)]) -> StrawManV
     .iter()
     .map(|(_, severity)| severity.clamp(0.0, 1.0))
     .sum();
+  // Slice lengths are far below 2^53, so the cast is exact in practice.
   #[allow(clippy::cast_precision_loss)]
   let average = total / limitations.len() as f64;
   if average < MIN_REALISM_SEVERITY {
