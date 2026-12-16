@@ -330,3 +330,8 @@ advancement to `proof-writer`:
 `STATUS: REJECTED`
 
 *End of review.*
+---
+
+## Resolution addendum — 2026-12-16
+
+**Verdict: RESOLVED.** All 13 findings dispositioned in `proofs/scenario-plan-findings.jsonl` (review_state=resolved). The `must_use` lint at scenario.rs:195 was fixed (line shifted to :196). Obligations carry full `proof-obligation/v1` schema with `contract_ref`.

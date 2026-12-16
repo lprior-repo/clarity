@@ -300,3 +300,13 @@ Five non-blocking debt items (F3, F4, F5, F10) and three observations (F6, F7, F
 ---
 
 STATUS: REJECTED
+
+---
+
+## Resolution addendum — 2026-12-16
+
+**Verdict: RESOLVED.** Both blockers fixed:
+- **F1 (rust-contract missing):** `clarity-web/src/intent/types/behavior_contract.md` exists; 14 INFERRED clauses ratified.
+- **F2 (schema missing fields ×8 ×21 rows):** all 21 `behavior-obligations.planned.jsonl` rows carry the full `proof-obligation/v1` schema (0 rows missing `schema_version`/`contract_ref`/`contract_clause`).
+
+F3/F4/F5/F10 accepted as owner-approved-debt; F6/F7/F8 owner-approved-no-action; F9 fixed_with_evidence (`behavior-verifier-lane-review.jsonl` exists; `behavior-trusted-base.jsonl` has TB-BH-1..3). Findings: `proofs/behavior-plan-findings.jsonl` (5 rows).

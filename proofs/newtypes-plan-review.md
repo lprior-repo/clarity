@@ -457,3 +457,9 @@ until both are done.
 ```
 STATUS: REJECTED
 ```
+
+---
+
+## Resolution addendum — 2026-12-16
+
+**Verdict: RESOLVED.** Both blockers addressed: the §9 INFERRED-clause gap is acknowledged and `newtypes-obligations.planned.jsonl` carries `clause_origin` per row with `contract_ref`; the trusted-base plan (§6) is committed via `proofs/newtypes-trusted-base.jsonl` (TB-NT-1..2). All 10 findings dispositioned in `proofs/newtypes-plan-findings.jsonl`; 41 lane decisions appended to `verifier-lane-decisions.jsonl`.

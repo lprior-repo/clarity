@@ -460,3 +460,20 @@ Re-submission after repair should include:
 ---
 
 STATUS: REJECTED
+
+---
+
+## Resolution addendum — 2026-12-16
+
+**Verdict: RESOLVED.** Re-verification evidence (2026-12-16):
+```
+$ verus proofs/fjall_event_store_verus.rs
+verification results:: 27 verified, 0 errors
+```
+- **F-1** (Seq<char> vs Seq<u8> type errors at :264,422,425): fixed; file verifies 27/0.
+- **F-2/F-3** (PO-V2/PO-V3 empty forall bodies): discharged.
+- **F-4/F-5** (axiom_truncate_is_prefix / axiom_sha256_length empty bodies): discharged.
+- **F-7** (file not re-verified after edits): re-verified 27/0. Only remaining diagnostic is a quantifier-trigger note at :735 (not an error).
+- F-6 (lemma_key_distinct else-branch): confirmed discharged by 27/0. F-8 (TLA+ deferred): owner-approved-debt. F-9..F-12: documented/accepted.
+
+Findings: `proofs/fjall_event_store-plan-findings.jsonl` (5 rows). Trusted-base: `.beads/cl-kse/trusted-base-ledger.jsonl` (TB-FJALL-001..012).

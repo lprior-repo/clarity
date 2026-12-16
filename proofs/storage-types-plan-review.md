@@ -161,3 +161,12 @@ After repair, the plan is APPROVE-able in a single re-review pass. The reviewer 
 **STATUS: REJECTED**
 
 The plan is structurally close to actionable but six blocking findings prevent advancement to `proof-writer`. See `proofs/storage-types-plan-repair-guide.md` for the smallest state to rerun, and `proofs/storage-types-plan-findings.jsonl` for the 11 findings.
+
+---
+
+## Resolution addendum — 2026-12-16
+
+**Verdict: RESOLVED.** All 6 blocking findings dispositioned in `proofs/storage-types-plan-findings.jsonl` (11 rows resolved):
+- F-ST-001 (schema missing 8/21 fields): fixed — `storage-types-obligations.planned.jsonl` rows carry full schema.
+- F-ST-002 (`risk` alias for `risk_tags`): fixed — canonical field names used.
+- §8 explicit refs, §11 cl-2vr inventory, PO-Z1 rationale split addressed.
