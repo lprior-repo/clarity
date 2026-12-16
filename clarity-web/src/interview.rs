@@ -1177,12 +1177,23 @@ fn compile_reducer_gate(
   // terminal chain. `spec compile` from SpecComplete is the idempotent re-compile
   // path.
   let current = reducer_current_state(all);
+  // §9 repair budget: derive the remaining budget from the committed log instead of
+  // hardcoding 30. Each prior `RepairQuestionsRequested` round consumes one unit;
+  // once the budget is depleted the reducer transitions to the terminal
+  // `InterviewExhausted` state (§6A.2 exit 12) instead of looping forever.
+  // Count on the FULL committed log: `without_compile_artifacts` strips everything
+  // outside interview-core, which would hide the repair rounds.
+  let repair_rounds = all
+    .iter()
+    .filter(|e| e.event_type == "RepairQuestionsRequested")
+    .count();
+  let repair_budget_remaining = 30u32.saturating_sub(repair_rounds as u32);
   let input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
     artifacts_validated: artifacts.validated,
     kirk_section_count: artifacts.kirk_sections,
     gates: gate_results,
-    repair_budget_remaining: 30,
+    repair_budget_remaining,
     ..clarity_web::reducer::ValidatedInput::default()
   };
   // From `Interviewing` the reducer's `/done` transition freezes normal
