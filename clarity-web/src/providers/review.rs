@@ -143,8 +143,10 @@ mod tests {
       event_prefix_hash: PREFIX_HASH,
       eligible_event_ids: &ids,
     };
-    OpenCodeProvider::prepare_review(&scope, "artifact body", rubric)
-      .expect("clean review prepares")
+    match OpenCodeProvider::prepare_review(&scope, "artifact body", rubric) {
+      Ok(prepared) => prepared,
+      Err(e) => panic!("clean review prepares: {e:?}"),
+    }
   }
 
   /// §14A.1: the pinned prefix opens every reviewer prompt, and the reviewed

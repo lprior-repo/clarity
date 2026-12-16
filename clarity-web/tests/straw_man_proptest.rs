@@ -370,7 +370,7 @@ proptest! {
 // ============================================================
 
 /// Boundary lists: empty, each single variant, all four, duplicates.
-/// Pins passed/is_valid/trap_count/has_trap at the boundaries of list shape.
+/// Pins `passed/is_valid/trap_count/has_trap` at the boundaries of list shape.
 #[test]
 fn prop_boundary_trap_lists() {
   let cases: Vec<(Vec<StrawManTrap>, bool)> = vec![
@@ -400,9 +400,7 @@ fn prop_boundary_trap_lists() {
       assert_eq!(
         v.has_trap(*trap),
         traps.contains(trap),
-        "has_trap mismatch for {:?} in list {:?}",
-        trap,
-        traps
+        "has_trap mismatch for {trap:?} in list {traps:?}"
       );
     }
   }
@@ -413,7 +411,7 @@ fn prop_boundary_trap_lists() {
 fn prop_empty_list_boundary() {
   let v = StrawManValidation::new(Vec::new());
   for trap in StrawManTrap::all() {
-    assert!(!v.has_trap(*trap), "empty list must not report {:?}", trap);
+    assert!(!v.has_trap(*trap), "empty list must not report {trap:?}");
   }
   assert_eq!(v.trap_count(), 0);
   assert!(v.passed);

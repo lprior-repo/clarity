@@ -383,9 +383,9 @@ fn proptest_is_addressed_equivalence() {
 // §11 Explicit boundary cases — PO-SC-P-09
 // =============================================================================
 
-/// address() boundary: whitespace-only explanations normalize to None;
+/// `address()` boundary: whitespace-only explanations normalize to None;
 /// non-whitespace explanations are stored verbatim and counted as addressed.
-/// Pins the normalize_explanation trim gate AND the is_addressed predicate.
+/// Pins the `normalize_explanation` trim gate AND the `is_addressed` predicate.
 #[test]
 fn proptest_address_whitespace_boundary() {
   // Whitespace-only explanations -> None after normalize_explanation.
@@ -393,8 +393,7 @@ fn proptest_address_whitespace_boundary() {
     let r = HolePunchingResults::new().address(HoleType::DiscoveryHole, expl.to_string());
     assert!(
       r.discovery_hole.is_none(),
-      "whitespace-only {:?} must normalize to None",
-      expl
+      "whitespace-only {expl:?} must normalize to None"
     );
     assert!(!r.is_addressed(HoleType::DiscoveryHole));
     assert_eq!(r.addressed_count(), 0);
@@ -415,8 +414,8 @@ fn proptest_address_whitespace_boundary() {
   }
 }
 
-/// ScenarioField::is_complete boundary matrix: bullets and holes gate independently.
-/// Pins is_bullets_complete (trim-based), hole completion, and their conjunction.
+/// `ScenarioField::is_complete` boundary matrix: bullets and holes gate independently.
+/// Pins `is_bullets_complete` (trim-based), hole completion, and their conjunction.
 #[test]
 fn proptest_scenario_field_complete_boundary_matrix() {
   let full_holes = HolePunchingResults::new()
@@ -436,46 +435,46 @@ fn proptest_scenario_field_complete_boundary_matrix() {
     };
 
   // All complete -> is_complete.
-  let a = sf("t", "v", "f", full_holes.clone());
-  assert!(a.is_bullets_complete());
-  assert!(a.hole_punching.is_complete());
-  assert!(a.is_complete());
+  let all_complete = sf("t", "v", "f", full_holes.clone());
+  assert!(all_complete.is_bullets_complete());
+  assert!(all_complete.hole_punching.is_complete());
+  assert!(all_complete.is_complete());
 
   // Whitespace bullet -> bullets incomplete -> is_complete false.
-  let b = sf("   ", "v", "f", full_holes.clone());
-  assert!(!b.is_bullets_complete());
-  assert!(!b.is_complete());
+  let ws_bullet = sf("   ", "v", "f", full_holes.clone());
+  assert!(!ws_bullet.is_bullets_complete());
+  assert!(!ws_bullet.is_complete());
 
   // Empty bullet -> bullets incomplete.
-  let c = sf("", "v", "f", full_holes.clone());
-  assert!(!c.is_bullets_complete());
-  assert!(!c.is_complete());
+  let empty_bullet = sf("", "v", "f", full_holes);
+  assert!(!empty_bullet.is_bullets_complete());
+  assert!(!empty_bullet.is_complete());
 
   // Bullets complete, holes partial (2/3) -> is_complete false.
-  let d = sf("t", "v", "f", two_holes.clone());
-  assert!(d.is_bullets_complete());
-  assert!(!d.hole_punching.is_complete());
-  assert_eq!(d.hole_punching.addressed_count(), 2);
-  assert!(!d.is_complete());
+  let partial_holes = sf("t", "v", "f", two_holes);
+  assert!(partial_holes.is_bullets_complete());
+  assert!(!partial_holes.hole_punching.is_complete());
+  assert_eq!(partial_holes.hole_punching.addressed_count(), 2);
+  assert!(!partial_holes.is_complete());
 
   // Default field: nothing complete, all three holes unaddressed.
-  let e = ScenarioField {
+  let default_field = ScenarioField {
     trigger: String::new(),
     value_moment: String::new(),
     feeling: String::new(),
     hole_punching: HolePunchingResults::new(),
   };
-  assert!(!e.is_bullets_complete());
-  assert_eq!(e.hole_punching.addressed_count(), 0);
-  assert_eq!(e.hole_punching.unaddressed_holes().len(), 3);
-  assert!(!e.is_complete());
+  assert!(!default_field.is_bullets_complete());
+  assert_eq!(default_field.hole_punching.addressed_count(), 0);
+  assert_eq!(default_field.hole_punching.unaddressed_holes().len(), 3);
+  assert!(!default_field.is_complete());
 }
 
-/// from_strings boundary: whitespace-only inputs normalize to None,
-/// non-whitespace stored verbatim, addressed_count tracks exactly one.
+/// `from_strings` boundary: whitespace-only inputs normalize to None,
+/// non-whitespace stored verbatim, `addressed_count` tracks exactly one.
 #[test]
 fn proptest_from_strings_boundary() {
-  let r = HolePunchingResults::from_strings("  ".to_string(), "x".to_string(), "".to_string());
+  let r = HolePunchingResults::from_strings("  ".to_string(), "x".to_string(), String::new());
   assert!(
     r.discovery_hole.is_none(),
     "whitespace-only discovery must be None"
