@@ -367,7 +367,7 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
     .map_err(|error| write_failure(CMD, &session_id, &error));
   let _ = store.release_session_lock(&session_id);
   result?;
-  interview::summary(CMD, &session_id, &[event])
+  interview::summary(CMD, &session_id, &[lock, event])
 }
 
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {

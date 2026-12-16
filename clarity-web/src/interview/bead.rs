@@ -740,6 +740,18 @@ pub fn emit(id: &str, consent: bool) -> Output {
   if let Some(m) = data.as_object_mut() {
     m.insert("local_bead_id".into(), json!(bundle.local_bead_id));
     m.insert("content_hash".into(), json!(bundle.content_hash));
+    // §22A.4 pre-emission disclosure: the bundle compiles exactly one enhanced
+    // bead; raw excerpts are never included (redaction policy default).
+    m.insert("number_of_beads_to_emit".into(), json!(1));
+    m.insert(
+      "redaction_policy_version".into(),
+      json!(clarity_web::redaction::REDACTION_POLICY_VERSION),
+    );
+    m.insert("raw_excerpt_included".into(), json!(false));
+    m.insert(
+      "destination_bd_context".into(),
+      json!({"command": "bd create", "database": "bd-default"}),
+    );
   }
   out.state = Some(state_str);
   out.data = data;

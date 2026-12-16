@@ -188,6 +188,10 @@ pub enum ReducerError {
   BdUnavailable,
   UnsafePathRejected,
   ProjectionOutOfSync,
+  /// §14A.7 / §19A.5: a reviewer's verdict cites evidence that is structurally
+  /// invalid (a passing gate cites no proving event). Surfaces the named variant
+  /// instead of the bare `"invalid_evidence"` string the review checker returns.
+  ReviewerEvidenceInvalid,
 }
 
 impl ReducerError {
@@ -209,6 +213,7 @@ impl ReducerError {
       Self::BdUnavailable => "BdUnavailable",
       Self::UnsafePathRejected => "UnsafePathRejected",
       Self::ProjectionOutOfSync => "ProjectionOutOfSync",
+      Self::ReviewerEvidenceInvalid => "ReviewerEvidenceInvalid",
     }
   }
 
@@ -235,9 +240,20 @@ impl ReducerError {
       Self::BdKeyCollision | Self::BdUnavailable => 10,
       // §6A.2 row 7 — storage / event / projection failure.
       Self::ProjectionOutOfSync => 7,
+      // §6A.2 row 5 — schema / artifact validation failure: structurally invalid
+      // reviewer evidence (a passing gate citing no proving event) is a schema-
+      // validation failure, not a gate threshold failure.
+      Self::ReviewerEvidenceInvalid => 5,
     }
   }
 }
+
+/// §6A.2 row 8 is reserved for AI/provider failure. The local compile flow never
+/// executes a live `ProviderCall` effect, so no reducer rejection maps to exit 8
+/// yet; this constant documents the reservation so the exit taxonomy stays
+/// complete and the row is not silently reused for another failure family.
+#[allow(dead_code)]
+const EXIT_AI_PROVIDER_FAILURE: u8 = 8;
 
 /// Required lock action (§8A.0 decision field 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +302,7 @@ pub const REQUIRED_GATES: [&str; 7] = [
 /// reviewer so a failing gate drives its owning reviewer's confidence below the
 /// §14A.3 0.75 floor. The local compile flow has no live LLM panel; confidence is
 /// derived deterministically from the gate evidence each reviewer owns.
-const REVIEWER_GATE: [(&str, &str); 6] = [
+pub const REVIEWER_GATE: [(&str, &str); 6] = [
   ("wardley", "vorp"),
   ("munger", "hole-punching"),
   ("security", "straw-man"),
@@ -394,18 +410,45 @@ impl ValidatedInput {
       .collect()
   }
 
-  /// §14A.3 confidence for one reviewer, derived from the gate they own.
+  /// §8A.4 / §14A: derive a reviewer's confidence from the committed evidence
+  /// coverage for the gate they own. A reviewer passes only when the owning gate
+  /// passed AND at least one of the gate's cited `evidence_event_ids` is present
+  /// in the committed prefix; otherwise the reviewer falls below the §14A.3 floor.
+  /// This is what keeps `SpecComplete` unreachable from bare gate prose with no
+  /// real reviewer work — the terminal chain emits one committed
+  /// `ReviewerReportCommitted` per reviewer carrying this confidence and the
+  /// coverage, and readiness consumes those rather than a self-certified pass.
   #[must_use]
-  pub fn reviewer_confidence(&self, reviewer: &str) -> f64 {
+  pub fn reviewer_confidence(&self, reviewer: &str, prefix: &[EventEnvelope]) -> f64 {
+    if self.reviewer_coverage(reviewer, prefix).is_empty() {
+      REVIEWER_CONF_FAIL
+    } else {
+      REVIEWER_CONF_PASS
+    }
+  }
+
+  /// §14A.3/F1: evidence ids from the reviewer's owning gate that are actually
+  /// present in the committed prefix. Empty when the gate did not pass or cites
+  /// no committed proving evidence.
+  #[must_use]
+  pub fn reviewer_coverage(&self, reviewer: &str, prefix: &[EventEnvelope]) -> Vec<String> {
     let gate = REVIEWER_GATE
       .iter()
       .find(|(name, _)| *name == reviewer)
       .map_or("", |(_, gate)| *gate);
-    if self.gate_passed(gate) {
-      REVIEWER_CONF_PASS
-    } else {
-      REVIEWER_CONF_FAIL
+    let Some(g) = self.gates.iter().find(|g| g.gate_id == gate) else {
+      return Vec::new();
+    };
+    if !g.passed {
+      return Vec::new();
     }
+    let present: std::collections::BTreeSet<&str> =
+      prefix.iter().map(|e| e.event_id.as_str()).collect();
+    g.evidence_event_ids
+      .iter()
+      .filter(|id| present.contains(id.as_str()))
+      .cloned()
+      .collect()
   }
 }
 
@@ -546,10 +589,13 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
   if !REQUIRED_GATES.iter().all(|gid| gate_passed(gid)) {
     return false;
   }
-  // §14A.3: six distinct named reviewers, each confidence >= 0.75.
-  let reviewer_passed = |name: &str| {
+  // §14A.3 / §8A.4 (F1): six distinct named reviewers, each with a committed
+  // `ReviewerReportCommitted` at confidence >= 0.75 citing real evidence present
+  // in the prefix. A bare `ReviewerPassed` prose event is NOT sufficient — the
+  // report must carry the evidence coverage that proves the reviewer did work.
+  let reviewer_reported = |name: &str| {
     prefix.iter().any(|e| {
-      e.event_type == "ReviewerPassed"
+      e.event_type == "ReviewerReportCommitted"
         && e
           .payload
           .get("reviewer")
@@ -560,9 +606,14 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
           .get("confidence")
           .and_then(serde_json::Value::as_f64)
           .is_some_and(|c| c >= REVIEWER_CONF_FLOOR)
+        && e
+          .payload
+          .get("evidence_event_ids")
+          .and_then(serde_json::Value::as_array)
+          .is_some_and(|a| !a.is_empty())
     })
   };
-  REVIEWER_GATE.iter().all(|(name, _)| reviewer_passed(name))
+  REVIEWER_GATE.iter().all(|(name, _)| reviewer_reported(name))
 }
 
 /// §8A.1: contiguous sequence enforcement. Prefix seqs must be exactly
@@ -770,15 +821,39 @@ fn cmd_done(
   // the full terminal chain (six named reviewer passes at the confidence floor
   // plus one GatePassed per required gate) from the same evidence, so readiness
   // can consume it whether or not artifacts are compiled yet.
+  // §19A.5: the panel-open event carries the reviewer set, the hash of the exact
+  // committed prefix under review, and the canonical gate results, so a reviewer
+  // verdict is bound to auditable inputs rather than free-form prose.
+  let panel_prefix_hash =
+    crate::storage::canonical_sha256(&serde_json::to_vec(prefix).unwrap_or_default());
+  let reviewer_set: Vec<_> = REVIEWER_GATE
+    .iter()
+    .map(|(name, gate)| json!({ "reviewer": name, "owning_gate": gate }))
+    .collect();
+  let gate_results: Vec<_> = input
+    .gates
+    .iter()
+    .map(|g| {
+      json!({
+        "gate_id": g.gate_id,
+        "passed": g.passed,
+        "evidence_event_ids": g.evidence_event_ids,
+      })
+    })
+    .collect();
   d.post_effect_events.push(build_event(
     ctx,
     seq,
     "ReviewerPanelStarted",
     current,
-    json!({}),
+    json!({
+      "reviewer_set": reviewer_set,
+      "reviewed_event_prefix_hash": panel_prefix_hash,
+      "gate_results": gate_results,
+    }),
   ));
   seq += 1;
-  emit_terminal_chain(&mut d, ctx, current, &mut seq, input);
+  emit_terminal_chain(&mut d, ctx, current, &mut seq, input, prefix);
 
   // §8A.4: SpecComplete only when artifacts are compiled/validated AND the
   // combined prefix carries full readiness (gates + reviewers + artifacts + beads).
@@ -812,19 +887,48 @@ fn emit_terminal_chain(
   current: SessionState,
   seq: &mut u64,
   input: &ValidatedInput,
+  prefix: &[EventEnvelope],
 ) {
-  // §14A.3: six distinct named reviewers, confidence derived from the gate each
-  // owns; readiness only accepts passes at or above the 0.75 floor.
+  // §8A.4 / §14A: one committed report per reviewer, confidence derived from the
+  // evidence coverage for the gate they own — never a self-certified pass. The
+  // `reviewed_prefix_hash` binds the report to the exact committed prefix it
+  // reviewed. Readiness consumes these `ReviewerReportCommitted` events, so a
+  // reviewer with no committed proving evidence falls below the floor and blocks
+  // `SpecComplete` (F1).
+  let prefix_hash = crate::storage::canonical_sha256(
+    &serde_json::to_vec(prefix).unwrap_or_default(),
+  );
   for (reviewer, gate_id) in REVIEWER_GATE {
+    let coverage = input.reviewer_coverage(reviewer, prefix);
+    let confidence = input.reviewer_confidence(reviewer, prefix);
+    let verdict = if confidence >= REVIEWER_CONF_FLOOR {
+      "ReviewerPassed"
+    } else {
+      "ReviewerFailed"
+    };
     d.post_effect_events.push(build_event(
       ctx,
       *seq,
-      "ReviewerPassed",
+      verdict,
       current,
       json!({
         "reviewer": reviewer,
-        "confidence": input.reviewer_confidence(reviewer),
+        "confidence": confidence,
         "gate_id": gate_id,
+        "evidence_event_ids": coverage,
+      }),
+    ));
+    *seq += 1;
+    d.post_effect_events.push(build_event(
+      ctx,
+      *seq,
+      "ReviewerReportCommitted",
+      current,
+      json!({
+        "reviewer": reviewer,
+        "confidence": confidence,
+        "evidence_event_ids": coverage,
+        "reviewed_prefix_hash": prefix_hash,
       }),
     ));
     *seq += 1;
@@ -1288,12 +1392,22 @@ mod tests {
       seq += 1;
     }
     for (reviewer, gate_id) in REVIEWER_GATE {
+      // §14A.3 / §8A.4 (F1): readiness consumes committed `ReviewerReportCommitted`
+      // reports — confidence plus the evidence each reviewer actually covered — not
+      // bare `ReviewerPassed` prose events. The evidence id here is non-empty so the
+      // report proves the reviewer did work.
       prefix.push(build_event(
         ctx,
         seq,
-        "ReviewerPassed",
+        "ReviewerReportCommitted",
         SessionState::Reviewing,
-        json!({ "reviewer": reviewer, "confidence": 0.92, "gate_id": gate_id }),
+        json!({
+          "reviewer": reviewer,
+          "confidence": 0.92,
+          "gate_id": gate_id,
+          "evidence_event_ids": ["ev-1"],
+          "reviewed_prefix_hash": "sha256:readiness-prefix"
+        }),
       ));
       seq += 1;
     }
@@ -1496,10 +1610,12 @@ mod tests {
       Some("SpecCompleted")
     );
 
-    // `/done` synthesizes the evidence chain from the validated input, so even an
-    // empty prefix reaches SpecComplete when all gates pass and artifacts validate.
+    // F1: `/done` with an empty committed prefix has no gate evidence for any
+    // reviewer to cover, so reviewer confidence falls below the §14A.3 floor and
+    // readiness cannot pass. The session must park in `Reviewing`; an empty prefix
+    // never fabricates the evidence chain to reach `SpecComplete`.
     let d2 = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
-    assert_eq!(d2.result_state, SessionState::SpecComplete);
+    assert_eq!(d2.result_state, SessionState::Reviewing);
 
     // Negative: with artifacts not validated, `/done` parks in Reviewing and
     // cannot fabricate SpecComplete.

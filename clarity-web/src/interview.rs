@@ -231,6 +231,7 @@ fn is_loadable_artifact(event_type: &str) -> bool {
       | "AiExtractionSucceeded"
       | "ReviewerPassed"
       | "ReviewerFailed"
+      | "ReviewerReportCommitted"
       | "BeadGenerationRequested"
       | "BdCreateRequested"
       | "EnhancedBeadsGenerated"
@@ -244,6 +245,13 @@ fn is_loadable_artifact(event_type: &str) -> bool {
       | "BdBeadSkippedExisting"
       | "InterviewExhausted"
       | "RecoveredDegraded"
+      // §12 PME (VORP) evidence events — live canonical vocabulary (Main
+      // ruling); pme_adapter maps the assignment vocabulary onto these names.
+      | "PmeVorpScored"
+      | "PmeFailureCategoriesMapped"
+      | "PmeHumanLimitationsModeled"
+      | "PmeCdiEvidenceRecorded"
+      | "PmeNfrTradeoffsRecorded"
   )
 }
 
@@ -272,6 +280,25 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
       &format!("Unknown head event type {event_type}"),
     )
   })?;
+  // §6A.4 lock state must be read from the FULL committed log: `SessionLockAcquired`
+  // is a compile artifact stripped below, so capture it before the strip to keep
+  // `lock_expires_at`/`lock.held` populated for the start/resume/status rows.
+  let lock_expires_at = events
+    .iter()
+    .rev()
+    .find(|e| e.event_type == "SessionLockAcquired")
+    .and_then(|e| e.payload.get("expires_at"))
+    .cloned();
+  let lock_held = events
+    .iter()
+    .rev()
+    .find(|e| {
+      matches!(
+        e.event_type.as_str(),
+        "SessionLockAcquired" | "SessionLockReleased"
+      )
+    })
+    .is_some_and(|e| e.event_type == "SessionLockAcquired");
   let events = without_compile_artifacts(events);
   let head = events
     .last()
@@ -304,22 +331,6 @@ pub fn summary(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> Output 
   // committed log so the shared summary satisfies every command's matrix row.
   let assessment = Assessment::from_events(&events);
   let gates = draft_gates(&events, &assessment);
-  let lock_expires_at = events
-    .iter()
-    .rev()
-    .find(|e| e.event_type == "SessionLockAcquired")
-    .and_then(|e| e.payload.get("expires_at"))
-    .cloned();
-  let lock_held = events
-    .iter()
-    .rev()
-    .find(|e| {
-      matches!(
-        e.event_type.as_str(),
-        "SessionLockAcquired" | "SessionLockReleased"
-      )
-    })
-    .is_some_and(|e| e.event_type == "SessionLockAcquired");
   let lock = json!({"held":lock_held,"expires_at":lock_expires_at});
   let projection_status = events
     .iter()
@@ -597,10 +608,16 @@ pub fn abort(id: &str) -> Output {
   let mut out = summary(CMD, id, &events)?;
   out.state = Some(result_state.as_str());
   out.last_seq = events.last().map_or(0, |e| e.seq);
+  let aborted_at = events
+    .iter()
+    .rev()
+    .find(|e| e.event_type == "InterviewAborted")
+    .map(|e| e.created_at.clone());
   out.data = json!({
     "session_id": id,
     "state": result_state.as_str(),
     "last_seq": out.last_seq,
+    "aborted_at": aborted_at,
   });
   out.human = "Session aborted.".to_string();
   Ok(out)
@@ -1107,6 +1124,40 @@ pub fn gates(id: &str, draft: bool) -> Output {
   )?;
   out.state = Some(gates_state.as_str());
   if !draft {
+    // §6A.4: non-draft `gates run` reports the canonical gate outcomes from the
+    // committed prefix — exit 0 with all gate results when every required gate
+    // passes and independent reviewer evidence is committed, exit 4 with the
+    // failing gates and their evidence otherwise ("full scoring and independent
+    // review are still pending" until then).
+    let canonical = canonical_gate_results(&events);
+    let failed: Vec<String> = canonical
+      .iter()
+      .filter(|g| !g.passed)
+      .map(|g| g.gate_id.clone())
+      .collect();
+    let evidence: Vec<String> = canonical
+      .iter()
+      .flat_map(|g| g.evidence_event_ids.iter().cloned())
+      .collect();
+    let reviewed = all
+      .iter()
+      .any(|e| e.event_type == "ReviewerReportCommitted");
+    if failed.is_empty() && reviewed {
+      out.data = json!({
+        "gates": canonical.iter().map(|g| json!({
+          "gate_id": g.gate_id,
+          "passed": g.passed,
+          "evidence_event_ids": g.evidence_event_ids,
+        })).collect::<Vec<Value>>(),
+        "failed_gates": Vec::<String>::new(),
+        "evidence_event_ids": evidence,
+      });
+      out.human = format!(
+        "All {} required gates passed with committed evidence.",
+        canonical.len()
+      );
+      return Ok(out);
+    }
     let mut pending = failure(
       CMD,
       id,
@@ -1117,6 +1168,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
     pending.last_seq = out.last_seq;
     pending.state = out.state;
     pending.remediation = Some("Use gates run SESSION_ID --draft to inspect the draft checks.");
+    pending.evidence_event_ids = evidence;
     return Err(pending);
   }
   let scores = Assessment::from_events(&events);
@@ -1321,9 +1373,23 @@ fn reducer_gate(
         call.cmd,
         current.as_str(),
       );
+      // §19A.5: the panel-open event carries the reviewer set, the hash of the
+      // exact committed prefix under review, the reviewer rubric schema hashes,
+      // and the artifact ids reviewed, binding every verdict to auditable input.
       review.payload = json!({
         "kind": "review",
         "panel_size": 6,
+        "reviewer_set": clarity_web::reducer::REVIEWER_GATE
+          .iter()
+          .map(|(name, gate)| json!({"reviewer": name, "owning_gate": gate}))
+          .collect::<Vec<_>>(),
+        "reviewed_event_prefix_hash": canonical_sha256(
+          &serde_json::to_vec(full).unwrap_or_default(),
+        ),
+        "rubric_schema_hashes": [canonical_sha256(include_bytes!(
+          "../../schemas/reviewer-report.cue"
+        ))],
+        "artifact_ids_reviewed": [art.hash],
         "gate_results": art.gates.iter().map(|g| json!({"gate": g.gate_id, "passed": g.passed})).collect::<Vec<_>>()
       });
       store
