@@ -54,8 +54,10 @@
 //!    prefix without claiming injectivity on session_id.
 //! 2. **`append_event_sync_all` is I/O-bound.** Its success path depends
 //!    on Fjall LSM `PersistMode::SyncAll` semantics. Verus proves the
-//!    structural key contract only (PO-V7); the I/O contract is owned by
-//!    Kani (PO-K1..K9) and by a separate TLA+ spec (owned by `tla-plus`).
+//!    structural key contract (PO-V7) and the full batch transition
+//!    (PO-V8..PO-V13, §8) up to the commit boundary; the on-disk I/O
+//!    contract itself is owned by Kani (PO-K1..K9) and by a separate
+//!    TLA+ spec (owned by `tla-plus`).
 
 use vstd::prelude::*;
 
@@ -467,6 +469,344 @@ pub proof fn lemma_append_event_key(
 {
     // Trivial: the requires clause is exactly the conclusion.
     assert(written_key == spec_event_key(event.session_id, event.seq));
+}
+
+// ===========================================================================
+// §8  Write-batching invariants (PO-V8..PO-V13)
+//      Mirror: clarity-web/src/storage/fjall_event_store.rs:147-210
+//      (`append_with_sync`, reached from `append_batch_sync_all`:143 and
+//      `append_event_sync_all`:134).
+// ===========================================================================
+
+/// Production batch cap: `events.len() <= 128` (fjall_event_store.rs:152).
+pub const BATCH_MAX_EVENTS: usize = 128;
+
+/// u64 ceiling for overflow bookkeeping (mirrors `u64::MAX`).
+pub const U64_MAX_SPEC: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Spec mirror of the `FjallStoreError` variants `append_with_sync` can
+/// return (fjall_event_store.rs:40-64). Only batch-path variants are
+/// modelled; page-path variants are out of scope here.
+pub enum BatchErrorSpec {
+    /// InvalidBatch (lines 155, 162): empty batch, over-cap, mixed
+    /// sessions, or non-contiguous seqs.
+    InvalidBatch,
+    /// SequenceConflict { received } (line 192): the batch head does not
+    /// follow the committed head for the session.
+    SequenceConflict { received: u64 },
+    /// CommitOutcomeUnknown { previous, attempted } (line 201): commit or
+    /// sync failed after the head check passed; keyspace state is unknown
+    /// until reopen. `previous` mirrors `first.seq.saturating_sub(1)`.
+    CommitOutcomeUnknown { previous: u64, attempted: u64 },
+}
+
+/// Abstract single-session view of the write path. `head_seq` is the seq of
+/// the newest committed event (`next_back` over the session prefix, lines
+/// 178-183); `None` iff the session is empty. `writable` mirrors the writer
+/// lock (lines 171-177, 199). `committed` records the seqs written so far,
+/// oldest first.
+pub struct BatchView {
+    pub head_seq: Option<u64>,
+    pub writable: bool,
+    pub committed: Seq<u64>,
+}
+
+/// First/last seq of a batch, guarded so every indexing obligation stays
+/// inside verified bounds.
+pub open spec fn spec_batch_first(events: Seq<EventEnvelopeView>) -> u64 {
+    if events.len() == 0 { 0u64 } else { events[0].seq }
+}
+
+pub open spec fn spec_batch_last(events: Seq<EventEnvelopeView>) -> u64 {
+    if events.len() == 0 { 0u64 } else { events[events.len() - 1].seq }
+}
+
+/// Session id of a batch (guarded, same pattern as the seq helpers).
+pub open spec fn spec_batch_session(events: Seq<EventEnvelopeView>) -> Seq<u8> {
+    if events.len() == 0 { Seq::empty() } else { events[0].session_id }
+}
+
+/// PO-V8/PO-V9 pre-commit gate — mirrors lines 151-163: non-empty batch,
+/// at most `BATCH_MAX_EVENTS` events, a single session, seqs strictly
+/// contiguous (`events[k].seq == first.seq + k`) with no u64 overflow
+/// (`checked_add` at line 160; the max seq is the last event's).
+pub open spec fn spec_batch_contiguous(events: Seq<EventEnvelopeView>) -> bool {
+    &&& events.len() >= 1
+    &&& events.len() <= BATCH_MAX_EVENTS as nat
+    &&& forall|k: int|
+        #![trigger events[k].session_id]
+        0 <= k < events.len() ==> events[k].session_id == spec_batch_session(events)
+    &&& forall|k: int|
+        #![trigger events[k].seq]
+        0 <= k < events.len() ==> events[k].seq as int == spec_batch_first(events) as int + k
+    &&& spec_batch_first(events) as int + events.len() as int - 1 <= (U64_MAX_SPEC as int)
+}
+
+/// PO-V10 head-following gate — mirrors lines 184-195. Production compares
+/// the committed head key against `event_key(session, seq - 1)`; within one
+/// session the prefix is constant and PO-V2 pins the suffix bytes, so key
+/// equality reduces to seq equality. `first_seq > 0` guards the
+/// `checked_sub(1)` arm (line 184). Int arithmetic on `prev + 1` mirrors
+/// the key comparison without u64 wraparound: if `prev == u64::MAX`, no
+/// `first_seq > 0` satisfies `prev + 1 == first_seq`, matching production's
+/// key mismatch. The production arm `(None, Some(0)) => true` is the
+/// `None => first_seq == 0` case here.
+pub open spec fn spec_follows_head(view: BatchView, first_seq: u64) -> bool {
+    match view.head_seq {
+        None => first_seq == 0,
+        Some(prev) => first_seq > 0 && (prev as int) + 1 == (first_seq as int),
+    }
+}
+
+/// Pre-commit acceptance: contiguous batch whose head follows the committed
+/// head. Both gates run before any keyspace mutation (lines 151-195); the
+/// writer lock (lines 171-177) is orthogonal state, modelled separately.
+pub open spec fn spec_batch_accepted(view: BatchView, events: Seq<EventEnvelopeView>) -> bool {
+    spec_batch_contiguous(events) && spec_follows_head(view, spec_batch_first(events))
+}
+
+/// The batch's seq write-set, oldest first — what lands under the session
+/// prefix at commit time (line 197).
+pub open spec fn spec_batch_seqs(events: Seq<EventEnvelopeView>) -> Seq<u64> {
+    Seq::new(events.len() as nat, |k: int| {
+        if 0 <= k && k < events.len() { events[k].seq } else { 0u64 }
+    })
+}
+
+/// Spec model of `append_with_sync` (lines 147-210) as a total function of
+/// (view, events, commit_outcome). `commit_outcome` abstracts the
+/// `batch.commit().and_then(sync_all())` result (lines 197): on failure the
+/// keyspace state is unknown and the writer is locked out (line 199) until
+/// reopen — `CommitOutcomeUnknown` carries `previous`/`attempted` exactly
+/// as production does (lines 201-205).
+pub open spec fn spec_append_batch(
+    view: BatchView,
+    events: Seq<EventEnvelopeView>,
+    commit_outcome: bool,
+) -> Result<BatchView, BatchErrorSpec> {
+    if !spec_batch_contiguous(events) {
+        Err(BatchErrorSpec::InvalidBatch)
+    } else if !spec_follows_head(view, spec_batch_first(events)) {
+        Err(BatchErrorSpec::SequenceConflict { received: spec_batch_first(events) })
+    } else if commit_outcome {
+        Ok(BatchView {
+            head_seq: Some(spec_batch_last(events)),
+            writable: true,
+            committed: view.committed.add(spec_batch_seqs(events)),
+        })
+    } else {
+        Err(BatchErrorSpec::CommitOutcomeUnknown {
+            // Int arithmetic avoids spec u64-sub promotion; the else branch
+            // has first_seq >= 1, so the cast back is exact and in range.
+            previous: (if spec_batch_first(events) == 0 { 0 } else { spec_batch_first(events) as int - 1 }) as u64,
+            attempted: spec_batch_last(events),
+        })
+    }
+}
+
+/// Post-commit view: whole batch visible atomically, head advanced to the
+/// last seq, writer stays usable.
+pub open spec fn spec_view_after_commit(view: BatchView, events: Seq<EventEnvelopeView>) -> BatchView {
+    BatchView {
+        head_seq: Some(spec_batch_last(events)),
+        writable: true,
+        committed: view.committed.add(spec_batch_seqs(events)),
+    }
+}
+
+/// Post-failure view: head and committed set unchanged (whatever made it to
+/// disk is unknown), writer locked out — mirrors line 199 `*writable = false`.
+pub open spec fn spec_view_on_commit_failure(view: BatchView) -> BatchView {
+    BatchView { head_seq: view.head_seq, writable: false, committed: view.committed }
+}
+
+// ===========================================================================
+// §9  Write-batching proof lemmas — discharge PO-V8..PO-V13 + PO-V6b
+// ===========================================================================
+
+// ---------- PO-V8: batch count gate (1..=128) ----------
+
+pub proof fn lemma_batch_count_bounds(view: BatchView, events: Seq<EventEnvelopeView>, outcome: bool)
+    requires
+        spec_batch_accepted(view, events),
+    ensures
+        1 <= events.len(),
+        events.len() <= BATCH_MAX_EVENTS as nat,
+{
+    // `spec_batch_accepted` unfolds to `spec_batch_contiguous(events) && ...`;
+    // the two bounds are conjuncts of the contiguous gate.
+    reveal(spec_batch_accepted);
+    reveal(spec_batch_contiguous);
+}
+
+// ---------- PO-V9: ordering, contiguity, no overflow ----------
+
+pub proof fn lemma_batch_ordering(view: BatchView, events: Seq<EventEnvelopeView>)
+    requires
+        spec_batch_accepted(view, events),
+    ensures
+        forall|k: int| 0 <= k < events.len() ==> events[k].session_id == spec_batch_session(events),
+        forall|k: int| 0 <= k < events.len() ==> events[k].seq as int == spec_batch_first(events) as int + k,
+        spec_batch_first(events) as int + events.len() as int - 1 <= (U64_MAX_SPEC as int),
+{
+    // All three are conjuncts of `spec_batch_contiguous`, which follows from
+    // acceptance by projection.
+    reveal(spec_batch_accepted);
+    reveal(spec_batch_contiguous);
+    reveal(spec_batch_first);
+    reveal(spec_batch_session);
+}
+
+// ---------- PO-V10: head-following gate ----------
+
+pub proof fn lemma_batch_head_conflict(view: BatchView, events: Seq<EventEnvelopeView>)
+    requires
+        spec_batch_contiguous(events),
+        !spec_follows_head(view, spec_batch_first(events)),
+    ensures
+        spec_append_batch(view, events, true)
+            == Err::<BatchView, _>(BatchErrorSpec::SequenceConflict { received: spec_batch_first(events) }),
+{
+    // Contiguity passes the first gate; the head check fails the second;
+    // the transition returns SequenceConflict with the batch head seq.
+    reveal(spec_append_batch);
+}
+
+// ---------- PO-V11: atomic commit transition ----------
+
+pub proof fn lemma_batch_atomic_commit(view: BatchView, events: Seq<EventEnvelopeView>)
+    requires
+        spec_batch_accepted(view, events),
+    ensures
+        spec_append_batch(view, events, true) == Ok::<BatchView, BatchErrorSpec>(spec_view_after_commit(view, events)),
+        spec_view_after_commit(view, events).head_seq == Some(spec_batch_last(events)),
+        spec_view_after_commit(view, events).writable,
+        spec_view_after_commit(view, events).committed == view.committed.add(spec_batch_seqs(events)),
+{
+    // Accepted view passes both gates; commit_outcome=true selects the Ok
+    // arm, whose BatchView is structurally `spec_view_after_commit`.
+    reveal(spec_batch_accepted);
+    reveal(spec_batch_contiguous);
+    reveal(spec_append_batch);
+    reveal(spec_view_after_commit);
+    reveal(spec_batch_first);
+    reveal(spec_batch_last);
+    reveal(spec_batch_seqs);
+}
+
+/// PO-V11b — committed view index mapping: position `old_len + k` holds the
+/// k-th batch seq (atomicity: the whole batch lands in one append, oldest
+/// first). Uses `axiom_seq_add_index2` (the `i >= s1.len()` branch of
+/// `Seq::add`) and `axiom_seq_new_index` for the `Seq::new` lookup.
+pub proof fn lemma_batch_committed_index_mapping(view: BatchView, events: Seq<EventEnvelopeView>)
+    requires
+        spec_batch_accepted(view, events),
+    ensures
+        forall|k: int|
+            0 <= k < events.len()
+                ==> spec_view_after_commit(view, events).committed[view.committed.len() + k] == events[k].seq,
+{
+    reveal(spec_view_after_commit);
+    reveal(spec_batch_seqs);
+    assert forall|k: int| 0 <= k < events.len()
+        implies spec_view_after_commit(view, events).committed[view.committed.len() + k] == events[k].seq
+    by {
+        // view.committed.len() + k >= view.committed.len(), so Seq::add takes
+        // the rhs branch: index shifts by -view.committed.len().
+        assert(spec_view_after_commit(view, events).committed[view.committed.len() + k]
+            == spec_batch_seqs(events)[view.committed.len() + k - view.committed.len()]);
+        // spec_batch_seqs is Seq::new(events.len(), |k| events[k].seq);
+        // axiom_seq_new_index applies for 0 <= k < events.len().
+        assert(spec_batch_seqs(events)[k] == events[k].seq);
+    }
+}
+
+/// PO-V11c — every committed batch event writes a key with the pinned
+/// 24-byte encoding (PO-V1 tie-in): session prefix + BE seq.
+pub proof fn lemma_batch_keys_use_pinned_encoding(events: Seq<EventEnvelopeView>)
+    requires
+        spec_batch_contiguous(events),
+    ensures
+        forall|k: int|
+            0 <= k < events.len()
+                ==> spec_event_key(events[k].session_id, events[k].seq).len()
+                    == (SESSION_HASH_BYTES + U64_BE_BYTES) as nat,
+{
+    assert forall|k: int| 0 <= k < events.len()
+        implies spec_event_key(events[k].session_id, events[k].seq).len()
+            == (SESSION_HASH_BYTES + U64_BE_BYTES) as nat
+    by {
+        lemma_key_length(events[k].session_id, events[k].seq);
+        reveal(key_length_invariant);
+    }
+}
+
+// ---------- PO-V12: commit failure lockout ----------
+
+pub proof fn lemma_batch_commit_failure_locks_writer(view: BatchView, events: Seq<EventEnvelopeView>)
+    requires
+        spec_batch_accepted(view, events),
+    ensures
+        spec_append_batch(view, events, false)
+            == Err::<BatchView, _>(BatchErrorSpec::CommitOutcomeUnknown {
+                previous: (if spec_batch_first(events) == 0 { 0 } else { spec_batch_first(events) as int - 1 }) as u64,
+                attempted: spec_batch_last(events),
+            }),
+        spec_view_on_commit_failure(view).writable == false,
+{
+    // Accepted view passes both gates; commit_outcome=false selects the
+    // CommitOutcomeUnknown arm. `previous` is first.seq saturating-sub-1
+    // (the if-guard makes the subtraction exact), `attempted` is the last
+    // seq. The failure view has writable == false by definition (line 199).
+    reveal(spec_append_batch);
+    reveal(spec_batch_accepted);
+    reveal(spec_batch_contiguous);
+    reveal(spec_view_on_commit_failure);
+    reveal(spec_batch_first);
+    reveal(spec_batch_last);
+}
+
+// ---------- PO-V13: pre-commit rejection leaves state untouched ----------
+
+pub proof fn lemma_batch_precommit_rejection_unchanged(view: BatchView, events: Seq<EventEnvelopeView>)
+    requires
+        !spec_batch_accepted(view, events),
+    ensures
+        match spec_append_batch(view, events, true) {
+            Ok(_) => false,
+            Err(BatchErrorSpec::InvalidBatch) => !spec_batch_contiguous(events),
+            Err(BatchErrorSpec::SequenceConflict { received }) =>
+                spec_batch_contiguous(events) && received == spec_batch_first(events),
+            Err(BatchErrorSpec::CommitOutcomeUnknown { previous: _prev, attempted: _att }) => false,
+        },
+        spec_append_batch(view, events, true) != Ok::<BatchView, BatchErrorSpec>(view),
+{
+    // Not accepted: either contiguity fails (first gate) or the head check
+    // fails (second gate). The transition returns Err before the commit;
+    // no Ok view is produced, accepted or not.
+    reveal(spec_append_batch);
+    reveal(spec_batch_accepted);
+    reveal(spec_batch_contiguous);
+    reveal(spec_batch_first);
+}
+
+// ---------- PO-V6b: hex encoding is exactly the {:x} nibble map ----------
+
+/// Every emitted char is the lowercase hex digit of the corresponding
+/// nibble (high nibble at even positions, low at odd), matching
+/// `format!("{:x}", digest)` (fjall_event_store.rs:292-295).
+pub proof fn lemma_hex_encode_is_lowercase_nibble_map(input: Seq<u8>)
+    ensures
+        forall|i: int|
+            #![trigger spec_hex_encode(input)[i]]
+            0 <= i < (input.len() * 2) as int
+                ==> spec_hex_encode(input)[i]
+                    == HEX_CHARS_SPEC()[
+                        (if i % 2 == 0 { (input[i / 2] >> 4) as u8 } else { (input[i / 2] & 0x0F) as u8 }) as int
+                    ],
+{
+    reveal(spec_hex_encode);
+    reveal(hex_digit_at);
 }
 
 } // verus!

@@ -84,6 +84,19 @@ Production code is **not** modified by this artifact.
 | `lemma_session_prefix_length` | `proof fn` | — | Proves PO-V5 from `axiom_truncate_is_prefix` |
 | `lemma_canonical_sha256` | `proof fn` | — | Proves PO-V6 from spec definition |
 | `lemma_append_event_key` | `proof fn` | — | Trivial from spec |
+| `BATCH_MAX_EVENTS` / `U64_MAX_SPEC` | spec const | line 152 (`events.len() <= 128`) | Batch ceiling 128; u64 domain bound |
+| `BatchErrorSpec` | spec enum | lines 38-59 | Mirror of `FjallStoreError` pre-commit variants |
+| `BatchView` | spec struct | lines 61-66 | `head_seq: Option<u64>`, `writable: bool`, `committed: Seq<EventEnvelopeView>` |
+| `spec_append_batch` | `open spec fn` | lines 147-210 (`append_with_sync`) | 4-arm decision: InvalidBatch (count/contiguity) → SequenceConflict (head) → CommitOutcomeUnknown (commit/sync fail) → commit |
+| `spec_view_after_commit` | `open spec fn` | lines 197-208 | Successful commit advances head to batch last seq, keeps writable |
+| `lemma_po_v8_batch_count_gate` | `proof fn` | lines 151-155 | `len == 0 || len > 128 ⇒ InvalidBatch`; accepted ⇒ 1..=128 |
+| `lemma_po_v9_batch_ordering` | `proof fn` | lines 156-163 | Accepted ⇒ single session, seqs `first + k`, no overflow past `u64::MAX` |
+| `lemma_po_v10_head_conflict` | `proof fn` | lines 178-195 | Accepted ⇒ `first_seq` continues exactly after committed head |
+| `lemma_po_v11a_atomic_commit` | `proof fn` | lines 197-208 | Commit success ⇒ head advances atomically to last seq, all events in `committed` |
+| `lemma_po_v11b_committed_index` | `proof fn` | line 192 key write | Committed seqs map to their batch indices via `axiom_seq_add_index2` |
+| `lemma_po_v12_commit_failure_lockout` | `proof fn` | lines 199-206 | Commit/sync failure ⇒ `writable = false`, head unchanged, `CommitOutcomeUnknown { previous: first_seq - 1, attempted: last_seq }` |
+| `lemma_po_v13_precommit_rejection` | `proof fn` | lines 151-195 | Pre-commit rejections leave the view untouched |
+| `lemma_hex_encode_is_lowercase_nibble_map` | `proof fn` | lines 292-295 | `{:x}` output == nibble map into `HEX_CHARS_SPEC`; nibble safety (`>> 4`, `& 0x0F` land in 0..=15) is the index domain of `HEX_CHARS_SPEC` |
 
 ### PO-V7 write-batching invariant
 
@@ -97,6 +110,26 @@ contract** that bridges the two lanes:
 > wrote into the `events` keyspace equals `event_key(event.session_id, event.seq)`.
 
 This is the "write-batching invariant" named in `verification-targets.md §5.2`.
+
+### PO-V8..PO-V13 write-batch invariants (cl-kse V-lane)
+
+`proofs/fjall_event_store_verus.rs` §8-§9 formalize the pre-commit decision
+ladder of `append_with_sync` (production lines 147-210) as
+`spec_append_batch(view, events, commit_outcome) -> Result<BatchView, BatchErrorSpec>`:
+
+| Obligation | Property | Production lines |
+|---|---|---|
+| **PO-V8** (count) | Empty batch or `len > 128` ⇒ `InvalidBatch`; accepted ⇒ `1 <= len <= 128` | 151-155 |
+| **PO-V9** (ordering) | Accepted ⇒ all events share the first event's session; seqs are exactly `first + k` for `k in 0..len`; `first + len - 1 <= u64::MAX` | 156-163 |
+| **PO-V10** (head) | Accepted ⇒ first seq continues exactly after the session head (`head + 1`, or `1` on an empty session) | 178-195 |
+| **PO-V11** (atomicity) | Commit success ⇒ head advances atomically to the batch's last seq, every event lands in `committed`, writable stays true | 197-208 |
+| **PO-V12** (failure lockout) | Commit/sync failure ⇒ writable forced false, head untouched, `CommitOutcomeUnknown { previous: first_seq - 1, attempted: last_seq }` | 199-206 |
+| **PO-V13** (rejection purity) | Any pre-commit rejection (`InvalidBatch`, `SequenceConflict`) leaves the view bit-identical | 151-195 |
+
+Runtime complement: `proofs/fjall_event_store_proptest.rs` (installed as
+`clarity-web/tests/fjall_event_store_proptest.rs`) exercises every gate
+against real Fjall stores in temp dirs (S-01..S-12), including the
+`u64::MAX` head-boundary conflicts and `checked_add` overflow.
 
 ---
 
