@@ -55,7 +55,7 @@
 #![allow(clippy::float_cmp)] // boundary band pins exact f64 literals and ulp artifacts
 #![allow(clippy::cast_possible_truncation)]
 
-use clarity_web::domain::assessment::{VorpScore, round_score};
+use clarity_web::domain::assessment::{round_score, VorpScore};
 use clarity_web::lattice::quality::{
   calculate_quality, Answer, DimensionScore, EarsRequirementRef, InversionControl, IssueSeverity,
   QualityDimension, QualityError, QualityIssue, QualityScore, MINIMUM_GATE,
@@ -665,7 +665,10 @@ fn prop_vorp_dual_gate_boundary_exact() {
   // so it survives assessment.rs's round_score (a raw one-ULP artifact would
   // be rounded back onto 0.70 and spuriously pass).
   let below_floor = 0.699999_f64;
-  assert!(below_floor < 0.70, "0.699999 must sit strictly below the floor");
+  assert!(
+    below_floor < 0.70,
+    "0.699999 must sit strictly below the floor"
+  );
   let weakest_fail = VorpScore::new(below_floor, 1.0, 1.0, 1.0);
   assert!(
     !weakest_fail.passes(),
