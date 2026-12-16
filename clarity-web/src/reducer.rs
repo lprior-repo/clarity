@@ -317,6 +317,13 @@ pub struct ValidatedInput {
   pub session_id: String,
   /// Non-empty trimmed answer for `UserAnswer`.
   pub answer: Option<String>,
+  /// Full `UserAnswerRecorded` payload built by the shell (question_id, hash,
+  /// supported gates, section). When present the reducer stamps it verbatim onto
+  /// the event so §19A.3 metadata survives the reducer path.
+  pub answer_payload: Option<serde_json::Value>,
+  /// Actor stamped onto the primary event (e.g. `"User"` for answers). `None`
+  /// leaves the reducer default of `"System"`.
+  pub actor: Option<String>,
   /// Explicit consent for a raw export (§8A.2 `interview export` row).
   pub raw_export_consent: bool,
   /// The caller requested a raw export (as opposed to the sanitized default).
@@ -344,6 +351,8 @@ impl Default for ValidatedInput {
     Self {
       session_id: String::new(),
       answer: None,
+      answer_payload: None,
+      actor: None,
       raw_export_consent: false,
       raw_requested: false,
       repair_budget_remaining: 0,
@@ -599,11 +608,11 @@ fn cmd_start(current: SessionState, ctx: &BuildCtx, sid: &str) -> ReducerDecisio
   d
 }
 
-fn cmd_resume(
+const fn cmd_resume(
   current: SessionState,
   input: &ValidatedInput,
-  ctx: &BuildCtx,
-  prefix: &[EventEnvelope],
+  _ctx: &BuildCtx,
+  _prefix: &[EventEnvelope],
 ) -> ReducerDecision {
   if current.is_terminal() {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
@@ -612,15 +621,10 @@ fn cmd_resume(
   if input.projection_out_of_sync {
     return ReducerDecision::reject(current, ReducerError::ProjectionOutOfSync);
   }
-  let mut d = ReducerDecision::accept(current, LockAction::Acquire);
-  d.pre_effect_events.push(build_event(
-    ctx,
-    next_base_seq(prefix),
-    "SessionLockAcquired",
-    current,
-    json!({}),
-  ));
-  d
+  // Resume is seq-neutral: it validates the state and projection and lets the
+  // shell acquire the Fjall lock (reducer_gate), but appends no interview event
+  // so the question-slot sequence stays contiguous for stale-seq checks.
+  ReducerDecision::accept(current, LockAction::Acquire)
 }
 
 fn cmd_answer(current: SessionState, input: &ValidatedInput, ctx: &BuildCtx, prefix: &[EventEnvelope]) -> ReducerDecision {
@@ -635,13 +639,21 @@ fn cmd_answer(current: SessionState, input: &ValidatedInput, ctx: &BuildCtx, pre
     return ReducerDecision::reject(current, ReducerError::InputTooLarge);
   }
   let mut d = ReducerDecision::accept(current, LockAction::None);
-  d.pre_effect_events.push(build_event(
+  let payload = input
+    .answer_payload
+    .clone()
+    .unwrap_or_else(|| json!({ "answer": answer.trim() }));
+  let mut answer_event = build_event(
     ctx,
     next_base_seq(prefix),
     "UserAnswerRecorded",
     current,
-    json!({ "answer": answer.trim() }),
-  ));
+    payload,
+  );
+  if let Some(actor) = input.actor.as_ref() {
+    answer_event.actor.clone_from(actor);
+  }
+  d.pre_effect_events.push(answer_event);
   d.shell_effects.push(ShellEffect::GateCalculation);
   d.derived_index_updates.push(DerivedIndexUpdate {
     index: "answer_count".into(),
@@ -1043,7 +1055,9 @@ fn cmd_beads_emit(current: SessionState, ctx: &BuildCtx, prefix: &[EventEnvelope
 }
 
 fn cmd_abort(current: SessionState, ctx: &BuildCtx, sid: &str, prefix: &[EventEnvelope]) -> ReducerDecision {
-  if current.is_terminal() {
+  // Abort is the escape hatch: succeeds from any state except an already
+  // aborted one (MASTER_DOC §8A.2 interview abort row).
+  if matches!(current, SessionState::Aborted) {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
   let mut d = ReducerDecision::accept(SessionState::Aborted, LockAction::Release);

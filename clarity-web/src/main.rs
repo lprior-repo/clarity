@@ -311,10 +311,10 @@ fn run_interview(command: InterviewCommand) -> Result<CliOutput, CliFailure> {
       question,
       expected_seq,
     } => interview::revise(&session_id, question, expected_seq),
-    InterviewCommand::Resume { session_id } => summarize_session("interview resume", &session_id),
+    InterviewCommand::Resume { session_id } => interview::resume(&session_id),
     InterviewCommand::Status { session_id } => summarize_session("interview status", &session_id),
     InterviewCommand::Export { session_id, raw } => interview::export(&session_id, raw),
-    InterviewCommand::Abort { session_id } => abort_session(&session_id),
+    InterviewCommand::Abort { session_id } => interview::abort(&session_id),
   }
 }
 
@@ -371,41 +371,6 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
   let store = open_store(command, Some(session_id.to_string()))?;
   let events = interview::load(&store, command, session_id)?;
   interview::summary(command, session_id, &events)
-}
-
-fn abort_session(session_id: &str) -> Result<CliOutput, CliFailure> {
-  const CMD: &str = "interview abort";
-  let store = open_store(CMD, Some(session_id.to_string()))?;
-  store
-    .acquire_session_lock(session_id, std::process::id())
-    .map_err(|error| write_failure(CMD, session_id, &error))?;
-  let events = interview::load(&store, CMD, session_id)?;
-  let next_seq = interview::next_seq(&events)?;
-  let event = session_event(session_id, next_seq, "InterviewAborted", CMD, "Aborted");
-  store
-    .append_event_sync_all(&event)
-    .map_err(|error| write_failure(CMD, session_id, &error))?;
-  // §8A.2 row abort: append SessionLockReleased after InterviewAborted.
-  let release = lock_event(session_id, next_seq + 1, "SessionLockReleased", CMD);
-  let result = store
-    .append_event_sync_all(&release)
-    .map_err(|error| write_failure(CMD, session_id, &error));
-  let _ = store.release_session_lock(session_id);
-  result?;
-  Ok(CliOutput {
-    command: CMD,
-    session_id: Some(session_id.to_string()),
-    state: Some("Aborted"),
-    last_seq: next_seq + 1,
-    data: json!({
-      "session_id": session_id,
-      "state": "Aborted",
-      "last_seq": next_seq + 1,
-      "aborted_at": event.created_at
-    }),
-    warnings: Vec::new(),
-    human: "Session aborted.".to_string(),
-  })
 }
 
 fn interview_started_event(session_id: &str, profile: RustProfile, seq: u64) -> EventEnvelope {

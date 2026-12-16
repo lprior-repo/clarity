@@ -117,6 +117,9 @@ pub fn load(
   {
     return Err(failure(cmd, id, 7, "InvalidHistory", "Missing session start"));
   }
+  // Question position is tracked by counting committed answers, not by array
+  // offset, so interleaved lock/artifact events do not shift the slot.
+  let mut answers_so_far = 0usize;
   for (index, event) in events.iter().enumerate() {
     let expected = u64::try_from(index).ok().and_then(|n| n.checked_add(1));
     if event.session_id != id || Some(event.seq) != expected {
@@ -127,9 +130,8 @@ pub fn load(
     }
     match event.event_type.as_str() {
       "UserAnswerRecorded"
-        if index
-          .checked_sub(started_pos + 1)
-          .and_then(|n| QUESTIONS.get(n))
+        if QUESTIONS
+          .get(answers_so_far)
           .is_some_and(|(label, _)| {
             event.payload.get("section").and_then(Value::as_str) == Some(*label)
           })
@@ -137,7 +139,10 @@ pub fn load(
             .payload
             .get("answer")
             .and_then(Value::as_str)
-            .is_some_and(|answer| !answer.trim().is_empty()) => {}
+            .is_some_and(|answer| !answer.trim().is_empty()) =>
+      {
+        answers_so_far += 1;
+      }
       "InterviewAborted" => {
         // The abort appends SessionLockReleased immediately after; anything else
         // trailing the abort is invalid history.
@@ -153,7 +158,12 @@ pub fn load(
             "Invalid event order after abort",
           ));
         }
-        if !matches!(cmd, "interview status" | "interview export") {
+        // `interview abort` may load its own aborted session to report the final
+        // state; a second abort is rejected by the reducer's terminal check.
+        if !matches!(
+          cmd,
+          "interview status" | "interview export" | "interview abort"
+        ) {
           return Err(failure(
             cmd,
             id,
@@ -434,12 +444,18 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     )
   })?;
   // §6A.5: load the session before reading stdin so StdinClosed and the other
-  // stdin failures can carry the session's current state.
-  let store = open_store(CMD, Some(id.into()))?;
-  let mut events = load(&store, CMD, id)?;
+  // stdin failures can carry the session's current state. The store is scoped so
+  // it is dropped before the reducer opens its own handle (§18 single-writer).
+  let events = {
+    let store = open_store(CMD, Some(id.into()))?;
+    load(&store, CMD, id)?
+  };
   let state = derive_state(&events);
   let text = read_answer(CMD, id, state)?;
-  if events.last().is_none_or(|e| e.seq != expected_seq) {
+  // Compare against the state-bearing head (the same seq `summary` reports as
+  // `last_seq`), so trailing lock/artifact events do not shift the prompt slot.
+  let head_seq = state_bearing_head(&events).map(|e| e.seq);
+  if head_seq != Some(expected_seq) {
     return Err(failure(
       CMD,
       id,
@@ -464,19 +480,11 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     )
   })?;
   validate_answer(CMD, id, index, &text)?;
-  let mut event = session_event(
-    id,
-    next_seq(&events)?,
-    "UserAnswerRecorded",
-    CMD,
-    "Interviewing",
-  );
-  event.actor = "User".into();
-  // MASTER_DOC §19A.3: answer events carry question_id, question_kind,
-  // normalized_answer_hash and supported gate IDs. The legacy `section` and
-  // `answer` fields stay so draft gates and compile can read them.
+  // §8A.0: route the answer through the pure reducer so the committed
+  // UserAnswerRecorded event and the derived state head come from one canonical
+  // path instead of a direct append with a hardcoded state.
   let normalized = text.trim().to_lowercase();
-  event.payload = json!({
+  let payload = json!({
     "kind": "answer",
     "question_id": question_slug(index),
     "question_kind": "normal",
@@ -485,11 +493,102 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     "section": section,
     "answer": text.trim(),
   });
-  store
-    .append_event_sync_all(&event)
-    .map_err(|e| super::write_failure(CMD, id, &e))?;
-  events.push(event);
-  summary(CMD, id, &events)
+  let answer_input = clarity_web::reducer::ValidatedInput {
+    session_id: id.to_string(),
+    answer: Some(text.trim().to_string()),
+    answer_payload: Some(payload),
+    actor: Some("User".into()),
+    ..clarity_web::reducer::ValidatedInput::default()
+  };
+  let result_state = reducer_gate(
+    &events,
+    &ReducerCall {
+      cmd: CMD,
+      id,
+      command: clarity_web::reducer::Command::UserAnswer,
+      input: answer_input,
+      artifacts: None,
+    },
+  )?;
+  // Reload so the summary reflects the reducer-committed log and hash chain.
+  let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
+  let mut out = summary(CMD, id, &events)?;
+  out.state = Some(result_state.as_str());
+  Ok(out)
+}
+
+/// §8A.2 resume row: acquire the session lock and rebuild the projection state
+/// through the reducer, rejecting terminal sessions and out-of-sync projections.
+pub fn resume(id: &str) -> Output {
+  const CMD: &str = "interview resume";
+  // Scoped so the handle drops before the reducer opens its own (§18 single-writer).
+  let events = {
+    let store = open_store(CMD, Some(id.into()))?;
+    load(&store, CMD, id)?
+  };
+  // §8A.3: a committed projection failure marks the projection out of sync and
+  // blocks resume until rebuilt. The shell has no JSONL projection writer yet, so
+  // the marker is the only source of truth here.
+  let projection_out_of_sync = events
+    .iter()
+    .any(|e| e.event_type == "JsonlProjectionFailed");
+  let input = clarity_web::reducer::ValidatedInput {
+    session_id: id.to_string(),
+    projection_out_of_sync,
+    ..clarity_web::reducer::ValidatedInput::default()
+  };
+  let result_state = reducer_gate(
+    &events,
+    &ReducerCall {
+      cmd: CMD,
+      id,
+      command: clarity_web::reducer::Command::InterviewResume,
+      input,
+      artifacts: None,
+    },
+  )?;
+  let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
+  let mut out = summary(CMD, id, &events)?;
+  out.state = Some(result_state.as_str());
+  out.human = format!("Session resumed in state {}.", result_state.as_str());
+  Ok(out)
+}
+
+/// §8A.2 abort row: drive the abort through the reducer so terminal sessions are
+/// rejected and the InterviewAborted + SessionLockReleased events are committed
+/// from the canonical path.
+pub fn abort(id: &str) -> Output {
+  const CMD: &str = "interview abort";
+  // Scoped so the handle drops before the reducer opens its own (§18 single-writer).
+  let events = {
+    let store = open_store(CMD, Some(id.into()))?;
+    load(&store, CMD, id)?
+  };
+  let input = clarity_web::reducer::ValidatedInput {
+    session_id: id.to_string(),
+    ..clarity_web::reducer::ValidatedInput::default()
+  };
+  let result_state = reducer_gate(
+    &events,
+    &ReducerCall {
+      cmd: CMD,
+      id,
+      command: clarity_web::reducer::Command::InterviewAbort,
+      input,
+      artifacts: None,
+    },
+  )?;
+  let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
+  let mut out = summary(CMD, id, &events)?;
+  out.state = Some(result_state.as_str());
+  out.last_seq = events.last().map_or(0, |e| e.seq);
+  out.data = json!({
+    "session_id": id,
+    "state": result_state.as_str(),
+    "last_seq": out.last_seq,
+  });
+  out.human = "Session aborted.".to_string();
+  Ok(out)
 }
 
 /// Copy the answered prefix into a separate session. The source remains replayable.
