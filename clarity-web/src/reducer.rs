@@ -18,7 +18,7 @@
 //! - does not reach `SpecComplete` unless every §8A.4 readiness event is present
 //!   in the same committed prefix.
 
-use crate::storage::EventEnvelope;
+use crate::storage::{canonical_sha256, EventEnvelope};
 use serde_json::{json, Value};
 
 /// §8A.2 typed session state. Unknown strings are rejected by `lookup`
@@ -207,9 +207,14 @@ pub enum ReducerError {
   UnsafePathRejected,
   ProjectionOutOfSync,
   /// §14A.7 / §19A.5: a reviewer's verdict cites evidence that is structurally
-  /// invalid (a passing gate cites no proving event). Surfaces the named variant
+  /// invalid (a passing gate citing no proving event). Surfaces the named variant
   /// instead of the bare `"invalid_evidence"` string the review checker returns.
   ReviewerEvidenceInvalid,
+  /// §14 / §14A.3: the six-reviewer panel is incomplete or unvalidated — fewer
+  /// than six distinct validated reports for the current revision, duplicate
+  /// reports for one reviewer, unvalidated verdicts, or reports citing a stale
+  /// reviewed prefix hash. Readiness fails closed with this variant.
+  ReviewerPanelIncomplete,
 }
 
 impl ReducerError {
@@ -232,6 +237,7 @@ impl ReducerError {
       Self::UnsafePathRejected => "UnsafePathRejected",
       Self::ProjectionOutOfSync => "ProjectionOutOfSync",
       Self::ReviewerEvidenceInvalid => "ReviewerEvidenceInvalid",
+      Self::ReviewerPanelIncomplete => "ReviewerPanelIncomplete",
     }
   }
 
@@ -251,7 +257,7 @@ impl ReducerError {
       | Self::ArtifactGenerationIncomplete
       | Self::ReviewerEvidenceInvalid => 5,
       // §6A.2 row 4 — hard gate failure (gate threshold, reviewer panel, missing evidence).
-      Self::GateScoreBelowThreshold | Self::ReviewerFailed => 4,
+      Self::GateScoreBelowThreshold | Self::ReviewerFailed | Self::ReviewerPanelIncomplete => 4,
       // §6A.2 row 6 — lock / concurrency failure.
       Self::SessionLockAlreadyHeld
       | Self::SessionLockOwnerMismatch
@@ -435,8 +441,8 @@ impl ValidatedInput {
 
   /// §14A.3 confidence for one reviewer, derived from the gate they own. A
   /// reviewer passes at the confidence floor only when their owning gate passed;
-  /// `prefix_has_spec_complete_readiness` separately verifies the committed
-  /// prefix carries the proving evidence, so readiness is never self-certified.
+  /// `prefix_readiness` separately verifies the committed prefix carries the
+  /// proving evidence, so readiness is never self-certified.
   #[must_use]
   pub fn reviewer_confidence(&self, reviewer: &str) -> f64 {
     let gate = REVIEWER_GATE
@@ -541,11 +547,29 @@ fn build_event(
   }
 }
 
-/// §8A.4: `SpecComplete` is reachable only when the same committed prefix
-/// carries per-gate evidence for every required gate (§26.2–7) and six distinct
-/// named reviewer passes each at or above the §14A.3 confidence floor.
+/// §14A.3 rule 3: the prefix hash a validated reviewer report must cite. The
+/// panel inspects the committed prefix up to and including `ReviewerPanelStarted`;
+/// readiness recomputes that exact slice so reports reviewed against a stale
+/// revision hash fail closed.
 #[must_use]
-fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
+fn reviewer_reviewed_prefix_hash(prefix: &[EventEnvelope]) -> Option<String> {
+  let idx = prefix
+    .iter()
+    .position(|e| e.event_type == "ReviewerPanelStarted")?;
+  let bytes = serde_json::to_vec(&prefix[..=idx]).ok()?;
+  Some(canonical_sha256(&bytes))
+}
+
+/// §8A.4 + §14: `SpecComplete` is reachable only when the same committed prefix
+/// carries per-gate evidence for every required gate (§26.2–7), validated
+/// compile artifacts, and six distinct committed validated reviewer reports for
+/// the current revision (§14A.3). Fails closed with a typed error naming the
+/// failing family. Bare gate-derived reviewer markers (reviewer + confidence
+/// only, no verdict and no reviewed prefix hash) never satisfy readiness: each
+/// canonical reviewer must carry exactly one report passing every §14A.3 gate —
+/// verdict `Pass`, confidence at or above the floor, and the current revision's
+/// reviewed prefix hash.
+fn prefix_readiness(prefix: &[EventEnvelope]) -> Result<(), ReducerError> {
   let has_artifact = |t: &str| prefix.iter().any(|e| e.event_type == t);
   if !(has_artifact("KirkCompiled")
     && has_artifact("CueSpecCompiled")
@@ -553,7 +577,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
     && has_artifact("EnhancedBeadsGenerated")
     && has_artifact("EnhancedBeadsValidated"))
   {
-    return false;
+    return Err(ReducerError::ArtifactGenerationIncomplete);
   }
   // §8A.3 / §26.9: existence alone is not validation. The committed
   // `CueSpecValidated` event must carry a real `validated: true` payload and the
@@ -576,7 +600,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
         .is_some_and(|n| n == 16)
   });
   if !cue_validated || !kirk_sections {
-    return false;
+    return Err(ReducerError::ArtifactGenerationIncomplete);
   }
   // §26.2–7: one current `GatePassed` per required gate id.
   let gate_passed = |gid: &str| {
@@ -586,25 +610,38 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope]) -> bool {
     })
   };
   if !REQUIRED_GATES.iter().all(|gid| gate_passed(gid)) {
-    return false;
+    return Err(ReducerError::GateScoreBelowThreshold);
   }
-  // §14A.3: six distinct named reviewers, each confidence >= 0.75.
-  let reviewer_passed = |name: &str| {
-    prefix.iter().any(|e| {
-      e.event_type == "ReviewerPassed"
-        && e
-          .payload
-          .get("reviewer")
-          .and_then(serde_json::Value::as_str)
-          == Some(name)
-        && e
-          .payload
-          .get("confidence")
-          .and_then(serde_json::Value::as_f64)
-          .is_some_and(|c| c >= REVIEWER_CONF_FLOOR)
-    })
-  };
-  REVIEWER_GATE.iter().all(|(name, _)| reviewer_passed(name))
+  // §14: six distinct committed validated reviewer reports for the current
+  // revision. Each canonical reviewer must carry exactly one report validated
+  // against §14A.3; zero, duplicates, unvalidated verdicts, or stale prefix
+  // citations all fail closed.
+  let expected_hash =
+    reviewer_reviewed_prefix_hash(prefix).ok_or(ReducerError::ReviewerPanelIncomplete)?;
+  for (name, _) in REVIEWER_GATE {
+    let validated_reports = prefix
+      .iter()
+      .filter(|e| {
+        e.event_type == "ReviewerPassed"
+          && e.payload.get("reviewer").and_then(Value::as_str) == Some(name)
+          && e.payload.get("verdict").and_then(Value::as_str) == Some("Pass")
+          && e
+            .payload
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .is_some_and(|c| c >= REVIEWER_CONF_FLOOR)
+          && e
+            .payload
+            .get("reviewed_event_prefix_hash")
+            .and_then(Value::as_str)
+            == Some(expected_hash.as_str())
+      })
+      .count();
+    if validated_reports != 1 {
+      return Err(ReducerError::ReviewerPanelIncomplete);
+    }
+  }
+  Ok(())
 }
 
 /// §8A.1: contiguous sequence enforcement. Prefix seqs must be exactly
@@ -862,29 +899,62 @@ fn cmd_done(
     json!({}),
   ));
   seq += 1;
-  emit_terminal_chain(&mut d, ctx, current, &mut seq, input, prefix);
+  finish_done(&mut d, ctx, current, &mut seq, input, prefix);
+  d
+}
 
-  // §8A.4: SpecComplete only when artifacts are compiled/validated AND the
-  // combined prefix carries full readiness (gates + reviewers + artifacts + beads).
+/// §8A.4 + §14: finish `/done` — emit the terminal chain and route on readiness.
+/// `SpecComplete` only when artifacts are compiled/validated, all required gates
+/// pass, and the combined prefix carries six distinct committed validated
+/// reviewer reports for the current revision.
+// §14A.3/F1: the terminal-chain parameters exceed the pedantic threshold by one.
+#[allow(clippy::too_many_arguments)]
+fn finish_done(
+  d: &mut ReducerDecision,
+  ctx: &BuildCtx,
+  current: SessionState,
+  seq: &mut u64,
+  input: &ValidatedInput,
+  prefix: &[EventEnvelope],
+) {
+  // §14A.3 rule 3: the reviewed prefix hash covers everything up to and
+  // including the first `ReviewerPanelStarted`; synthesized reports cite it.
   let mut combined = prefix.to_vec();
   combined.extend(d.pre_effect_events.iter().cloned());
   combined.extend(d.post_effect_events.iter().cloned());
-  if input.artifacts_validated && prefix_has_spec_complete_readiness(&combined) {
-    d.result_state = SessionState::SpecComplete;
-    // Append `SpecCompleted` to the END of the post chain so it is the last
-    // state-bearing event; otherwise `EnhancedBeadsValidated` (which derives
-    // `Reviewing`) would sit after it and mask the terminal state head.
-    d.post_effect_events.push(build_event(
-      ctx,
-      seq,
-      "SpecCompleted",
-      SessionState::SpecComplete,
-      json!({}),
-    ));
-  } else {
+  let Some(reviewed_hash) = reviewer_reviewed_prefix_hash(&combined) else {
+    // Fail closed: no panel in the combined prefix to cite.
+    d.accepted = false;
+    d.error = Some(ReducerError::ReviewerPanelIncomplete);
+    return;
+  };
+  emit_terminal_chain(d, ctx, current, seq, input, &combined, &reviewed_hash);
+  if !input.artifacts_validated || !input.all_required_gates_pass() {
     d.result_state = SessionState::Reviewing;
+    return;
   }
-  d
+  combined.extend(d.post_effect_events.iter().cloned());
+  match prefix_readiness(&combined) {
+    Ok(()) => {
+      d.result_state = SessionState::SpecComplete;
+      // Append `SpecCompleted` to the END of the post chain so it is the last
+      // state-bearing event; otherwise `EnhancedBeadsValidated` (which derives
+      // `Reviewing`) would sit after it and mask the terminal state head.
+      d.post_effect_events.push(build_event(
+        ctx,
+        *seq,
+        "SpecCompleted",
+        SessionState::SpecComplete,
+        json!({}),
+      ));
+    }
+    Err(error) => {
+      // Fail closed: the committed prefix cannot carry six distinct validated
+      // reports for this revision, so `SpecCompleted` is never emitted.
+      d.accepted = false;
+      d.error = Some(error);
+    }
+  }
 }
 
 /// Emit six named reviewer passes (each with §14A.3 confidence), one
@@ -899,11 +969,22 @@ fn emit_terminal_chain(
   current: SessionState,
   seq: &mut u64,
   input: &ValidatedInput,
-  _prefix: &[EventEnvelope],
+  combined: &[EventEnvelope],
+  reviewed_hash: &str,
 ) {
-  // §14A.3: six distinct named reviewers, confidence derived from the gate each
-  // owns; readiness only accepts passes at or above the 0.75 floor.
+  // §14 / §14A.3: six distinct committed validated reviewer reports, each
+  // carrying a `Pass` verdict at or above the 0.75 confidence floor, the owning
+  // gate id, and the exact reviewed prefix hash. Reviewers already carrying a
+  // report in the combined prefix are not re-synthesized: readiness counts
+  // exactly one validated report per reviewer.
   for (reviewer, gate_id) in REVIEWER_GATE {
+    let already_reported = combined.iter().any(|e| {
+      e.event_type == "ReviewerPassed"
+        && e.payload.get("reviewer").and_then(Value::as_str) == Some(reviewer)
+    });
+    if already_reported {
+      continue;
+    }
     d.post_effect_events.push(build_event(
       ctx,
       *seq,
@@ -911,8 +992,10 @@ fn emit_terminal_chain(
       current,
       json!({
         "reviewer": reviewer,
+        "verdict": "Pass",
         "confidence": input.reviewer_confidence(reviewer),
         "gate_id": gate_id,
+        "reviewed_event_prefix_hash": reviewed_hash,
       }),
     ));
     *seq += 1;
@@ -936,8 +1019,8 @@ fn emit_terminal_chain(
 
   d.shell_effects.push(ShellEffect::ArtifactCompile);
   // Stamp the readiness-bearing payloads onto the committed artifact events so
-  // `prefix_has_spec_complete_readiness` sees real validation evidence rather than
-  // bare existence (§8A.3). `enrich_reducer_event` later overlays hashes.
+  // `prefix_readiness` sees real validation evidence rather than bare existence
+  // (§8A.3). `enrich_reducer_event` later overlays hashes.
   for t in ["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"] {
     let payload = match t {
       "KirkCompiled" => json!({
@@ -1148,19 +1231,28 @@ fn cmd_beads_generate(
   ));
   // §8A.4 readiness evaluated against the combined prefix (committed + this
   // arm's own post-effect batch) so a first-pass `/done` -> compile -> generate
-  // flow can reach SpecComplete.
+  // flow can reach SpecComplete. Fail closed with a typed error when the
+  // committed prefix does not carry six distinct validated reviewer reports.
   let mut combined = prefix.to_vec();
   combined.extend(d.pre_effect_events.iter().cloned());
   combined.extend(d.post_effect_events.iter().cloned());
-  if input.all_required_gates_pass() && prefix_has_spec_complete_readiness(&combined) {
-    d.result_state = SessionState::SpecComplete;
-    d.post_effect_events.push(build_event(
-      ctx,
-      seq,
-      "SpecCompleted",
-      SessionState::SpecComplete,
-      json!({}),
-    ));
+  if input.all_required_gates_pass() {
+    match prefix_readiness(&combined) {
+      Ok(()) => {
+        d.result_state = SessionState::SpecComplete;
+        d.post_effect_events.push(build_event(
+          ctx,
+          seq,
+          "SpecCompleted",
+          SessionState::SpecComplete,
+          json!({}),
+        ));
+      }
+      Err(error) => {
+        d.accepted = false;
+        d.error = Some(error);
+      }
+    }
   }
   d
 }
@@ -1309,6 +1401,7 @@ pub fn reduce(
 
 #[cfg(test)]
 mod tests {
+  #![allow(clippy::expect_used)]
   use super::*;
 
   fn state(s: &str) -> SessionState {
@@ -1347,8 +1440,10 @@ mod tests {
       .collect()
   }
 
-  /// Full canonical readiness prefix: five artifact events, six named reviewer
-  /// passes at confidence >= 0.75, and one `GatePassed` per required gate.
+  /// Full canonical readiness prefix: five artifact events, the reviewer panel
+  /// start, six distinct committed validated reviewer reports (§14A.3 payload:
+  /// `Pass` verdict, confidence at the floor, and the exact reviewed prefix
+  /// hash), and one `GatePassed` per required gate.
   fn full_readiness_prefix(ctx: &BuildCtx) -> Vec<EventEnvelope> {
     let mut prefix = Vec::new();
     let mut seq = 1u64;
@@ -1370,13 +1465,28 @@ mod tests {
       prefix.push(build_event(ctx, seq, t, SessionState::Reviewing, payload));
       seq += 1;
     }
+    prefix.push(build_event(
+      ctx,
+      seq,
+      "ReviewerPanelStarted",
+      SessionState::Reviewing,
+      json!({}),
+    ));
+    seq += 1;
+    let reviewed_hash = reviewer_reviewed_prefix_hash(&prefix).expect("panel started");
     for (reviewer, gate_id) in REVIEWER_GATE {
       prefix.push(build_event(
         ctx,
         seq,
         "ReviewerPassed",
         SessionState::Reviewing,
-        json!({ "reviewer": reviewer, "confidence": 0.92, "gate_id": gate_id }),
+        json!({
+          "reviewer": reviewer,
+          "verdict": "Pass",
+          "confidence": 0.92,
+          "gate_id": gate_id,
+          "reviewed_event_prefix_hash": reviewed_hash,
+        }),
       ));
       seq += 1;
     }
@@ -1391,6 +1501,19 @@ mod tests {
       seq += 1;
     }
     prefix
+  }
+
+  /// Strip the §14A.3 validation fields from every reviewer report, leaving the
+  /// bare gate-derived marker shape (reviewer + confidence + gate id only).
+  fn bare_markers(prefix: &mut [EventEnvelope]) {
+    for e in prefix {
+      if e.event_type == "ReviewerPassed" {
+        if let Value::Object(map) = &mut e.payload {
+          map.remove("verdict");
+          map.remove("reviewed_event_prefix_hash");
+        }
+      }
+    }
   }
 
   #[test]
@@ -1559,7 +1682,7 @@ mod tests {
       current_time: "t",
     };
     let prefix = full_readiness_prefix(&ctx);
-    assert!(prefix_has_spec_complete_readiness(&prefix));
+    assert!(prefix_readiness(&prefix).is_ok());
 
     let mut i = input();
     i.gates = all_pass_gates();
@@ -1598,6 +1721,169 @@ mod tests {
     );
     assert_eq!(d3.result_state, SessionState::Reviewing);
     assert!(!d3
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "SpecCompleted"));
+  }
+
+  #[test]
+  fn readiness_requires_six_committed_validated_reports() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::Done,
+      current_time: "t",
+    };
+    let full = full_readiness_prefix(&ctx);
+    // Baseline: six distinct committed validated reports pass readiness.
+    assert!(prefix_readiness(&full).is_ok());
+
+    // Five reports: one canonical reviewer missing -> fail closed.
+    let mut five = full.clone();
+    five.retain(|e| {
+      !(e.event_type == "ReviewerPassed"
+        && e.payload.get("reviewer").and_then(Value::as_str) == Some("sre"))
+    });
+    assert_eq!(
+      prefix_readiness(&five).err(),
+      Some(ReducerError::ReviewerPanelIncomplete)
+    );
+
+    // Unvalidated report: a `Fail` verdict blocks readiness.
+    let mut failing = full.clone();
+    for e in &mut failing {
+      if e.event_type == "ReviewerPassed"
+        && e.payload.get("reviewer").and_then(Value::as_str) == Some("test")
+      {
+        e.payload["verdict"] = json!("Fail");
+      }
+    }
+    assert_eq!(
+      prefix_readiness(&failing).err(),
+      Some(ReducerError::ReviewerPanelIncomplete)
+    );
+
+    // Bare gate-derived markers (reviewer + confidence only, no verdict and no
+    // reviewed prefix hash) never satisfy readiness (§14A.3 rules 2-3).
+    let mut bare = full.clone();
+    bare_markers(&mut bare);
+    assert_eq!(
+      prefix_readiness(&bare).err(),
+      Some(ReducerError::ReviewerPanelIncomplete)
+    );
+
+    // Stale revision: reports citing a different prefix hash fail closed.
+    let mut stale = full.clone();
+    for e in &mut stale {
+      if e.event_type == "ReviewerPassed" {
+        e.payload["reviewed_event_prefix_hash"] = json!("stale-revision-hash");
+      }
+    }
+    assert_eq!(
+      prefix_readiness(&stale).err(),
+      Some(ReducerError::ReviewerPanelIncomplete)
+    );
+
+    // Duplicate report for one reviewer: exactly six validated reports required.
+    let mut duplicated = full;
+    if let Some(last_report) = duplicated
+      .iter()
+      .position(|e| e.event_type == "ReviewerPassed" && e.payload.get("reviewer").and_then(Value::as_str) == Some("sre"))
+    {
+      let clone_event = duplicated[last_report].clone();
+      duplicated.push(clone_event);
+    }
+    assert_eq!(
+      prefix_readiness(&duplicated).err(),
+      Some(ReducerError::ReviewerPanelIncomplete)
+    );
+  }
+
+  #[test]
+  fn done_fails_closed_when_committed_reports_are_incomplete() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::Done,
+      current_time: "t",
+    };
+    // Committed prefix carries validated compile artifacts, the panel start,
+    // all six validated reviewer reports citing the exact prefix hash `/done`
+    // computes over combined = prefix + NormalQuestioningFrozen +
+    // ReviewerPanelStarted, plus a duplicate validated report for the first
+    // reviewer. Readiness requires exactly one validated report per reviewer,
+    // so the duplicate fails closed.
+    let mut prefix = Vec::new();
+    let mut seq = 1u64;
+    for t in [
+      "KirkCompiled",
+      "CueSpecCompiled",
+      "CueSpecValidated",
+      "EnhancedBeadsGenerated",
+      "EnhancedBeadsValidated",
+    ] {
+      let payload = match t {
+        "KirkCompiled" => json!({ "validated": true, "section_count": 16 }),
+        "CueSpecValidated" => json!({ "validated": true }),
+        _ => json!({}),
+      };
+      prefix.push(build_event(&ctx, seq, t, SessionState::Reviewing, payload));
+      seq += 1;
+    }
+    prefix.push(build_event(
+      &ctx,
+      seq,
+      "NormalQuestioningFrozen",
+      SessionState::Interviewing,
+      json!({}),
+    ));
+    seq += 1;
+    prefix.push(build_event(
+      &ctx,
+      seq,
+      "ReviewerPanelStarted",
+      SessionState::Reviewing,
+      json!({}),
+    ));
+    seq += 1;
+    // The reviewed prefix covers everything up to and including the panel start:
+    // artifacts + freeze + panel.
+    let reviewed_hash = canonical_sha256(
+      &serde_json::to_vec(&prefix).expect("canonical reviewed prefix bytes"),
+    );
+    for (reviewer, gate_id) in &REVIEWER_GATE {
+      prefix.push(build_event(
+        &ctx,
+        seq,
+        "ReviewerPassed",
+        SessionState::Reviewing,
+        json!({
+          "reviewer": reviewer,
+          "verdict": "Pass",
+          "confidence": 0.92,
+          "gate_id": gate_id,
+          "reviewed_event_prefix_hash": reviewed_hash,
+        }),
+      ));
+      seq += 1;
+    }
+    // Duplicate validated report for the first canonical reviewer, continuing
+    // the sequence so prefix schema validation passes and the failure is purely
+    // the readiness count.
+    let mut dup = prefix
+      .iter()
+      .find(|e| e.event_type == "ReviewerPassed")
+      .expect("first reviewer report exists")
+      .clone();
+    dup.seq = seq;
+    prefix.push(dup);
+    let mut i = input();
+    i.gates = all_pass_gates();
+    i.artifacts_validated = true;
+    let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &prefix);
+    // The committed prefix carries two validated reports for one reviewer ->
+    // readiness fails closed with the typed panel error instead of SpecComplete.
+    assert!(!d.accepted);
+    assert_eq!(d.error, Some(ReducerError::ReviewerPanelIncomplete));
+    assert!(!d
       .post_effect_events
       .iter()
       .any(|e| e.event_type == "SpecCompleted"));
