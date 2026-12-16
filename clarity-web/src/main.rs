@@ -348,7 +348,7 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
   let result = store
     .append_batch_sync_all(&[lock, event.clone()])
     .map_err(|error| write_failure(CMD, &session_id, &error));
-  let _ = store.release_session_lock(&session_id);
+  let _ = store.release_session_lock_force(&session_id);
   result?;
   interview::summary(CMD, &session_id, &[event])
 }
@@ -854,6 +854,25 @@ fn ai_failure(
     ClarityError::UnsafePathRejected { path, reason } => (
       format!("Unsafe path rejected ({path}): {reason}"),
       "Check CLARITY_FJALL_ROOT and the export target for traversal or symlink escapes.",
+    ),
+    ClarityError::SessionLockOwnerMismatch {
+      session_id,
+      attempted_owner_token,
+    } => (
+      format!(
+        "Session lock {session_id} is owned by another writer (attempted owner token {attempted_owner_token})."
+      ),
+      "Re-acquire the session lock with the current owner token, then retry.",
+    ),
+    ClarityError::SessionLockExpiredDuringCommand {
+      session_id,
+      owner_token,
+      expired_at,
+    } => (
+      format!(
+        "Session lock for {session_id} (owner {owner_token}) expired during the command at {expired_at}."
+      ),
+      "Re-acquire the session lock and re-run the command.",
     ),
     ClarityError::Internal(_) | ClarityError::Io(_) | ClarityError::Serialization(_) => (
       format!("Clarity failure during AI boundary handling: {error}"),

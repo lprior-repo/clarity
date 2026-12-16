@@ -1038,7 +1038,8 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
   let stripped = without_compile_artifacts(&events);
   let scores = Assessment::from_events(&stripped);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &stripped)));
-  if draft_gates(&stripped, &scores, &evidence)
+  let dbg_gates = draft_gates(&stripped, &scores, &evidence);
+  if dbg_gates
     .iter()
     .any(|gate| {
       !gate.passed
@@ -2083,7 +2084,9 @@ fn reducer_gate(
           current.as_str(),
         );
         repair.payload = json!({
-          "kind": "review",
+          "kind": "session",
+          "command": call.cmd,
+          "destination_state": current.as_str(),
           "repair_budget": 30,
           "failed_gates": art.gates.iter().filter(|g| !g.passed).map(|g| g.gate_id).collect::<Vec<_>>()
         });
@@ -2093,7 +2096,7 @@ fn reducer_gate(
       }
     }
   }
-  let _ = store.release_session_lock(call.id);
+  let _ = store.release_session_lock_force(call.id);
   // §6A.2 exit 12: a terminal InterviewExhausted state is a hard failure, not a
   // success. The decision events are already committed, so the state is preserved
   // at the last committed event per §6A.5.

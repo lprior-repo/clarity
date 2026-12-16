@@ -517,7 +517,7 @@ fn build_event(
   payload_extra: Value,
 ) -> EventEnvelope {
   let mut payload = json!({
-    "kind": "session",
+    "kind": crate::storage::fjall_event_store::event_kind_for(event_type),
     "command": ctx.command.as_str(),
     "destination_state": destination_state.as_str(),
   });

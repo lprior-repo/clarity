@@ -45,6 +45,7 @@ pub use types::{tables, AnswerRecord, Confidence, ExtractionCache, LatticeCache,
 #[cfg(not(target_arch = "wasm32"))]
 pub use fjall_event_store::{
   canonical_sha256, event_key, seal_event, EventEnvelope, FjallEventStore, FjallStoreError,
+  LockMutation, SessionLock, SessionLockGuard,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

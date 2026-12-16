@@ -150,6 +150,43 @@ pub enum FjallStoreError {
     owner_token_hash: String,
   },
 
+  /// §21: a non-owner presented an `owner_token` that does not match the stored
+  /// lock record. The token is the sole owner authority; `owner_pid` and
+  /// `hostname` are diagnostic and never grant release/refresh rights.
+  #[error("session lock {session_id} is owned by another writer (attempted owner token {attempted_owner_token})")]
+  SessionLockOwnerMismatch {
+    session_id: String,
+    attempted_owner_token: String,
+  },
+
+  /// §8A.3: the lock expired during a command before commit. The command fails
+  /// with this error and appends no mutation events; the caller must re-acquire.
+  #[error("session lock for {session_id} expired during the command (owner {owner_token}, expired at {expired_at})")]
+  SessionLockExpiredDuringCommand {
+    session_id: String,
+    owner_token: String,
+    expired_at: String,
+  },
+
+  /// §21: the lock refresh could not be applied (no lock held, or the record
+  /// moved out from under the mutation).
+  #[error("session lock refresh failed for {session_id} (owner {owner_token}): {reason}")]
+  SessionLockRefreshFailed {
+    session_id: String,
+    owner_token: String,
+    reason: String,
+  },
+
+  /// §21: compare-and-set conflict — the stored lock record changed between the
+  /// read and the commit (epoch mismatch), so the mutation is rejected instead
+  /// of silently overwriting the concurrent writer's update.
+  #[error("session lock {session_id} CAS conflict: expected epoch {expected_epoch}, found {actual_epoch}")]
+  SessionLockCasConflict {
+    session_id: String,
+    expected_epoch: u64,
+    actual_epoch: u64,
+  },
+
   /// §18A.1: a stored envelope payload violates `schemas/events.cue`.
   #[error("event payload at sequence {seq} violates schemas/events.cue: {reason}")]
   EventPayloadSchemaInvalid { seq: u64, reason: String },
@@ -171,6 +208,35 @@ impl From<fjall::Error> for FjallStoreError {
   }
 }
 
+impl From<FjallStoreError> for crate::domain::error::ClarityError {
+  /// §21/§6A.2: map the lock-concurrency storage errors onto the domain error
+  /// taxonomy so the CLI exit envelope and the event log agree on one identity.
+  /// Lock/concurrency failures map to exit 6; corruption and other storage
+  /// failures map to exit 7 (`StorageCorruptionDetected` / internal).
+  fn from(error: FjallStoreError) -> Self {
+    use crate::domain::error::ClarityError;
+    match error {
+      FjallStoreError::SessionLockOwnerMismatch {
+        session_id,
+        attempted_owner_token,
+      } => ClarityError::SessionLockOwnerMismatch {
+        session_id,
+        attempted_owner_token,
+      },
+      FjallStoreError::SessionLockExpiredDuringCommand {
+        session_id,
+        owner_token,
+        expired_at,
+      } => ClarityError::SessionLockExpiredDuringCommand {
+        session_id,
+        owner_token,
+        expired_at,
+      },
+      other => ClarityError::Internal(other.to_string()),
+    }
+  }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EventEnvelope {
   pub session_id: String,
@@ -187,12 +253,40 @@ pub struct EventEnvelope {
 }
 
 /// Single-writer session lock persisted in the `locks` keyspace.
+///
+/// §21 (`MASTER_DOC.md`): `owner_token` is the SOLE owner authority — a
+/// non-owner release/refresh fails with `SessionLockOwnerMismatch` regardless
+/// of `owner_pid` or `hostname`, which are diagnostic hints only. `epoch` is
+/// the compare-and-set version: every mutation increments it, and a commit
+/// whose stored record no longer carries the epoch the mutation was built on
+/// fails with `SessionLockCasConflict` instead of silently losing an update.
+///
+/// `session_id`, `owner_token`, `epoch` and `refreshed_at` are `serde(default)`
+/// so lock records written before §21 (which carried only the hash/pid/hostname
+/// and timestamps) still decode; a record decoded without them simply has an
+/// empty token and epoch 0 until the next mutation rewrites it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionLock {
+  /// §21: the session this lock guards (diagnostic; the keyspace key is the
+  /// authoritative binding).
+  #[serde(default)]
+  pub session_id: String,
+  /// §21: the owner authority token (UUID, string form). Only a caller
+  /// presenting this exact token may refresh or release the lock.
+  #[serde(default)]
+  pub owner_token: String,
+  /// §21 compare-and-set epoch: incremented by every lock mutation so a commit
+  /// built on a stale read is rejected instead of overwriting a concurrent one.
+  #[serde(default)]
+  pub epoch: u64,
   pub owner_token_hash: String,
   pub owner_pid: u32,
   pub hostname: String,
   pub acquired_at: String,
+  /// §19A.3: refresh timestamp, set by the refresh mutation; `None` until the
+  /// lock is first refreshed.
+  #[serde(default)]
+  pub refreshed_at: Option<String>,
   pub expires_at: String,
   /// §18A.1 stored-value schema version, stamped at construction.
   #[serde(default)]
@@ -241,6 +335,159 @@ pub struct FjallEventStore {
   projection_status: fjall::Keyspace,
   bd_mappings: fjall::Keyspace,
   derived_index: fjall::Keyspace,
+}
+
+/// §18A.1/§21: decode a stored lock record. A corrupt value — bad JSON or a
+/// corrupt `expires_at` that is not a valid RFC 3339 timestamp — fails the
+/// mutating command closed with [`FjallStoreError::StorageCorruptionDetected`]
+/// instead of being treated as expired or absent. Lock records carry no event
+/// sequence, so `seq` is 0.
+fn decode_lock(value: &[u8]) -> Result<SessionLock, FjallStoreError> {
+  let lock: SessionLock = serde_json::from_slice(value).map_err(|error| {
+    FjallStoreError::StorageCorruptionDetected {
+      seq: 0,
+      reason: format!("session lock value is corrupt: {error}"),
+    }
+  })?;
+  // §21: a lock whose `expires_at` is not a valid RFC 3339 timestamp is
+  // corruption, not an expired lock; fail the mutating command closed.
+  if chrono::DateTime::parse_from_rfc3339(&lock.expires_at).is_err() {
+    return Err(FjallStoreError::StorageCorruptionDetected {
+      seq: 0,
+      reason: format!("session lock expires_at is corrupt: {:?}", lock.expires_at),
+    });
+  }
+  Ok(lock)
+}
+
+/// §21: whether the stored lock has expired at `now`. Callers must have decoded
+/// the record first ([`decode_lock`] guarantees `expires_at` parses), so the
+/// re-parse here always succeeds; an unparseable value would be corruption
+/// caught at decode time, never silently treated as expired.
+fn lock_expired(lock: &SessionLock, now: chrono::DateTime<Utc>) -> bool {
+  chrono::DateTime::parse_from_rfc3339(&lock.expires_at)
+    .is_ok_and(|instant| instant.timestamp() < now.timestamp())
+}
+
+/// §21: compute the new lock record for an acquire, given the stored record (if
+/// any) and `now`. A live lock held by another owner token is rejected with
+/// [`FjallStoreError::SessionLockConflict`]; an expired or absent lock is
+/// stolen/created with a fresh `owner_token` and a bumped CAS `epoch`. Shared
+/// by [`FjallEventStore::acquire_session_lock`] and the atomic decision batch so
+/// both enforce identical authority.
+fn compute_acquire(
+  session_id: &str,
+  owner_pid: u32,
+  stored: Option<&SessionLock>,
+  now: chrono::DateTime<Utc>,
+  ttl: chrono::Duration,
+) -> Result<SessionLock, FjallStoreError> {
+  let mut lock = match stored {
+    Some(existing) => {
+      if !lock_expired(existing, now) {
+        // §21: authority is `owner_token`; any live lock held by another token
+        // rejects the acquire regardless of pid or hostname.
+        return Err(FjallStoreError::SessionLockConflict {
+          owner_pid: existing.owner_pid,
+          owner_token_hash: existing.owner_token_hash.clone(),
+        });
+      }
+      // §21 stale-lock steal: the old lock is expired; the CAS epoch bump below
+      // is re-checked against the stored record at commit time.
+      existing.clone()
+    }
+    None => SessionLock {
+      session_id: String::new(),
+      owner_token: String::new(),
+      epoch: 0,
+      owner_token_hash: String::new(),
+      owner_pid,
+      hostname: String::new(),
+      acquired_at: String::new(),
+      refreshed_at: None,
+      expires_at: String::new(),
+      schema_version: LOCK_SCHEMA_VERSION.to_string(),
+    },
+  };
+  let token = Uuid::new_v4();
+  lock.session_id = session_id.to_string();
+  lock.owner_token = token.to_string();
+  // §21 CAS epoch: every mutation of the lock record bumps the version so a
+  // commit built on a stale read is rejected instead of overwriting.
+  lock.epoch = lock.epoch.saturating_add(1);
+  lock.owner_token_hash = canonical_sha256(token.as_bytes());
+  lock.owner_pid = owner_pid;
+  lock.hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+  lock.acquired_at = now.to_rfc3339();
+  lock.refreshed_at = None;
+  lock.expires_at = (now + ttl).to_rfc3339();
+  lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
+  Ok(lock)
+}
+
+/// §21 release-on-error guard: holds an acquired session lock and releases it
+/// when the guard drops — on every return path, including `?` error propagation
+/// and panics. A command that fails mid-flight must not leave the lock held
+/// (§8A.2 abort row commits `SessionLockReleased`; this is the error-path
+/// equivalent). Release errors are ignored: the guard is best-effort cleanup.
+pub struct SessionLockGuard<'a> {
+  store: &'a FjallEventStore,
+  session_id: String,
+  lock: Option<SessionLock>,
+}
+
+impl<'a> SessionLockGuard<'a> {
+  /// Build a guard that releases `lock` (owned by `session_id`) on drop.
+  pub fn new(store: &'a FjallEventStore, lock: SessionLock) -> Self {
+    Self {
+      store,
+      session_id: lock.session_id.clone(),
+      lock: Some(lock),
+    }
+  }
+
+  /// Take the lock out of the guard, disabling the drop-time release (used when
+  /// the caller commits the release itself in the same batch as events).
+  pub fn disable(&mut self) -> Option<SessionLock> {
+    self.lock.take()
+  }
+}
+
+impl Drop for SessionLockGuard<'_> {
+  fn drop(&mut self) {
+    if let Some(lock) = self.lock.take() {
+      let _ = self.store.release_session_lock(&self.session_id, &lock);
+    }
+  }
+}
+
+/// §21: the lock mutation committed atomically with decision events inside one
+/// Fjall batch (`MASTER_DOC` §21: "Mutating commands must acquire or refresh the
+/// domain lock in the same Fjall write batch that appends events"). Every
+/// variant is validated against the stored lock record and CAS-guarded: the
+/// commit is rejected when the stored record moved between the read and the
+/// commit, so a concurrent writer's update is never silently lost.
+#[derive(Debug, Clone)]
+pub enum LockMutation {
+  /// Acquire a fresh lock, or steal an expired one. The stored record is read
+  /// by the batch itself; a live lock held by another token is rejected with
+  /// [`FjallStoreError::SessionLockConflict`].
+  Acquire {
+    owner_pid: u32,
+    ttl: chrono::Duration,
+  },
+  /// Extend the expiry of the lock held by `owner_token`. Owner-token
+  /// authority; the stored record must still carry `expected_epoch` (CAS
+  /// lost-update prevention) and must not be expired
+  /// ([`FjallStoreError::SessionLockExpiredDuringCommand`]).
+  Refresh {
+    owner_token: Uuid,
+    expected_epoch: u64,
+    ttl: chrono::Duration,
+  },
+  /// Remove the lock held by `owner_token` (owner-token authority). Idempotent
+  /// when no lock is held.
+  Release { owner_token: Uuid },
 }
 
 impl FjallEventStore {
@@ -295,7 +542,37 @@ impl FjallEventStore {
   /// Rejects empty, oversized, mixed-session, non-contiguous or stale batches.
   /// A persistence error requires reopening and checking the committed head.
   pub fn append_batch_sync_all(&self, events: &[EventEnvelope]) -> Result<(), FjallStoreError> {
-    self.append_with_sync(events, &[], |db| db.persist(fjall::PersistMode::SyncAll))
+    self.append_with_sync(events, &[], None, |db| db.persist(fjall::PersistMode::SyncAll))
+  }
+
+  /// Commit a lock mutation (acquire / refresh / release) together with its
+  /// decision events and derived-index updates in ONE Fjall batch (§21):
+  /// "Mutating commands must acquire or refresh the domain lock in the same
+  /// Fjall write batch that appends events". The lock record is validated
+  /// against the stored record BEFORE the event head is read and the CAS is
+  /// re-checked immediately before commit, so lock events, derived state and
+  /// the lock record commit atomically and a concurrent update is rejected
+  /// instead of silently lost.
+  ///
+  /// # Errors
+  ///
+  /// Propagates every [`FjallEventStore::append_decision_batch_sync_all`]
+  /// rejection, plus the §21 lock authority errors
+  /// ([`FjallStoreError::SessionLockConflict`],
+  /// [`FjallStoreError::SessionLockOwnerMismatch`],
+  /// [`FjallStoreError::SessionLockCasConflict`],
+  /// [`FjallStoreError::SessionLockExpiredDuringCommand`],
+  /// [`FjallStoreError::SessionLockRefreshFailed`]) and a corrupt lock record
+  /// ([`FjallStoreError::StorageCorruptionDetected`]).
+  pub fn append_lock_decision_batch_sync_all(
+    &self,
+    lock_plan: &LockMutation,
+    events: &[EventEnvelope],
+    derived: &[DerivedIndexEntry],
+  ) -> Result<(), FjallStoreError> {
+    self.append_with_sync(events, derived, Some(lock_plan), |db| {
+      db.persist(fjall::PersistMode::SyncAll)
+    })
   }
 
   /// Commit decision events plus their derived-index updates in ONE Fjall
@@ -317,7 +594,7 @@ impl FjallEventStore {
     events: &[EventEnvelope],
     derived: &[DerivedIndexEntry],
   ) -> Result<(), FjallStoreError> {
-    self.append_with_sync(events, derived, |db| {
+    self.append_with_sync(events, derived, None, |db| {
       db.persist(fjall::PersistMode::SyncAll)
     })
   }
@@ -357,6 +634,7 @@ impl FjallEventStore {
     &self,
     events: &[EventEnvelope],
     derived: &[DerivedIndexEntry],
+    lock_plan: Option<&LockMutation>,
     sync: impl FnOnce(&fjall::Database) -> Result<(), fjall::Error>,
   ) -> Result<(), FjallStoreError> {
     let event = events
@@ -380,6 +658,27 @@ impl FjallEventStore {
     if !*writable {
       return Err(FjallStoreError::WriterUnavailable);
     }
+    // §21: acquire or refresh the domain lock in the SAME batch as the events,
+    // validated BEFORE the event head is read (acquire-before-head-read). The
+    // mutation is checked against the stored lock record here; the CAS is
+    // re-checked again immediately before commit so a concurrent update is
+    // rejected instead of silently lost.
+    let lock_plan = match lock_plan {
+      Some(mutation) => {
+        let session_id = event.session_id.clone();
+        let now = Utc::now();
+        let stored = self
+          .locks
+          .get(&session_key_prefix(&session_id))
+          .map_err(FjallStoreError::from)?
+          .map(|value| decode_lock(value.as_ref()))
+          .transpose()?;
+        let new_lock =
+          self.apply_lock_mutation(&session_id, mutation, stored.as_ref(), now)?;
+        Some((session_id, mutation, new_lock))
+      }
+      None => None,
+    };
     // Read the head event once: it seeds both the sequence check and the hash
     // chain (the first appended event links to the existing head's hash).
     let head_guard = self
@@ -415,9 +714,9 @@ impl FjallEventStore {
     let mut prev_hash = head_hash;
     let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for item in events {
-      // §18A.1: payloads are validated against `schemas/events.cue` before
-      // anything is committed.
-      validate_event_payload(&item.payload).map_err(|reason| {
+      // §18A.1/§17A.5: payloads are validated against `schemas/events.cue`
+      // (closed event union + kind constraints) before anything is committed.
+      validate_event_payload(&item.event_type, &item.payload).map_err(|reason| {
         FjallStoreError::EventPayloadSchemaInvalid {
           seq: item.seq,
           reason,
@@ -486,6 +785,68 @@ impl FjallEventStore {
         value,
       );
     }
+    // §21: commit the lock record in the SAME batch as the events and derived
+    // state. The CAS is re-checked against the stored record immediately before
+    // commit so a concurrent update is rejected instead of silently lost.
+    if let Some((session_id, mutation, new_lock)) = &lock_plan {
+      let stored = self
+        .locks
+        .get(&session_key_prefix(session_id))
+        .map_err(FjallStoreError::from)?
+        .map(|value| decode_lock(value.as_ref()))
+        .transpose()?;
+      match mutation {
+        LockMutation::Refresh {
+          owner_token,
+          expected_epoch,
+          ..
+        } => match &stored {
+          Some(s) if s.owner_token == owner_token.to_string() && s.epoch == *expected_epoch => {}
+          Some(s) => {
+            return Err(FjallStoreError::SessionLockCasConflict {
+              session_id: session_id.clone(),
+              expected_epoch: *expected_epoch,
+              actual_epoch: s.epoch,
+            });
+          }
+          None => {
+            return Err(FjallStoreError::SessionLockRefreshFailed {
+              session_id: session_id.clone(),
+              owner_token: owner_token.to_string(),
+              reason: "no lock is held".to_string(),
+            });
+          }
+        },
+        LockMutation::Release { owner_token } => {
+          if let Some(s) = &stored {
+            if s.owner_token != owner_token.to_string() {
+              return Err(FjallStoreError::SessionLockOwnerMismatch {
+                session_id: session_id.clone(),
+                attempted_owner_token: owner_token.to_string(),
+              });
+            }
+          }
+        }
+        LockMutation::Acquire { .. } => {}
+      }
+      match new_lock {
+        Some(lock) => {
+          let value = serde_json::to_vec(lock).map_err(|error| FjallStoreError::Serialization {
+            message: error.to_string(),
+          })?;
+          // §18A.1 locks keyspace cap: reject an oversized lock record.
+          if value.len() > MAX_LOCK_VALUE_BYTES {
+            return Err(FjallStoreError::LockValueTooLarge {
+              size_bytes: value.len(),
+            });
+          }
+          batch.insert(&self.locks, session_key_prefix(session_id), value);
+        }
+        None => {
+          batch.remove(&self.locks, session_key_prefix(session_id));
+        }
+      }
+    }
     let attempted = source_seq;
     if let Err(error) = batch.commit().and_then(|()| sync(&self.db)) {
       // The commit may already be visible. Force a reopen before any new write.
@@ -500,13 +861,19 @@ impl FjallEventStore {
     Ok(())
   }
 
-  /// Acquire the single-writer session lock with a 15 minute TTL and CAS.
+  /// Acquire the single-writer session lock with a 15 minute TTL (§21).
+  ///
+  /// §21 authority: `owner_token` (a fresh UUID) is the sole owner authority;
+  /// `owner_pid` and `hostname` are diagnostic only. A live lock held under a
+  /// different token rejects the acquire with [`FjallStoreError::SessionLockConflict`];
+  /// an expired lock is stolen with a compare-and-set epoch bump.
   ///
   /// # Errors
   ///
-  /// Returns [`FjallStoreError::SessionLockConflict`] when a live lock owned by
-  /// another process exists, or a storage error when the lock cannot be read or
-  /// written.
+  /// Returns [`FjallStoreError::SessionLockConflict`] when a live lock held by
+  /// another owner token exists, [`FjallStoreError::StorageCorruptionDetected`]
+  /// when the stored record is corrupt (including a corrupt `expires_at`), or a
+  /// storage error when the lock cannot be read or written.
   pub fn acquire_session_lock(
     &self,
     session_id: &str,
@@ -520,51 +887,255 @@ impl FjallEventStore {
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
     let now = Utc::now();
+    // §18A.1/§21: decode through `decode_lock` so a corrupt record (bad JSON or
+    // a corrupt `expires_at`) fails the mutating command closed with
+    // StorageCorruptionDetected instead of being treated as expired or absent.
     let stored = self
       .locks
       .get(&key)
       .map_err(FjallStoreError::from)?
-      .map(|value| -> Result<SessionLock, FjallStoreError> {
-        serde_json::from_slice(value.as_ref()).map_err(|error| {
-          // §18A.1: a corrupt lock value fails the mutating command with
-          // StorageCorruptionDetected rather than a plain serialization error.
-          // Lock records carry no event sequence, so seq is 0.
-          FjallStoreError::StorageCorruptionDetected {
-            seq: 0,
-            reason: format!("session lock value is corrupt: {error}"),
-          }
-        })
-      })
+      .map(|value| decode_lock(value.as_ref()))
       .transpose()?;
-    let mut lock = match stored {
-      Some(existing) => {
-        let expired = chrono::DateTime::parse_from_rfc3339(&existing.expires_at)
-          .map_or(true, |instant| instant.timestamp() < now.timestamp());
-        if !expired && existing.owner_pid != owner_pid {
-          return Err(FjallStoreError::SessionLockConflict {
-            owner_pid: existing.owner_pid,
-            owner_token_hash: existing.owner_token_hash,
-          });
-        }
-        existing
-      }
-      None => SessionLock {
-        owner_token_hash: String::new(),
-        owner_pid,
-        hostname: String::new(),
-        acquired_at: String::new(),
-        expires_at: String::new(),
-        schema_version: LOCK_SCHEMA_VERSION.to_string(),
-      },
-    };
-    let token = Uuid::new_v4();
-    lock.owner_token_hash = canonical_sha256(token.as_bytes());
-    lock.owner_pid = owner_pid;
-    lock.hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
-    lock.acquired_at = now.to_rfc3339();
-    lock.expires_at = (now + chrono::Duration::minutes(15)).to_rfc3339();
+    let lock = compute_acquire(
+      session_id,
+      owner_pid,
+      stored.as_ref(),
+      now,
+      chrono::Duration::minutes(15),
+    )?;
+    self.commit_lock_record(&key, &lock)?;
+    drop(writable);
+    Ok(lock)
+  }
+
+  /// Read and decode the stored lock record for one session (§21).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`FjallStoreError::StorageCorruptionDetected`] when the stored
+  /// record is corrupt (bad JSON or a corrupt `expires_at`), or a storage error
+  /// when the record cannot be read. `Ok(None)` when no lock is held.
+  pub fn read_session_lock(&self, session_id: &str) -> Result<Option<SessionLock>, FjallStoreError> {
+    let key = session_key_prefix(session_id);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self
+      .locks
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| decode_lock(value.as_ref()))
+      .transpose()
+  }
+
+  /// Refresh the session lock held by the caller's snapshot (§21).
+  ///
+  /// §21 owner authority: the stored record must still carry `expected`'s exact
+  /// `owner_token`; a mismatch fails with
+  /// [`FjallStoreError::SessionLockOwnerMismatch`]. The compare-and-set epoch
+  /// must still match (`SessionLockCasConflict`), and the lock must not have
+  /// expired during the command (`SessionLockExpiredDuringCommand`, §8A.3). On
+  /// success the epoch is bumped and the expiry extended by `ttl`.
+  ///
+  /// # Errors
+  ///
+  /// [`FjallStoreError::SessionLockRefreshFailed`] when no lock is held,
+  /// `SessionLockOwnerMismatch` on a token mismatch, `SessionLockCasConflict`
+  /// on an epoch mismatch, `SessionLockExpiredDuringCommand` when the lock
+  /// expired, or a storage error on read/write failure.
+  pub fn refresh_session_lock(
+    &self,
+    session_id: &str,
+    expected: &SessionLock,
+    ttl: chrono::Duration,
+  ) -> Result<SessionLock, FjallStoreError> {
+    let key = session_key_prefix(session_id);
+    let writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    let now = Utc::now();
+    let stored = self
+      .locks
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| decode_lock(value.as_ref()))
+      .transpose()?;
+    let mut lock =
+      self.validate_lock_refresh(session_id, &expected.owner_token, expected.epoch, stored.as_ref(), now)?;
+    lock.expires_at = (now + ttl).to_rfc3339();
+    lock.refreshed_at = Some(now.to_rfc3339());
     lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
-    let value = serde_json::to_vec(&lock).map_err(|error| FjallStoreError::Serialization {
+    self.commit_lock_record(&key, &lock)?;
+    drop(writable);
+    Ok(lock)
+  }
+
+  /// §21: validate a refresh mutation against the stored record and return the
+  /// mutated lock (epoch bumped, ready to be written). Shared by the standalone
+  /// refresh and the atomic decision batch so both enforce identical authority.
+  fn validate_lock_refresh(
+    &self,
+    session_id: &str,
+    owner_token: &str,
+    expected_epoch: u64,
+    stored: Option<&SessionLock>,
+    now: chrono::DateTime<Utc>,
+  ) -> Result<SessionLock, FjallStoreError> {
+    let Some(existing) = stored else {
+      return Err(FjallStoreError::SessionLockRefreshFailed {
+        session_id: session_id.to_string(),
+        owner_token: owner_token.to_string(),
+        reason: "no lock is held".to_string(),
+      });
+    };
+    // §21 owner authority: the token is the sole authority.
+    if existing.owner_token != owner_token {
+      return Err(FjallStoreError::SessionLockOwnerMismatch {
+        session_id: session_id.to_string(),
+        attempted_owner_token: owner_token.to_string(),
+      });
+    }
+    // §21 CAS: the stored epoch must still match the snapshot the mutation was
+    // built on; a concurrent writer bumped it, so this commit is rejected.
+    if existing.epoch != expected_epoch {
+      return Err(FjallStoreError::SessionLockCasConflict {
+        session_id: session_id.to_string(),
+        expected_epoch,
+        actual_epoch: existing.epoch,
+      });
+    }
+    // §8A.3: the lock expired during the command; fail closed, mutate nothing.
+    if lock_expired(existing, now) {
+      return Err(FjallStoreError::SessionLockExpiredDuringCommand {
+        session_id: session_id.to_string(),
+        owner_token: owner_token.to_string(),
+        expired_at: existing.expires_at.clone(),
+      });
+    }
+    let mut lock = existing.clone();
+    lock.epoch = existing.epoch.saturating_add(1);
+    Ok(lock)
+  }
+
+  /// §21: apply a lock mutation against the stored record and return the new
+  /// lock record to commit, or `None` for a release (delete). Shared by the
+  /// atomic decision batch so the batch enforces identical owner-token authority
+  /// and CAS semantics as the standalone lock methods.
+  fn apply_lock_mutation(
+    &self,
+    session_id: &str,
+    mutation: &LockMutation,
+    stored: Option<&SessionLock>,
+    now: chrono::DateTime<Utc>,
+  ) -> Result<Option<SessionLock>, FjallStoreError> {
+    match mutation {
+      LockMutation::Acquire { owner_pid, ttl } => {
+        Ok(Some(compute_acquire(session_id, *owner_pid, stored, now, *ttl)?))
+      }
+      LockMutation::Refresh {
+        owner_token,
+        expected_epoch,
+        ttl,
+      } => {
+        let token = owner_token.to_string();
+        let mut lock =
+          self.validate_lock_refresh(session_id, &token, *expected_epoch, stored, now)?;
+        lock.expires_at = (now + *ttl).to_rfc3339();
+        lock.refreshed_at = Some(now.to_rfc3339());
+        lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
+        Ok(Some(lock))
+      }
+      LockMutation::Release { owner_token } => {
+        // §21 owner authority: only the token holder may release. Idempotent
+        // when no lock is held.
+        if let Some(existing) = stored {
+          if existing.owner_token != owner_token.to_string() {
+            return Err(FjallStoreError::SessionLockOwnerMismatch {
+              session_id: session_id.to_string(),
+              attempted_owner_token: owner_token.to_string(),
+            });
+          }
+        }
+        Ok(None)
+      }
+    }
+  }
+
+  /// Release the session lock held by the caller's snapshot (§21).
+  ///
+  /// §21 owner authority: the stored record must carry `expected`'s exact
+  /// `owner_token`; a mismatch fails with
+  /// [`FjallStoreError::SessionLockOwnerMismatch`]. Idempotent when no lock is
+  /// held (`Ok(())`).
+  ///
+  /// # Errors
+  ///
+  /// [`FjallStoreError::SessionLockOwnerMismatch`] on a token mismatch, or a
+  /// storage error when the lock cannot be removed.
+  pub fn release_session_lock(
+    &self,
+    session_id: &str,
+    expected: &SessionLock,
+  ) -> Result<(), FjallStoreError> {
+    let key = session_key_prefix(session_id);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    // §21 owner authority: only the token holder may release. Idempotent when
+    // no lock is held.
+    if let Some(existing) = self
+      .locks
+      .get(&key)
+      .map_err(FjallStoreError::from)?
+      .map(|value| decode_lock(value.as_ref()))
+      .transpose()?
+    {
+      if existing.owner_token != expected.owner_token {
+        return Err(FjallStoreError::SessionLockOwnerMismatch {
+          session_id: session_id.to_string(),
+          attempted_owner_token: expected.owner_token.clone(),
+        });
+      }
+    }
+    self.locks.remove(&key).map_err(FjallStoreError::from)?;
+    // §18A.3: persist the removal so a crash cannot resurrect the lock.
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
+    Ok(())
+  }
+
+  /// §21 end-of-command cleanup release: remove the session lock regardless of
+  /// owner token. Used by command shells that acquired the lock via
+  /// [`FjallEventStore::acquire_session_lock`] in `reducer_gate` and release it
+  /// unconditionally once the command completes (single-writer lifecycle).
+  ///
+  /// # Errors
+  ///
+  /// A storage error when the lock cannot be removed.
+  pub fn release_session_lock_force(&self, session_id: &str) -> Result<(), FjallStoreError> {
+    let key = session_key_prefix(session_id);
+    let _writable = self
+      .writer
+      .lock()
+      .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self.locks.remove(&key).map_err(FjallStoreError::from)?;
+    self
+      .db
+      .persist(fjall::PersistMode::SyncAll)
+      .map_err(FjallStoreError::from)?;
+    Ok(())
+  }
+
+  /// §18A.1/§21: serialize a lock record, enforce the 16 KiB locks keyspace
+  /// cap, write it to the `locks` keyspace, and persist with `SyncAll`. The
+  /// caller must hold the writer mutex.
+  fn commit_lock_record(&self, key: &[u8], lock: &SessionLock) -> Result<(), FjallStoreError> {
+    let value = serde_json::to_vec(lock).map_err(|error| FjallStoreError::Serialization {
       message: error.to_string(),
     })?;
     // §18A.1 locks keyspace cap: reject an oversized lock record.
@@ -573,33 +1144,9 @@ impl FjallEventStore {
         size_bytes: value.len(),
       });
     }
-    self
-      .locks
-      .insert(&key, value)
-      .map_err(FjallStoreError::from)?;
-    // §18A.3: lock mutation is a SyncAll durability category. Persist the
-    // acquired lock so a crash cannot leave it held with no durable record.
-    self
-      .db
-      .persist(fjall::PersistMode::SyncAll)
-      .map_err(FjallStoreError::from)?;
-    drop(writable);
-    Ok(lock)
-  }
-
-  /// Release the session lock. Idempotent when no lock is held.
-  ///
-  /// # Errors
-  ///
-  /// Returns a storage error when the lock cannot be removed.
-  pub fn release_session_lock(&self, session_id: &str) -> Result<(), FjallStoreError> {
-    let key = session_key_prefix(session_id);
-    let _writable = self
-      .writer
-      .lock()
-      .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    self.locks.remove(&key).map_err(FjallStoreError::from)?;
-    // §18A.3: persist the removal so a crash cannot resurrect the lock.
+    self.locks.insert(key, value).map_err(FjallStoreError::from)?;
+    // §18A.3: lock mutation is a SyncAll durability category. Persist the lock
+    // so a crash cannot leave it held with no durable record.
     self
       .db
       .persist(fjall::PersistMode::SyncAll)
@@ -1123,7 +1670,7 @@ impl FjallEventStore {
           reason: "stored schema_hash does not match schemas/events.cue".to_string(),
         });
       }
-      validate_event_payload(&event.payload).map_err(|reason| {
+      validate_event_payload(&event.event_type, &event.payload).map_err(|reason| {
         FjallStoreError::EventPayloadSchemaInvalid {
           seq: event.seq,
           reason,
@@ -1354,17 +1901,117 @@ fn derived_index_key(session_id: &str, source_seq: u64, entry: &DerivedIndexEntr
     .collect()
 }
 
-/// Validate one stored envelope payload against the constraints in
-/// `schemas/events.cue` (`MASTER_DOC` §18A.1).
+/// §17A.9.1/§17A.5 closed event union: the `kind` discriminator each
+/// `#EventType` member's `#EventEnvelope` branch requires in `#EventPayload`
+/// (`schemas/events.cue`). The 11 closed payload families map as: `session` ←
+/// `#SessionEventType` + `BdEmitStarted`; `answer` ← `UserAnswerRecorded`;
+/// `lock` ← `#LockEventType`; `ai-call-requested` ← `AiCallRequested`;
+/// `ai-terminal` ← `#AiTerminalEventType`; `gate` ← `#GateEventType` +
+/// `#PmeEventType`; `reviewer` ← `#ReviewerEventType`; `artifact` ←
+/// `#ArtifactEventType`; `projection` ← `#ProjectionEventType`;
+/// `bd-create-requested` ← `BdCreateRequested`; `bd-terminal` ←
+/// `#BdTerminalEventType`.
+static EVENT_TYPE_KINDS: &[(&str, &str)] = &[
+  ("InterviewStarted", "session"),
+  ("SkipAttempted", "session"),
+  ("PhaseCompleted", "session"),
+  ("NormalQuestioningFrozen", "session"),
+  ("InterviewExhausted", "session"),
+  ("SpecCompleted", "session"),
+  ("InterviewAborted", "session"),
+  ("RepairQuestionsRequested", "session"),
+  ("RecoveredDegraded", "session"),
+  ("ArtifactCompileRequested", "session"),
+  ("BeadGenerationRequested", "session"),
+  ("BdEmitStarted", "session"),
+  ("UserAnswerRecorded", "answer"),
+  ("SessionLockAcquired", "lock"),
+  ("SessionLockRefreshed", "lock"),
+  ("SessionLockReleased", "lock"),
+  ("SessionLockStolenAfterExpiry", "lock"),
+  ("SessionLockRejected", "lock"),
+  ("AiCallRequested", "ai-call-requested"),
+  ("AiQuestionRecorded", "ai-terminal"),
+  ("AiExtractionSucceeded", "ai-terminal"),
+  ("AiReviewSucceeded", "ai-terminal"),
+  ("AiSummarySucceeded", "ai-terminal"),
+  ("AiJsonRepairSucceeded", "ai-terminal"),
+  ("AiJsonRepairFailed", "ai-terminal"),
+  ("AiCallFailed", "ai-terminal"),
+  ("AiEffectAmbiguous", "ai-terminal"),
+  ("GatePassed", "gate"),
+  ("GateFailed", "gate"),
+  ("GateRecheckRequested", "gate"),
+  ("PmeVorpScored", "gate"),
+  ("PmeFailureCategoriesMapped", "gate"),
+  ("PmeHumanLimitationsModeled", "gate"),
+  ("PmeCdiEvidenceRecorded", "gate"),
+  ("PmeNfrTradeoffsRecorded", "gate"),
+  ("ReviewerPanelStarted", "reviewer"),
+  ("ReviewerOutputRecorded", "reviewer"),
+  ("ReviewerPassed", "reviewer"),
+  ("ReviewerFailed", "reviewer"),
+  ("ReviewerOutputInvalid", "reviewer"),
+  ("ReviewerRepairQuestionRecorded", "reviewer"),
+  ("KirkCompiled", "artifact"),
+  ("CueSpecCompiled", "artifact"),
+  ("CueSpecValidated", "artifact"),
+  ("EnhancedBeadsGenerated", "artifact"),
+  ("EnhancedBeadsValidated", "artifact"),
+  ("JsonlProjectionWritten", "projection"),
+  ("JsonlProjectionFailed", "projection"),
+  ("RawExportRequested", "projection"),
+  ("PrivacyConsentRecorded", "projection"),
+  ("RawExportWritten", "projection"),
+  ("SanitizedExportWritten", "projection"),
+  ("BdCreateRequested", "bd-create-requested"),
+  ("BdBeadCreated", "bd-terminal"),
+  ("BdBeadSkippedExisting", "bd-terminal"),
+  ("BdEmitPartial", "bd-terminal"),
+  ("BdEmitCompleted", "bd-terminal"),
+  ("BdEmitFailed", "bd-terminal"),
+];
+
+/// §17A.5: the closed-union `kind` a known `#EventType` member requires. An
+/// unknown event type fails closed instead of replaying as unconstrained
+/// vocabulary.
+fn expected_kind_for_event_type(event_type: &str) -> Result<&'static str, String> {
+  EVENT_TYPE_KINDS
+    .iter()
+    .find(|(candidate, _)| *candidate == event_type)
+    .map(|(_, kind)| *kind)
+    .ok_or_else(|| {
+      format!(
+        "event_type {event_type:?} is not in the closed #EventType union (schemas/events.cue)"
+      )
+    })
+}
+
+/// §17A.5: the closed-union `kind` a `#EventType` member requires, for event
+/// construction in the reducer. Falls back to `session` for types outside the
+/// union so builders never panic; commit-time validation still fails closed.
+pub(crate) fn event_kind_for(event_type: &str) -> &'static str {
+  EVENT_TYPE_KINDS
+    .iter()
+    .find(|(candidate, _)| *candidate == event_type)
+    .map_or("session", |(_, kind)| *kind)
+}
+
+/// Validate one stored envelope against the closed event union of
+/// `schemas/events.cue` (`MASTER_DOC` §17A.5, §17A.9.1, §18A.1).
 ///
-/// CUE struct fields are open by default, so the validator enforces the type,
-/// enum, digest-shape and bound constraints of every field that is present
-/// and never requires optional fields. Event families the schema does not
-/// define yet (for example the `review` panels emitted by the reducer gate)
-/// carry no constraints and pass through untouched; a payload without a
-/// `kind` discriminator is likewise unconstrained.
+/// The `event_type` must be a member of the closed `#EventType` union and the
+/// payload `kind` must be the discriminator its `#EventEnvelope` branch
+/// requires — §17A.9.1 rejects a kind that does not match the event type
+/// because it would launder untyped effects. CUE struct fields are open by
+/// default, so the per-kind checks enforce the type, enum, digest-shape and
+/// bound constraints of every field that is present and never require
+/// optional fields. A payload without a `kind` discriminator carries no
+/// closed-union constraint here; requiring `kind` itself is tracked
+/// separately (cl-mx9l).
 #[allow(clippy::too_many_lines)]
-fn validate_event_payload(payload: &serde_json::Value) -> Result<(), String> {
+fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Result<(), String> {
+  let expected_kind = expected_kind_for_event_type(event_type)?;
   let Some(object) = payload.as_object() else {
     return Err("payload must be a JSON object".to_string());
   };
@@ -1374,6 +2021,11 @@ fn validate_event_payload(payload: &serde_json::Value) -> Result<(), String> {
   let kind = kind
     .as_str()
     .ok_or_else(|| "payload.kind must be a string".to_string())?;
+  if kind != expected_kind {
+    return Err(format!(
+      "payload.kind {kind:?} does not match event_type {event_type:?} (expected {expected_kind:?})"
+    ));
+  }
   match kind {
     "session" => {
       optional_str(object, "command")?;
@@ -1488,8 +2140,15 @@ fn validate_event_payload(payload: &serde_json::Value) -> Result<(), String> {
         &["created", "skipped", "partial", "failed"],
       )?;
     }
-    // Families `schemas/events.cue` does not define yet carry no constraints.
-    _ => {}
+    // §17A.9.1: the closed tagged union fails closed. The mismatch check above
+    // already rejects any kind outside the closed set for a known event type;
+    // this arm is the fail-closed backstop should the map ever name a kind
+    // without a matching branch.
+    other => {
+      return Err(format!(
+        "unknown payload.kind {other:?} for event_type {event_type:?}"
+      ));
+    }
   }
   Ok(())
 }
@@ -1911,6 +2570,254 @@ mod tests {
     ));
   }
 
+  // §21 lock protocol completion (cl-168p): owner-token authority, CAS
+  // lost-update prevention, expiry-during-command, release-on-error, and the
+  // atomic lock+events+derived decision batch.
+
+  /// §21 owner authority: a non-owner presenting a different `owner_token`
+  /// must not release the lock; the stored record is untouched and the owner
+  /// can still release it.
+  #[test]
+  fn release_with_wrong_owner_token_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "owner-release";
+    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+    let mut imposter = lock.clone();
+    imposter.owner_token = Uuid::new_v4().to_string();
+    let err = store
+      .release_session_lock(sid, &imposter)
+      .expect_err("non-owner must not release");
+    assert!(matches!(
+      err,
+      FjallStoreError::SessionLockOwnerMismatch { .. }
+    ));
+    // The live lock is still held by the original owner.
+    let stored = store.read_session_lock(sid).expect("read").expect("still held");
+    assert_eq!(stored.owner_token, lock.owner_token);
+    // The owner releases successfully.
+    store.release_session_lock(sid, &lock).expect("owner release");
+    assert!(store.read_session_lock(sid).expect("read").is_none());
+  }
+
+  /// §21 owner authority: a refresh presented by a non-owner token is rejected
+  /// before any mutation is applied.
+  #[test]
+  fn refresh_with_wrong_owner_token_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "owner-refresh";
+    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+    let mut imposter = lock.clone();
+    imposter.owner_token = Uuid::new_v4().to_string();
+    let err = store
+      .refresh_session_lock(sid, &imposter, chrono::Duration::minutes(15))
+      .expect_err("non-owner must not refresh");
+    assert!(matches!(
+      err,
+      FjallStoreError::SessionLockOwnerMismatch { .. }
+    ));
+    // The stored record is unchanged (epoch not bumped).
+    let stored = store.read_session_lock(sid).expect("read").expect("held");
+    assert_eq!(stored.epoch, lock.epoch);
+  }
+
+  /// §8A.3: a lock that expired during the command fails closed with
+  /// `SessionLockExpiredDuringCommand` instead of being refreshed.
+  #[test]
+  fn refresh_expired_lock_fails_with_expired_during_command() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "expired-refresh";
+    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+    // Simulate the lock expiring mid-command: rewrite the stored record with a
+    // past expiry while keeping owner_token and epoch so authority and CAS pass.
+    let key = session_key_prefix(sid);
+    let mut expired = lock.clone();
+    expired.expires_at = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let value = serde_json::to_vec(&expired).expect("serialize");
+    store.locks.insert(&key, value).expect("inject expired lock");
+    let err = store
+      .refresh_session_lock(sid, &lock, chrono::Duration::minutes(15))
+      .expect_err("expired lock must fail the command");
+    assert!(matches!(
+      err,
+      FjallStoreError::SessionLockExpiredDuringCommand { .. }
+    ));
+  }
+
+  /// §21 CAS lost-update prevention: a refresh built on a stale epoch is
+  /// rejected when a concurrent writer bumped the stored epoch in the meantime.
+  #[test]
+  fn refresh_stale_epoch_is_rejected_cas() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "cas-refresh";
+    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+    let stale_epoch = lock.epoch;
+    // Simulate a concurrent writer bumping the epoch between our read and commit.
+    let key = session_key_prefix(sid);
+    let mut concurrent = lock.clone();
+    concurrent.epoch = stale_epoch + 1;
+    let value = serde_json::to_vec(&concurrent).expect("serialize");
+    store.locks.insert(&key, value).expect("inject concurrent epoch bump");
+    let err = store
+      .refresh_session_lock(sid, &lock, chrono::Duration::minutes(15))
+      .expect_err("stale epoch must be rejected");
+    assert!(matches!(
+      err,
+      FjallStoreError::SessionLockCasConflict {
+        expected_epoch,
+        actual_epoch,
+        ..
+      } if expected_epoch == stale_epoch && actual_epoch == stale_epoch + 1
+    ));
+  }
+
+  /// §21 owner refresh happy path: the epoch bumps, `refreshed_at` is stamped,
+  /// and the expiry is extended.
+  #[test]
+  fn refresh_owner_bumps_epoch_and_extends_expiry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "refresh-happy";
+    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+    let original_epoch = lock.epoch;
+    let refreshed = store
+      .refresh_session_lock(sid, &lock, chrono::Duration::minutes(30))
+      .expect("owner refresh");
+    assert_eq!(refreshed.epoch, original_epoch + 1);
+    assert!(refreshed.refreshed_at.is_some());
+    let original_expiry =
+      chrono::DateTime::parse_from_rfc3339(&lock.expires_at).expect("parse original");
+    let new_expiry =
+      chrono::DateTime::parse_from_rfc3339(&refreshed.expires_at).expect("parse refreshed");
+    assert!(new_expiry > original_expiry);
+    let stored = store.read_session_lock(sid).expect("read").expect("held");
+    assert_eq!(stored.epoch, original_epoch + 1);
+  }
+
+  /// §21 release-on-error: a command that acquires the lock then fails
+  /// mid-flight releases the lock via the guard's `Drop` even though no
+  /// explicit release runs on the error path.
+  #[test]
+  fn guard_releases_lock_on_error_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "guard-error";
+    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+    assert!(store.read_session_lock(sid).expect("read").is_some());
+    let outcome: Result<(), FjallStoreError> = {
+      let _guard = SessionLockGuard::new(&store, lock);
+      // Mid-flight failure: the command returns Err without an explicit release.
+      Err(FjallStoreError::StorageCorruptionDetected {
+        seq: 0,
+        reason: "injected mid-flight failure".to_string(),
+      })
+    };
+    assert!(outcome.is_err());
+    // The guard released the lock on drop despite the error path.
+    assert!(store.read_session_lock(sid).expect("read").is_none());
+  }
+
+  /// §21 atomic batch: a lock acquire, its decision events and derived-index
+  /// updates commit in ONE Fjall batch, so the lock record, events and derived
+  /// state are never observed half-committed.
+  #[test]
+  fn atomic_batch_commits_lock_events_and_derived_together() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "atomic-batch";
+    let event = EventEnvelope {
+      session_id: sid.into(),
+      seq: 1,
+      event_id: "atomic-1".into(),
+      event_type: "InterviewStarted".into(),
+      payload: serde_json::json!({"profile": "rust-cli"}),
+      created_at: "2026-01-01T00:00:00Z".into(),
+      idempotency_key: "atomic-start".into(),
+      schema_version: "1.0.0".into(),
+      actor: "System".into(),
+      prev_event_hash: None,
+      event_hash: None,
+    };
+    let derived = vec![DerivedIndexEntry {
+      index: "session_state".into(),
+      key: "state".into(),
+      value: "Interviewing".into(),
+    }];
+    let plan = LockMutation::Acquire {
+      owner_pid: 1111,
+      ttl: chrono::Duration::minutes(15),
+    };
+    store
+      .append_lock_decision_batch_sync_all(&plan, std::slice::from_ref(&event), &derived)
+      .expect("atomic batch commit");
+    // The lock record, the event and the derived entry are all committed.
+    let lock = store.read_session_lock(sid).expect("read").expect("lock committed");
+    assert_eq!(lock.session_id, sid);
+    assert!(!lock.owner_token.is_empty());
+    let events = store.load_events(sid).expect("load events");
+    assert_eq!(events.len(), 1);
+    let derived_key = derived_index_key(sid, event.seq, &derived[0]);
+    assert!(store
+      .derived_index
+      .contains_key(&derived_key)
+      .expect("derived read"));
+  }
+
+  /// §21 corrupt `expires_at`: a lock record whose `expires_at` is not valid
+  /// RFC 3339 is corruption, not an expired lock; the mutating command fails
+  /// closed with `StorageCorruptionDetected`.
+  #[test]
+  fn corrupt_expires_at_fails_acquire_with_storage_corruption() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "corrupt-expires";
+    let key = session_key_prefix(sid);
+    let corrupt = serde_json::json!({
+      "session_id": sid,
+      "owner_token": Uuid::new_v4().to_string(),
+      "epoch": 1,
+      "owner_token_hash": "deadbeef",
+      "owner_pid": 1111,
+      "hostname": "test-host",
+      "acquired_at": "2026-01-01T00:00:00Z",
+      "refreshed_at": null,
+      "expires_at": "not-a-valid-rfc3339-timestamp",
+      "schema_version": "1.0.0"
+    });
+    store
+      .locks
+      .insert(&key, serde_json::to_vec(&corrupt).expect("serialize"))
+      .expect("inject corrupt expires_at");
+    let err = store
+      .acquire_session_lock(sid, 1111)
+      .expect_err("corrupt expires_at must fail closed");
+    assert!(matches!(
+      err,
+      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+    ));
+  }
+
+  /// §21 owner authority on acquire: a live lock held under a different
+  /// `owner_token` rejects a second acquirer with `SessionLockConflict`
+  /// regardless of pid or hostname.
+  #[test]
+  fn acquire_live_lock_held_by_other_token_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "conflict-acquire";
+    let _lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+    let err = store
+      .acquire_session_lock(sid, 2222)
+      .expect_err("live lock must reject a second acquirer");
+    assert!(matches!(
+      err,
+      FjallStoreError::SessionLockConflict { .. }
+    ));
+  }
+
   #[test]
   fn append_event_persists_without_redb() -> Result<(), FjallStoreError> {
     let temp_dir = tempfile::tempdir().map_err(|error| FjallStoreError::Fjall {
@@ -1954,7 +2861,7 @@ mod tests {
     let dir = tempfile::tempdir()?;
     let store = FjallEventStore::open(dir.path())?;
     let event = fixture();
-    let result = store.append_with_sync(std::slice::from_ref(&event), &[], |_| {
+    let result = store.append_with_sync(std::slice::from_ref(&event), &[], None, |_| {
       Err(std::io::Error::other("injected sync failure").into())
     });
     let sealed = seal_event(&event, None)?;
@@ -2102,6 +3009,83 @@ mod tests {
     assert!(record["payload_hash"]
       .as_str()
       .is_some_and(|hash| hash.starts_with("sha256:")));
+    Ok(())
+  }
+
+  /// §17A.9.1: an unknown payload.kind fails closed — the master doc's invalid
+  /// example, a generic kind laundering untyped provider effects.
+  #[test]
+  fn unknown_payload_kind_is_rejected() {
+    let error = validate_event_payload(
+      "AiCallRequested",
+      &serde_json::json!({"kind": "generic", "description": "trust me"}),
+    )
+    .expect_err("unknown kind");
+    assert!(error.contains("generic"));
+  }
+
+  /// §17A.9.1: a known kind that does not match the event type's closed-union
+  /// branch fails closed.
+  #[test]
+  fn kind_event_type_mismatch_is_rejected() {
+    let error = validate_event_payload("AiCallRequested", &serde_json::json!({"kind": "session"}))
+      .expect_err("mismatched kind");
+    assert!(error.contains("ai-call-requested"));
+  }
+
+  /// §17A.5: an event type outside the closed `#EventType` union fails replay
+  /// instead of passing through as unconstrained vocabulary.
+  #[test]
+  fn unknown_event_type_is_rejected() {
+    let error = validate_event_payload("BogusEvent", &serde_json::json!({"kind": "session"}))
+      .expect_err("unknown event type");
+    assert!(error.contains("BogusEvent"));
+  }
+
+  /// §17A.9.1: every member of the closed union accepts its own kind — the
+  /// runtime mapping stays in agreement with `schemas/events.cue`.
+  #[test]
+  fn every_closed_union_pair_is_accepted() {
+    assert!(!EVENT_TYPE_KINDS.is_empty());
+    for (event_type, kind) in EVENT_TYPE_KINDS {
+      let payload = serde_json::json!({"kind": kind});
+      assert!(
+        validate_event_payload(event_type, &payload).is_ok(),
+        "event_type {event_type} must accept kind {kind}"
+      );
+    }
+  }
+
+  /// §17A.5/§17A.9.1: the store rejects a mismatched envelope at append, and
+  /// a tampered unknown event type fails replay with the schema variant.
+  #[test]
+  fn closed_union_violations_fail_append_and_replay() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let mut mismatched = fixture();
+    mismatched.payload = serde_json::json!({"kind": "gate"});
+    let error = store
+      .append_event_sync_all(&mismatched)
+      .expect_err("mismatched kind");
+    assert!(matches!(
+      error,
+      FjallStoreError::EventPayloadSchemaInvalid { seq: 1, .. }
+    ));
+    assert!(store.load_events("base")?.is_empty());
+
+    let mut tampered = fixture();
+    tampered.event_type = "BogusEvent".to_string();
+    tampered.payload = serde_json::json!({"kind": "session"});
+    let stored = StoredEvent {
+      event: seal_event(&tampered, None)?,
+      schema_hash: events_schema_hash(),
+    };
+    store.overwrite_event_raw("base", 1, serde_json::to_vec(&stored)?)?;
+    let error = store.load_events("base").err();
+    assert!(matches!(
+      error,
+      Some(FjallStoreError::EventPayloadSchemaInvalid { seq: 1, .. })
+    ));
     Ok(())
   }
 }
