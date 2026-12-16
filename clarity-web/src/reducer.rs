@@ -613,18 +613,23 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &Validate
   {
     return false;
   }
-  // §8A.3 / §26.9: existence alone is not validation. The committed
-  // `CueSpecValidated` event must carry a real `validated: true` payload and the
-  // `KirkCompiled` event must carry all 16 sections, so a fabricated or
-  // unvalidated compile cannot satisfy readiness.
-  let cue_validated = prefix.iter().any(|e| {
-    e.event_type == "CueSpecValidated"
-      && e
-        .payload
-        .get("validated")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-  });
+  // §8A.3 / §26.9 / §26.10: existence alone is not validation. The committed
+  // `CueSpecValidated` and `EnhancedBeadsValidated` events must carry a real
+  // `validated: true` payload and the `KirkCompiled` event must carry all 16
+  // sections, so a fabricated or unvalidated compile/bead chain cannot satisfy
+  // readiness.
+  let has_validated_payload = |event_type: &str| {
+    prefix.iter().any(|e| {
+      e.event_type == event_type
+        && e
+          .payload
+          .get("validated")
+          .and_then(serde_json::Value::as_bool)
+          == Some(true)
+    })
+  };
+  let cue_validated = has_validated_payload("CueSpecValidated");
+  let beads_validated = has_validated_payload("EnhancedBeadsValidated");
   let kirk_sections = prefix.iter().any(|e| {
     e.event_type == "KirkCompiled"
       && e
@@ -633,7 +638,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &Validate
         .and_then(serde_json::Value::as_u64)
         .is_some_and(|n| n == 16)
   });
-  if !cue_validated || !kirk_sections {
+  if !cue_validated || !beads_validated || !kirk_sections {
     return false;
   }
   // §26.2–7: one current `GatePassed` per required gate id.
@@ -1319,8 +1324,14 @@ fn emit_terminal_chain(
   }
   d.shell_effects.push(ShellEffect::BeadGeneration);
   for t in ["EnhancedBeadsGenerated", "EnhancedBeadsValidated"] {
+    // §26.10: readiness consumes a real `validated: true` payload for the bead
+    // chain, mirroring the `CueSpecValidated` stamp (§8A.3).
+    let payload = match t {
+      "EnhancedBeadsValidated" => json!({ "validated": input.artifacts_validated }),
+      _ => json!({}),
+    };
     d.post_effect_events
-      .push(build_event(ctx, *seq, t, current, json!({})));
+      .push(build_event(ctx, *seq, t, current, payload));
     *seq += 1;
   }
 }
@@ -1578,7 +1589,9 @@ fn cmd_beads_generate(
     seq,
     "EnhancedBeadsValidated",
     current,
-    json!({}),
+    // §26.10: stamp the real validation result so readiness cannot be satisfied
+    // by event existence alone (mirrors the `CueSpecValidated` payload).
+    json!({ "validated": input.artifacts_validated }),
   ));
   // §8A.4 readiness evaluated against the combined prefix (committed + this
   // arm's own post-effect batch) so a first-pass `/done` -> compile -> generate
@@ -1794,11 +1807,12 @@ mod tests {
       "EnhancedBeadsValidated",
     ] {
       // Stamp the readiness-bearing payloads so existence alone is not enough
-      // (§8A.3): KirkCompiled carries all 16 sections, CueSpecValidated is
-      // validated.
+      // (§8A.3 / §26.10): KirkCompiled carries all 16 sections, CueSpecValidated
+      // and EnhancedBeadsValidated are validated.
       let payload = match t {
         "KirkCompiled" => json!({ "validated": true, "section_count": 16 }),
         "CueSpecValidated" => json!({ "validated": true }),
+        "EnhancedBeadsValidated" => json!({ "validated": true }),
         _ => json!({}),
       };
       prefix.push(build_event(ctx, seq, t, SessionState::Reviewing, payload));
@@ -2039,6 +2053,82 @@ mod tests {
       .post_effect_events
       .iter()
       .any(|e| e.event_type == "SpecCompleted"));
+  }
+
+  /// §26.10 mirrors §8A.3 for beads: readiness must see a real
+  /// `validated: true` payload on `EnhancedBeadsValidated`, not bare event
+  /// existence.
+  #[test]
+  fn beads_readiness_requires_validated_payload() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::Done,
+      current_time: "t",
+    };
+    // The stamped readiness prefix passes.
+    assert!(prefix_has_spec_complete_readiness(&full_readiness_prefix(&ctx)));
+
+    // Existence alone is not validation: bare, false, and non-bool payloads
+    // must all fail readiness, exactly like the `CueSpecValidated` branch.
+    for payload in [
+      json!({}),
+      json!({ "validated": false }),
+      json!({ "validated": "yes" }),
+    ] {
+      let mut prefix = full_readiness_prefix(&ctx);
+      for e in &mut prefix {
+        if e.event_type == "EnhancedBeadsValidated" {
+          e.payload = payload.clone();
+        }
+      }
+      assert!(
+        !prefix_has_spec_complete_readiness(&prefix),
+        "EnhancedBeadsValidated with payload {payload} must not satisfy readiness"
+      );
+    }
+
+    // §26.10: the terminal chain stamps the real result, so a failed validation
+    // yields `validated: false` and cannot satisfy readiness.
+    let mut bad = input();
+    bad.gates = all_pass_gates();
+    bad.artifacts_validated = false;
+    let d = reduce(SessionState::Interviewing, Command::Done, &bad, "t", &[]);
+    let validated = d
+      .post_effect_events
+      .iter()
+      .find(|e| e.event_type == "EnhancedBeadsValidated")
+      .expect("EnhancedBeadsValidated must be emitted");
+    assert_eq!(
+      validated
+        .payload
+        .get("validated")
+        .and_then(serde_json::Value::as_bool),
+      Some(false)
+    );
+    assert_eq!(d.result_state, SessionState::Reviewing);
+  }
+
+  /// §26.10: the reducer's beads-generate arm stamps the real validation result
+  /// onto `EnhancedBeadsValidated` so readiness can consume it.
+  #[test]
+  fn beads_generate_stamps_validated_payload() {
+    let mut i = input();
+    i.gates = all_pass_gates();
+    i.artifacts_validated = true;
+    let d = reduce(SessionState::Interviewing, Command::BeadsGenerate, &i, "t", &[]);
+    assert!(d.accepted);
+    let validated = d
+      .post_effect_events
+      .iter()
+      .find(|e| e.event_type == "EnhancedBeadsValidated")
+      .expect("EnhancedBeadsValidated must be emitted");
+    assert_eq!(
+      validated
+        .payload
+        .get("validated")
+        .and_then(serde_json::Value::as_bool),
+      Some(true)
+    );
   }
 
   #[test]

@@ -48,16 +48,25 @@ const CHANGED: &str = "The CLI shall preserve the session after a restart.";
 struct Workspace<'a>(&'a Path);
 
 impl Workspace<'_> {
-  async fn process(&self, program: &str, args: &[&str], input: &str) -> Result<Output> {
-    let mut child = Command::new(program)
-      .args(args)
+  async fn process_env(
+    &self,
+    program: &str,
+    args: &[&str],
+    input: &str,
+    extra: &[(&str, &str)],
+  ) -> Result<Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
       .env("CLARITY_FJALL_ROOT", self.0)
       .env("CLARITY_BIN", CLI)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
-      .kill_on_drop(true)
-      .spawn()?;
+      .kill_on_drop(true);
+    for (key, value) in extra {
+      cmd.env(key, value);
+    }
+    let mut child = cmd.spawn()?;
     child
       .stdin
       .take()
@@ -67,7 +76,17 @@ impl Workspace<'_> {
     Ok(timeout(Duration::from_secs(30), child.wait_with_output()).await??)
   }
 
-  async fn run(&self, args: &[&str], answer: &str, code: i32) -> Result<Value> {
+  async fn process(&self, program: &str, args: &[&str], input: &str) -> Result<Output> {
+    self.process_env(program, args, input, &[]).await
+  }
+
+  async fn run_with(
+    &self,
+    args: &[&str],
+    answer: &str,
+    code: i32,
+    extra: &[(&str, &str)],
+  ) -> Result<Value> {
     let full = [&["--json"][..], args].concat();
     // §6A.5: clarity-web requires the stdin answer line newline-terminated.
     let framed = if answer.is_empty() || answer.ends_with('\n') {
@@ -75,7 +94,7 @@ impl Workspace<'_> {
     } else {
       format!("{answer}\n")
     };
-    let out = self.process(CLI, &full, &framed).await?;
+    let out = self.process_env(CLI, &full, &framed, extra).await?;
     if out.status.code() != Some(code) {
       eprintln!(
         "DBG run args={args:?} answer={answer:?} expected={code} got={:?} stderr={}",
@@ -91,6 +110,10 @@ impl Workspace<'_> {
     );
     let stream: &[u8] = if code == 0 { &out.stdout } else { &out.stderr };
     Ok(serde_json::from_slice(stream)?)
+  }
+
+  async fn run(&self, args: &[&str], answer: &str, code: i32) -> Result<Value> {
+    self.run_with(args, answer, code, &[]).await
   }
 
   async fn ok(&self, args: &[&str]) -> Result<Value> {
@@ -395,13 +418,10 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
     )?,
     sid
   );
-  fail_code(
-    db,
-    &["interview", "abort", "clarity-absent"],
-    7,
-    "InvalidHistory",
-  )
-  .await?;
+  // A well-formed but nonexistent session id passes §22A.6 format validation and
+  // reaches the missing-start check, yielding exit 7 `InvalidHistory`. A bare
+  // token like "absent" is rejected earlier with exit 2 `InvalidSessionId`.
+  fail_code(db, &["interview", "abort", "clarity-absent"], 7, "InvalidHistory").await?;
   let missing = db
     .run(&["interview", "answer", sid], "unguarded", 2)
     .await?;
@@ -624,4 +644,42 @@ async fn dogfood_private_planning_across_processes() -> Result<()> {
   let active = interactive_session(&db, &previous).await?;
   verify_revisions(&db, &active).await?;
   verify_pages(&db).await
+}
+
+/// §23/§26.10 fail-closed: `beads generate` runs the real CUE validation of the
+/// enhanced bead and must reject with exit 5 `SchemaValidationFailed` when the
+/// validation cannot pass, committing no `EnhancedBeadsValidated` evidence. A
+/// session with complete answers and clean draft gates still fails closed while
+/// `cue` is unavailable, then succeeds once validation can run.
+#[tokio::test]
+async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?.to_owned();
+  fill(&db, &sid).await?;
+  // Strip `cue` from PATH so the §8A.3 CUE validation cannot run. Generation
+  // must fail closed rather than fabricate validated bead evidence.
+  let rejected = db
+    .run_with(&["beads", "generate", &sid], "", 5, &[("PATH", "/nonexistent")])
+    .await?;
+  assert_eq!(
+    field(&rejected, "/error/error_code")?,
+    "SchemaValidationFailed",
+    "generation must fail closed when CUE validation cannot run"
+  );
+  // Fail closed means no bead-validation event reached the committed log.
+  let status = db.ok(&["interview", "status", &sid]).await?;
+  assert!(
+    !array(&status, "/data/artifacts")?
+      .iter()
+      .any(|artifact| artifact["event_type"] == "EnhancedBeadsValidated"),
+    "a rejected generate must not commit EnhancedBeadsValidated"
+  );
+  // With the real `cue` available, the same session generates successfully.
+  let generated = db.ok(&["beads", "generate", &sid]).await?;
+  assert_eq!(generated["data"]["count"], 1);
+  Ok(())
 }
