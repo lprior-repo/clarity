@@ -102,10 +102,11 @@ Two infrastructure gaps block adjacent lanes (`K`, `Z`) but those lanes are `not
 | REQ-ST-4 | V | PO-V4 | `AnswerRecord::new` | Verus ensures on `new`. |
 | REQ-ST-5 | V | PO-V5 | `ExtractionCache::new` | Verus ensures on `new`. |
 | REQ-ST-6 | V | PO-V6 | `ProjectMetadata::new` | Verus ensures on `new`. |
-| REQ-ST-7a | V | PO-V7a | `ProjectMetadata::with_current_timestamp` (faithful-copy) | Verus ensures `result.created_at == result.updated_at` — the same opaque `chrono::Utc::now()` value copied, not two independent `now()` calls. |
-| REQ-ST-7b | V | PO-V7b | `ProjectMetadata::with_current_timestamp` (parseability) | Verus ensures each of `result.created_at` / `result.updated_at` parses via `.parse::<DateTime<Utc>>()` returning `Ok` (RFC 3339). |
+| REQ-ST-7 | V | PO-V7a | `ProjectMetadata::with_current_timestamp` (faithful-copy) | Verus ensures `result.created_at == result.updated_at` — the same opaque `chrono::Utc::now()` value copied, not two independent `now()` calls. |
+| REQ-ST-7 | P | PO-V7b | `ProjectMetadata::with_current_timestamp` (parseability) | proptest: 1000 cases; each generated `created_at`/`updated_at` parses via `chrono::DateTime::parse_from_rfc3339` returning `Ok`. Lifts `test_project_metadata_with_current_timestamp` (types.rs:301) into a dedicated `timestamp_proof` harness (F-ST-004 Path C). |
 | REQ-ST-8 | V | PO-V8 | `LatticeCache::new` | Verus ensures on `new`. |
-| REQ-ST-9 | V | PO-V9 | `LatticeCache::with_current_timestamp` | Verus ensures on the timestamp constructor. |
+| REQ-ST-9 | V | PO-V9a | `LatticeCache::with_current_timestamp` (faithful copy) | Verus ensures `result.timestamp` is the direct output of a single `chrono::Utc::now().to_rfc3339()` call referenced structurally in the spec. |
+| REQ-ST-9 | P | PO-V9b | `LatticeCache::with_current_timestamp` (parseability) | proptest: 1000 cases; generated `timestamp` parses via `chrono::DateTime::parse_from_rfc3339` returning `Ok`. Lifts `test_lattice_cache_with_current_timestamp` (types.rs:341) into a dedicated `timestamp_proof` harness (F-ST-004 Path C). |
 | REQ-ST-10 | V | PO-V10 | `tables::*` constants | Verus spec on the const expressions at compile time. |
 | REQ-ST-11 | P | PO-P1 … PO-P5 | All five serializable types | proptest round-trip properties. |
 
@@ -113,7 +114,7 @@ REQ-ST-12 is implicit in the derives and exercised transitively by REQ-ST-11; no
 
 ### 5.1 Non-vacuity argument (added per E_PROOF_PLAN_MISSING_NONVACUITY)
 
-Every Verus obligation above carries a postcondition that is **falsifiable**, not a tautology. Concretely:
+Every obligation above carries a postcondition or property that is **falsifiable**, not a tautology. Concretely:
 
 - **PO-V7a vs PO-V7b are genuinely distinct.** A buggy implementation that calls `chrono::Utc::now()` twice and assigns the two results to `created_at`/`updated_at` would satisfy parseability (PO-V7b) but **fail** the equality postcondition (PO-V7a) whenever the two calls straddle a timestamp boundary. Conversely, an implementation that hard-codes a single literal string satisfies equality but fails parseability if the literal is not RFC 3339. The split forces both properties to be proved independently.
 - **PO-V1/V2 (Confidence enum).** The codomain spec `confidence_to_spec(c)` is over a closed 3-element set; a missing or extra variant breaks the `match` totality at spec-compile time, and a wrong mapping breaks the equality postcondition. Non-vacuous.
@@ -121,7 +122,7 @@ Every Verus obligation above carries a postcondition that is **falsifiable**, no
 - **PO-V10 (tables constants).** Proves const expressions at spec-load time; a changed constant fails.
 - **PO-P1…P5 (proptest round-trip).** Properties are generated over arbitrary inputs; a serde corruption on any generated value fails the round-trip assertion. The proptest strategy is not restricted to trivial values.
 
-No obligation in this plan reduces to `x == x` or `true`. The weakest (PO-V9, single parseability ensures) is still falsifiable: a non-RFC-3339 timestamp string fails `.parse::<DateTime<Utc>>()`.
+No obligation in this plan reduces to `x == x` or `true`. The weakest (PO-V7b/PO-V9b, single parseability property) is still falsifiable: a non-RFC-3339 timestamp string fails `chrono::DateTime::parse_from_rfc3339`.
 
 ## 6. Trusted base plan
 
@@ -130,10 +131,20 @@ These are the assumptions the proofs lean on. Each is either explicitly trusted 
 | Trust | Why trusted | Mitigation in obligations |
 |---|---|---|
 | `serde_json` round-trip preserves values | Library contract; not our code | PO-P1…P5 explicitly exercise the round-trip on our types — if serde silently corrupted values, the property tests fail. |
-| `chrono::Utc::now().to_rfc3339()` returns an RFC 3339 string | Library contract; not our code | PO-V7, PO-V9 use this as the trusted opaque return value; the postcondition parses it back. If the library broke the contract, the parse would fail and the ensures would fail. |
+| `chrono::Utc::now().to_rfc3339()` returns an RFC 3339 string | Library contract; not our code | PO-V7a/PO-V9a reference this structurally (Verus); PO-V7b/PO-V9b pressure parseability via proptest (1000 cases each). If the library broke the contract, the parse would fail and the properties would fail. |
 | The `Confidence` enum is closed (no future variant added) | Type-system fact at the time the spec is written | PO-V1, PO-V2 enumerate the 3 variants explicitly via `match`. Adding a variant would require updating the spec — caught at compile time of the spec file. |
 | `String` is a total type over arbitrary UTF-8 | Rust stdlib | No mitigation needed; the round-trip property must hold for arbitrary bytes. |
 | The `tables` constants do not change at runtime | `const` declarations | PO-V10 proves the constant values at spec-load time. |
+
+These trust markers are enumerated as machine-readable rows in `proofs/storage-types-trusted-base.jsonl` (TB-ST-1…TB-ST-6), one row per marker, with `obligation_id`, `scope`, `impact`, `behavior_affecting`, `compensating_evidence`, and `reviewer_disposition`.
+
+### 6.5 Non-vacuity evidence (added per E_PROOF_PLAN_MISSING_NONVACUITY)
+
+Each obligation's postcondition is classified as non-trivially proved, delegated to a library contract, or behavior-tested — so no obligation reduces to `x == x`:
+
+- **Non-trivially proved (Verus falsifiable postconditions).** PO-V1 (closed 3-variant codomain), PO-V2 (serde encoding equality), PO-V3 (`confidence == High ∧ ai_generated == false`), PO-V4/V5/V6/V8 (field-for-field constructor mirroring), PO-V7a/PO-V9a (single-`now()` faithful copy), PO-V10 (const non-empty + pairwise distinct). A buggy implementation that drops, mutates, or duplicates a field or `now()` call fails the corresponding `ensures`.
+- **Delegated to library contracts (trusted base).** PO-V2's `serde_json::to_string` (TB-ST-1), PO-V7a/PO-V9a's `chrono::Utc::now().to_rfc3339()` (TB-ST-2), PO-V1/PO-V2's enum closedness (TB-ST-4), PO-P1…P5's arbitrary UTF-8 inputs (TB-ST-5), PO-V10's const evaluation (TB-ST-6). These are trusted, not proved — and each carries compensating evidence (round-trip proptests, lifted hand-written tests).
+- **Behavior-tested (proptest lifts hand-written tests).** PO-V7b and PO-V9b pressure RFC 3339 parseability on 1000 generated cases each, lifting `test_project_metadata_with_current_timestamp` (types.rs:301) and `test_lattice_cache_with_current_timestamp` (types.rs:341) out of `#[cfg(test)]` into a dedicated `timestamp_proof` harness (F-ST-004 Path C). PO-P1…P5 exercise serde round-trip on arbitrary inputs. A non-RFC-3339 timestamp or a serde corruption fails the property.
 
 ## 7. Waiver candidates
 
@@ -141,7 +152,7 @@ These are the assumptions the proofs lean on. Each is either explicitly trusted 
 
 All other in-scope behaviour is provable under the chosen lanes. The non-applicable lanes (K, F, L, M, T, Z, X) have concrete evidence in §4 and do not require waivers — they are genuinely not needed.
 
-If `rust-contract` decides that `step_id` / `input_hash` / `phase` / `mode_preference` / `current_phase` *are* contractually non-empty, an additional refinement predicate obligation may need to be added (likely Flux or Verus). That is an additive change, not a waiver of behaviour.
+**Second behavior waiver — owner-approved debt (`cl-5dp-debt-001`).** The non-emptiness of `step_id` / `input_hash` / `phase` / `mode_preference` / `current_phase` (§9 Q1) is a behavior-affecting refinement decision. It is recorded as `owner_approved_debt` with `debt_ref: cl-5dp-debt-001` rather than escalated to blocking or buried as a non-blocking note. Rationale: `redb_store.rs:106` and `redb_store.rs:141` use `input_hash` and `phase` as redb map keys, so empty keys would corrupt key ordering; emptiness is reachable through the public `new(...)` constructors, but the existing production code never calls them with empty input — `redb_store.rs:175` constructs via `from_answer`, and the upstream `Answer` validator in `domain/types.rs` rejects empty values — covered by code review. If `rust-contract` later ratifies non-emptiness, the refinement obligations (seeds PS-ST-N1..N4) are additive, not a waiver of behaviour.
 
 ## 8. Bridge input for `proof-to-implementation`
 
@@ -154,9 +165,9 @@ The proof-writer will produce Verus specs and proptest properties. The bridge ag
 - PO-V4: `types.rs:41-55` — `AnswerRecord::new`.
 - PO-V5: `types.rs:85-91` — `ExtractionCache::new`.
 - PO-V6: `types.rs:111-123` — `ProjectMetadata::new`.
-- PO-V7: `types.rs:127-135` — `ProjectMetadata::with_current_timestamp`.
+- PO-V7a/PO-V7b: `types.rs:127-135` — `ProjectMetadata::with_current_timestamp`.
 - PO-V8: `types.rs:153-159` — `LatticeCache::new`.
-- PO-V9: `types.rs:163-169` — `LatticeCache::with_current_timestamp`.
+- PO-V9a/PO-V9b: `types.rs:163-169` — `LatticeCache::with_current_timestamp`.
 - PO-V10: `types.rs:174-186` — `tables::*` constants.
 - PO-P1…P5: `types.rs:11-186` — all five `Serialize`/`Deserialize` types.
 
@@ -167,9 +178,9 @@ The proof-writer will produce Verus specs and proptest properties. The bridge ag
 - PO-V4: `types.rs:373` `test_answer_record_with_ai_generated`.
 - PO-V5: `types.rs:268` `test_extraction_cache_serialization`.
 - PO-V6: `types.rs:284` `test_project_metadata_serialization`.
-- PO-V7: `types.rs:301` `test_project_metadata_with_current_timestamp` — parses both timestamps and checks the range.
+- PO-V7b: `types.rs:301` `test_project_metadata_with_current_timestamp` — lifted into the `timestamp_proof` harness as the parseability proof target (parses both timestamps and checks the range).
 - PO-V8: `types.rs:325` `test_lattice_cache_serialization`.
-- PO-V9: `types.rs:341` `test_lattice_cache_with_current_timestamp`.
+- PO-V9b: `types.rs:341` `test_lattice_cache_with_current_timestamp` — lifted into the `timestamp_proof` harness as the parseability proof target.
 - PO-V10: `types.rs:395` `test_table_constants`.
 - PO-P1…P5: new proptest functions in `#[cfg(test)] mod tests` (extend the existing module).
 
@@ -182,7 +193,7 @@ The proof-writer must **not** modify any production function body. Verus `#[veri
 ## 9. Blockers for proof-writer
 
 1. **Contract ratification (BLOCKING).** `rust-contract` must author `contract.md` (or equivalent) for `clarity-web/src/storage/` and either ratify or correct the 12 clauses in §3. All 15 `planned` obligations carry `requires_contract: true` to make this gate visible (10 Verus + 5 proptest).
-2. **Open refinement decisions (NON-BLOCKING but recommended).** §3 lists three open questions. Defaulting them to "documented but unenforced" yields the obligation set above. Defaulting them to "enforced by spec" adds 2–3 Flux-or-Verus refinement obligations; still tractable but not yet planned.
+2. **Open refinement decisions.** Q1 (non-emptiness of `step_id` / `input_hash` / `phase` / `mode_preference` / `current_phase`) is **owner-approved debt (`cl-5dp-debt-001`)** — see §7 for the rationale (`redb_store.rs:106/141` use these as map keys; empty keys are reachable but production never passes empty; covered by code review). It is not buried as "non-blocking": the decision is tracked and owned, and would become blocking for any future contract that ratifies non-emptiness (which makes refinement obligations additive). Q2 (`ExtractionCache.fields` as JSON object) and Q3 (`mode_preference` enumerated) remain non-blocking observations since no consumer currently parses them as structured types.
 3. **No tooling gaps for this plan.** Verus is installed; proptest is bundled with cargo. Kani / cargo-fuzz gaps exist but do not block this module.
 
 ## 10. Non-targets (explicit)
@@ -190,7 +201,7 @@ The proof-writer must **not** modify any production function body. Verus `#[veri
 Per `verification-targets.md §8`, the following are NOT in this plan:
 
 - **Line-by-line proofs.** Refused; not cost-effective for glue/serde code.
-- **The 11 hand-written tests in `#[cfg(test)] mod tests`** (lines 188–400) are exercised behaviour, not proof targets. They are referenced by the bridge (§8) but not themselves proved.
+- **The 11 hand-written tests in `#[cfg(test)] mod tests`** (lines 188–400) are exercised behaviour, not proof targets — **except** `test_project_metadata_with_current_timestamp` (line 301) and `test_lattice_cache_with_current_timestamp` (line 341), which are lifted into the dedicated `timestamp_proof` harness as the behavior-affecting proof obligations PO-V7b / PO-V9b (F-ST-004 Path C) and are therefore proof targets.
 - **Miri, Loom, TLA+, fuzz.** All not applicable (§4). No `not_applicable` obligation rows for these will be promoted to `waived`.
 - **Production `unsafe`** — `forbid` at workspace level (`Cargo.toml` line 10) and module level (line 6); no obligation needed.
 
