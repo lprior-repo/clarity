@@ -539,6 +539,11 @@ pub fn summary(
   );
   if cmd == "interview status" {
     let _ = write!(human, "\nSanitized JSONL: {projection_label}");
+    if !bead::pending_creates(events).is_empty() {
+      warnings.push(format!(
+        "Beads creation is unconfirmed. Retry 'clarity beads emit {id} --privacy-consent' in the same Beads database."
+      ));
+    }
   }
   Ok(CliOutput {
     command: cmd,

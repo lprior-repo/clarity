@@ -902,12 +902,15 @@ async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
 }
 
 async fn isolated_tracker_command(root: &Path, program: &str, args: &[&str]) -> Result<Output> {
+  let path = std::env::var_os("PATH").context("PATH")?;
+  let sandbox_path =
+    std::env::join_paths(std::iter::once(root.join("bin")).chain(std::env::split_paths(&path)))?;
   let mut cmd = Command::new(program);
   cmd
     .args(args)
     .current_dir(root)
     .env_clear()
-    .env("PATH", std::env::var_os("PATH").context("PATH")?)
+    .env("PATH", sandbox_path)
     .env("HOME", root.join("home"))
     .env("GIT_CONFIG_NOSYSTEM", "1")
     .env("GIT_AUTHOR_NAME", "Clarity test")
@@ -977,6 +980,16 @@ fn assert_created_receipt(
   assert_eq!(receipt["data"]["created"], 1);
   assert_eq!(receipt["data"]["mappings"][0]["bd_id"], bd_id);
   assert_eq!(receipt["data"]["content_hash"], expected);
+  assert_created_history(db, sid, bd_id, local_bead_id, expected)
+}
+
+fn assert_created_history(
+  db: &Workspace<'_>,
+  sid: &str,
+  bd_id: &str,
+  local_bead_id: &str,
+  expected: &str,
+) -> Result<()> {
   let log = db.events(sid)?;
   let created = log
     .iter()
@@ -997,6 +1010,7 @@ fn assert_created_receipt(
   );
   assert_eq!(created.payload["request_event_id"], request.event_id);
   assert_eq!(created.payload["bd_id"], bd_id);
+  assert_eq!(created.payload["local_bead_id"], local_bead_id);
   assert_eq!(created.payload["content_hash"], expected);
   let mapping = clarity_web::storage::FjallEventStore::open(db.0)?
     .read_bd_mapping(sid, local_bead_id)?
@@ -1098,6 +1112,142 @@ async fn emits_and_reconciles_real_beads_issue() -> Result<()> {
       .count(),
     1
   );
+  Ok(())
+}
+
+#[cfg(unix)]
+async fn hide_create_reply(root: &Path) -> Result<std::path::PathBuf> {
+  use std::os::unix::fs::PermissionsExt;
+
+  let bin = root.join("bin");
+  tokio::fs::create_dir(&bin).await?;
+  let shim = bin.join("bd");
+  tokio::fs::write(
+    &shim,
+    r#"#!/bin/sh
+set -eu
+export PATH="${PATH#*:}"
+if [ "$1" = create ]; then
+  bd "$@" --sandbox >/dev/null
+  exit 1
+fi
+exec bd "$@" --sandbox
+"#,
+  )
+  .await?;
+  tokio::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).await?;
+  Ok(shim)
+}
+
+#[cfg(unix)]
+async fn assert_create_warning(db: &Workspace<'_>, sid: &str, pending: bool) -> Result<()> {
+  let status = db.ok(&["interview", "status", sid]).await?;
+  assert_eq!(status["state"], "SpecComplete");
+  assert_eq!(status["data"]["lock"]["held"], false);
+  assert_eq!(
+    array(&status, "/warnings")?.iter().any(|warning| {
+      warning
+        .as_str()
+        .is_some_and(|w| w.starts_with("Beads creation is unconfirmed."))
+    }),
+    pending
+  );
+  Ok(())
+}
+
+#[cfg(unix)]
+async fn set_tracker_content_hash(root: &Path, row: &Value, hash: &str) -> Result<()> {
+  let mut metadata = row["metadata"].clone();
+  metadata["content_hash"] = json!(hash);
+  isolated_tracker_json(
+    root,
+    "bd",
+    &[
+      "update",
+      field(row, "/id")?,
+      "--metadata",
+      &metadata.to_string(),
+      "--json",
+      "--sandbox",
+    ],
+    0,
+  )
+  .await?;
+  Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a locally installed Beads CLI"]
+async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()> {
+  let temp = tempfile::tempdir()?;
+  let root = temp.path();
+  init_tracker(root).await?;
+  let store = root.join("sessions");
+  let db = Workspace(&store);
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  fill(&db, sid).await?;
+  assert_eq!(
+    db.ok(&["spec", "compile", sid]).await?["state"],
+    "SpecComplete"
+  );
+  assert_create_warning(&db, sid, false).await?;
+  let emit = ["--json", "beads", "emit", sid, "--privacy-consent"];
+  let shim = hide_create_reply(root).await?;
+  let partial = isolated_tracker_json(root, CLI, &emit, 10).await?;
+  assert_eq!(partial["error"]["error_code"], "BdEmissionPartialFailure");
+  tokio::fs::remove_file(shim).await?;
+  let issues = list_tracker(root).await?;
+  let [issue] = issues.as_slice() else {
+    anyhow::bail!("expected a real issue despite the lost create reply")
+  };
+  let bd_id = field(issue, "/id")?;
+  let key = field(issue, "/metadata/local_bead_id")?;
+  let hash = field(issue, "/metadata/content_hash")?;
+  let before_retry = db.events(sid)?;
+  assert!(before_retry.iter().any(|e| e.event_type == "BdEmitPartial"));
+  assert!(!before_retry.iter().any(|e| e.event_type == "BdBeadCreated"));
+  assert_create_warning(&db, sid, true).await?;
+  assert_eq!(db.events(sid)?, before_retry);
+
+  set_tracker_content_hash(root, issue, &format!("sha256:{}", "0".repeat(64))).await?;
+  let collision = isolated_tracker_json(root, CLI, &emit, 10).await?;
+  assert_eq!(collision["error"]["error_code"], "BdKeyCollision");
+  assert_create_warning(&db, sid, true).await?;
+  assert!(clarity_web::storage::FjallEventStore::open(&store)?
+    .read_bd_mapping(sid, key)?
+    .is_none());
+  set_tracker_content_hash(root, issue, hash).await?;
+
+  for skipped_receipts in 0..=1 {
+    let retry = isolated_tracker_json(root, CLI, &emit, 0).await?;
+    assert_eq!(retry["data"]["created"], 0);
+    assert_eq!(retry["data"]["skipped"], 1);
+    assert_eq!(retry["data"]["skipped_mappings"][0]["bd_id"], bd_id);
+    assert_created_history(&db, sid, bd_id, key, hash)?;
+    assert_create_warning(&db, sid, false).await?;
+    let log = db.events(sid)?;
+    for (event_type, count) in [
+      ("BdCreateRequested", 1),
+      ("BdBeadCreated", 1),
+      ("BdBeadSkippedExisting", skipped_receipts),
+    ] {
+      assert_eq!(
+        log.iter().filter(|e| e.event_type == event_type).count(),
+        count
+      );
+    }
+  }
+  let final_issues = list_tracker(root).await?;
+  let [final_issue] = final_issues.as_slice() else {
+    anyhow::bail!("retry created a duplicate task")
+  };
+  for field in ["id", "description", "metadata"] {
+    assert_eq!(final_issue[field], issue[field]);
+  }
   Ok(())
 }
 
