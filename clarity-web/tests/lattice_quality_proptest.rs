@@ -67,8 +67,6 @@ use proptest::prelude::*;
 // §1  Arbitrary-instance generators
 // =============================================================================
 
-/// The exact gate boundary set: both sides of 30 (Q3 integer gate) and 70
-/// (MINIMUM_GATE), plus the domain extremes.
 const BOUNDARY_SCORES: &[u8] = &[0, 29, 30, 31, 69, 70, 71, 100];
 
 fn arb_boundary_score() -> impl Strategy<Value = u8> {
@@ -155,10 +153,6 @@ fn arb_quality_score() -> impl Strategy<Value = QualityScore> {
     })
 }
 
-/// Deterministic answer set whose `calculate_quality` overall lands exactly on
-/// MINIMUM_GATE (70): completeness 60 + consistency 90 + testability 100 +
-/// clarity 100 + security 0 → mean 70. The always/never pair (answers 10/11)
-/// yields exactly one contradiction of ten pairs → consistency 90 + 1 warning.
 fn boundary_exact_gate_answers() -> Vec<Answer> {
   let mk = |step_id: &str, value: &str| Answer {
     step_id: step_id.to_string(),
@@ -200,7 +194,7 @@ fn boundary_exact_gate_ears() -> Vec<EarsRequirementRef> {
   ]
 }
 
-fn boundary_exact_gate_inversion() -> InversionControl {
+const fn boundary_exact_gate_inversion() -> InversionControl {
   InversionControl {
     has_inversion_tests: true,
     inverted_count: 0,
@@ -632,10 +626,6 @@ proptest! {
     }
 }
 
-/// OB-LQ-P-28 — VorpScore dual-gate boundary exactness.
-/// Mean exactly 0.75 with weakest exactly 0.70 passes inclusively; mean 0.7475
-/// fails on the mean gate alone (weakest 0.74 is fine); weakest one-ulp below
-/// 0.70 fails on the weakest gate alone (mean 0.925 is fine).
 #[test]
 fn prop_vorp_dual_gate_boundary_exact() {
   // Mean exactly 0.75, weakest exactly 0.70 -> both gates pass inclusively.
@@ -664,7 +654,7 @@ fn prop_vorp_dual_gate_boundary_exact() {
   // 0.699999 is the largest six-decimal value strictly below the 0.70 floor,
   // so it survives assessment.rs's round_score (a raw one-ULP artifact would
   // be rounded back onto 0.70 and spuriously pass).
-  let below_floor = 0.699999_f64;
+  let below_floor = 0.699_999_f64;
   assert!(
     below_floor < 0.70,
     "0.699999 must sit strictly below the floor"
@@ -677,7 +667,6 @@ fn prop_vorp_dual_gate_boundary_exact() {
   assert!(weakest_fail.weakest_dimension().1 < 0.70);
 }
 
-/// OB-LQ-P-30 — VorpScore survives a serde_json round-trip.
 #[test]
 fn prop_vorp_score_json_roundtrip() {
   let vs = VorpScore::new(0.82, 0.71, 0.93, 0.66).with_justification("probe".to_string());
@@ -695,11 +684,6 @@ fn prop_vorp_score_json_roundtrip() {
 // §4  Properties — calculate_quality production lane
 // =============================================================================
 
-/// OB-LQ-P-31 — A production-shaped interview whose `calculate_quality` overall
-/// lands exactly on MINIMUM_GATE passes the gate inclusively and fails one above.
-/// Dimension scores pinned to the derived contract values
-/// [completeness 60, consistency 90, testability 100, clarity 100, security 0];
-/// issue breakdown pinned to 3 Errors + 1 Warning (Consistency).
 #[test]
 fn prop_exact_minimum_gate_verdict() {
   let answers = boundary_exact_gate_answers();
@@ -742,13 +726,13 @@ fn prop_exact_minimum_gate_verdict() {
     .iter()
     .filter(|i| i.severity == IssueSeverity::Error)
     .collect();
-  assert_eq!(errors.len(), 3, "expected 3 errors, got {:?}", errors);
+  assert_eq!(errors.len(), 3, "expected 3 errors, got {errors:?}");
   let warnings: Vec<&QualityIssue> = q
     .issues
     .iter()
     .filter(|i| i.severity == IssueSeverity::Warning)
     .collect();
-  assert_eq!(warnings.len(), 1, "expected 1 warning, got {:?}", warnings);
+  assert_eq!(warnings.len(), 1, "expected 1 warning, got {warnings:?}");
   assert_eq!(warnings[0].dimension, QualityDimension::Consistency);
 
   // The always/never contradiction must be the flagged one.
@@ -861,16 +845,12 @@ fn prop_testability_production_matrix() {
     0,
     "empty ears must score 0"
   );
-  let empty_errors: Vec<&QualityIssue> = empty
+  let empty_errors = empty
     .get_issues(QualityDimension::Testability)
     .into_iter()
     .filter(|i| i.severity == IssueSeverity::Error)
-    .collect();
-  assert_eq!(
-    empty_errors.len(),
-    1,
-    "empty ears must raise exactly one Error"
-  );
+    .count();
+  assert_eq!(empty_errors, 1, "empty ears must raise exactly one Error");
 
   let full = calculate_quality(&answers, &ears_all, &inv).unwrap();
   assert_eq!(
@@ -895,16 +875,12 @@ fn prop_testability_production_matrix() {
     50,
     "1 of 2 ears with criteria must score 50"
   );
-  let half_warnings: Vec<&QualityIssue> = half
+  let half_warnings = half
     .get_issues(QualityDimension::Testability)
     .into_iter()
     .filter(|i| i.severity == IssueSeverity::Warning)
-    .collect();
-  assert_eq!(
-    half_warnings.len(),
-    1,
-    "missing criteria must raise a Warning"
-  );
+    .count();
+  assert_eq!(half_warnings, 1, "missing criteria must raise a Warning");
 }
 
 /// OB-LQ-P-34 — Completeness dimension through production: all five required
@@ -956,12 +932,12 @@ fn prop_completeness_production_matrix() {
     0,
     "no patterns filled must score 0"
   );
-  let errors: Vec<&QualityIssue> = none
+  let errors = none
     .get_issues(QualityDimension::Completeness)
     .into_iter()
     .filter(|i| i.severity == IssueSeverity::Error)
-    .collect();
-  assert_eq!(errors.len(), 5, "each missing pattern must raise an Error");
+    .count();
+  assert_eq!(errors, 5, "each missing pattern must raise an Error");
 }
 
 /// OB-LQ-P-35 — Clarity dimension through production: three jargon terms score
@@ -988,12 +964,12 @@ fn prop_clarity_production_matrix() {
     85,
     "3 jargon terms must cost 15 points"
   );
-  let jargon_warnings: Vec<&QualityIssue> = jargon
+  let jargon_warnings = jargon
     .get_issues(QualityDimension::Clarity)
     .into_iter()
     .filter(|i| i.severity == IssueSeverity::Warning)
-    .collect();
-  assert_eq!(jargon_warnings.len(), 1, "jargon density > 2 must warn");
+    .count();
+  assert_eq!(jargon_warnings, 1, "jargon density > 2 must warn");
 
   let complex = calculate_quality(&[mk("a, b, c, d, e")], &[], &inv).unwrap();
   assert_eq!(
@@ -1004,12 +980,12 @@ fn prop_clarity_production_matrix() {
     0,
     "4 commas must drive the complex ratio to 100 and the score to 0"
   );
-  let complex_warnings: Vec<&QualityIssue> = complex
+  let complex_warnings = complex
     .get_issues(QualityDimension::Clarity)
     .into_iter()
     .filter(|i| i.severity == IssueSeverity::Warning)
-    .collect();
-  assert_eq!(complex_warnings.len(), 1, "complex sentence must warn");
+    .count();
+  assert_eq!(complex_warnings, 1, "complex sentence must warn");
 
   let clean = calculate_quality(&[mk("plain words here now")], &[], &inv).unwrap();
   assert_eq!(
@@ -1133,9 +1109,6 @@ fn prop_q3_boundary_exact_heuristic() {
   );
 }
 
-/// OB-LQ-P-39 — Q3 one-ulp band: the one-ulp-below artifact fails the raw
-/// >= 0.30 comparison (cl-klw failure mode) yet rescues to integer 30 and passes
-/// the integer gate; the one-ulp-above artifact passes both lanes.
 #[test]
 fn prop_q3_ulp_band_rescue_divergence() {
   let below = f64::from_bits(0.3f64.to_bits() - 1);
@@ -1152,7 +1125,7 @@ fn prop_q3_ulp_band_rescue_divergence() {
 
   // Raw lane: inclusive comparison rejects the artifact.
   assert!(
-    !(below >= 0.30),
+    below.partial_cmp(&0.30) == Some(std::cmp::Ordering::Less),
     "raw gate must reject the one-ulp-below artifact"
   );
   assert!(
@@ -1205,7 +1178,7 @@ fn prop_q7_ulp_band_rescue_divergence() {
 
   // Raw lane rejects the artifact; rescue lane accepts it.
   assert!(
-    !(below >= 0.70),
+    below.partial_cmp(&0.70) == Some(std::cmp::Ordering::Less),
     "raw gate must reject the one-ulp-below artifact"
   );
   assert_eq!(
@@ -1265,49 +1238,42 @@ fn prop_quality_dimension_exhaustive() {
     // Boundary matrix around the Q3 integer gate (30).
     assert!(
       DimensionScore::new(*d, 30).unwrap().passes(30),
-      "{:?}: 30 must pass gate 30",
-      d
+      "{d:?}: 30 must pass gate 30"
     );
     assert!(
       !DimensionScore::new(*d, 29).unwrap().passes(30),
-      "{:?}: 29 must fail gate 30",
-      d
+      "{d:?}: 29 must fail gate 30"
     );
     assert!(
       DimensionScore::new(*d, 31).unwrap().passes(30),
-      "{:?}: 31 must pass gate 30",
-      d
+      "{d:?}: 31 must pass gate 30"
     );
 
     // Boundary matrix around MINIMUM_GATE (70).
     assert!(
       DimensionScore::new(*d, 70).unwrap().passes(MINIMUM_GATE),
-      "{:?}: 70 must pass gate 70",
-      d
+      "{d:?}: 70 must pass gate 70"
     );
     assert!(
       !DimensionScore::new(*d, 69).unwrap().passes(MINIMUM_GATE),
-      "{:?}: 69 must fail gate 70",
-      d
+      "{d:?}: 69 must fail gate 70"
     );
     assert!(
       DimensionScore::new(*d, 71).unwrap().passes(MINIMUM_GATE),
-      "{:?}: 71 must pass gate 70",
-      d
+      "{d:?}: 71 must pass gate 70"
     );
 
     // Metadata contract.
-    assert!(!d.label().is_empty(), "{:?}: label must be non-empty", d);
+    assert!(!d.label().is_empty(), "{d:?}: label must be non-empty");
     assert!(
       !d.description().is_empty(),
-      "{:?}: description must be non-empty",
-      d
+      "{d:?}: description must be non-empty"
     );
 
     // JSON round-trip of the variant itself.
     let json = serde_json::to_string(d).expect("serialize");
     let back: QualityDimension = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(back, *d, "{:?}: JSON round-trip lost the variant", d);
+    assert_eq!(back, *d, "{d:?}: JSON round-trip lost the variant");
 
     // QualityIssue preserves the variant through JSON.
     let iss = QualityIssue::new(*d, IssueSeverity::Warning, "boundary probe".to_string());
@@ -1315,8 +1281,7 @@ fn prop_quality_dimension_exhaustive() {
     let back: QualityIssue = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(
       back.dimension, *d,
-      "{:?}: issue JSON round-trip lost the variant",
-      d
+      "{d:?}: issue JSON round-trip lost the variant"
     );
     assert_eq!(back.severity, IssueSeverity::Warning);
   }
@@ -1332,22 +1297,17 @@ fn prop_issue_severity_exhaustive() {
     IssueSeverity::Critical,
   ] {
     let iss = QualityIssue::new(QualityDimension::Clarity, sev, "severity probe".to_string());
-    assert_eq!(iss.severity, sev, "{:?}: severity not preserved", sev);
+    assert_eq!(iss.severity, sev, "{sev:?}: severity not preserved");
     let json = serde_json::to_string(&iss).expect("serialize");
     let back: QualityIssue = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(
       back.severity, sev,
-      "{:?}: severity lost in JSON round-trip",
-      sev
+      "{sev:?}: severity lost in JSON round-trip"
     );
 
     let json = serde_json::to_string(&sev).expect("serialize");
     let back: IssueSeverity = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(
-      back, sev,
-      "{:?}: severity enum lost in JSON round-trip",
-      sev
-    );
+    assert_eq!(back, sev, "{sev:?}: severity enum lost in JSON round-trip");
   }
 }
 
@@ -1365,8 +1325,7 @@ fn prop_quality_error_exhaustive() {
   let empty_err = calculate_quality(&[], &[], &inv).unwrap_err();
   assert!(
     matches!(empty_err, QualityError::EmptyAnswers),
-    "empty interview must yield EmptyAnswers, got {:?}",
-    empty_err
+    "empty interview must yield EmptyAnswers, got {empty_err:?}"
   );
   assert!(
     !empty_err.to_string().is_empty(),
@@ -1383,8 +1342,8 @@ fn prop_quality_error_exhaustive() {
       "101",
       "InvalidScore must cite the rejected value"
     ),
-    other => panic!("expected InvalidScore, got {:?}", other),
-  };
+    other => panic!("expected InvalidScore, got {other:?}"),
+  }
   assert!(
     invalid_err.to_string().contains("101"),
     "InvalidScore Display must cite the value"
@@ -1471,8 +1430,6 @@ proptest! {
     }
 }
 
-/// OB-LQ-P-51 — The exact MINIMUM_GATE payload round-trips through serde_json
-/// with full fidelity (ties the production verdict to the serializable form).
 #[test]
 fn prop_exact_gate_payload_json_roundtrip() {
   let q = calculate_quality(
