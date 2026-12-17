@@ -37,7 +37,8 @@ fn pause_and_truncation_preserve_a_usable_destination() -> Result<()> {
   let max_crlf = format!("{payload}\r\npartial");
   let oversized = format!("draft\n{payload}x\n");
   for (input, expected, label, saved) in [
-    (b"draft\n/pause\n".as_slice(), 0, "", "draft"),
+    (b"draft\n/pause\r\n".as_slice(), 0, "", "draft"),
+    (b"draft\n/pause", 3, "StdinClosed", "draft"),
     (b"draft\n", 3, "StdinClosed", "draft"),
     (max_crlf.as_bytes(), 3, "StdinClosed", payload.as_str()),
     (b"draft\n\xff\n", 2, "InputEncodingInvalid", "draft"),
@@ -114,7 +115,7 @@ fn historical_assessment_scores_round_trip_byte_for_byte() -> Result<()> {
 async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
   use std::time::Duration;
   use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     time::timeout,
   };
   let temp = tempfile::tempdir()?;
@@ -129,10 +130,33 @@ async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
     .stdout(Stdio::piped())
     .spawn()?;
   // Child::wait closes attached stdin. Keep the pipe open so EOF cannot race SIGINT.
-  let input = child.stdin.take().context("stdin")?;
-  let mut lines = BufReader::new(child.stdout.take().context("stdout")?).lines();
-  let first = timeout(Duration::from_secs(15), lines.next_line()).await??;
-  assert!(first.is_some_and(|line| line.starts_with("Resume with ")));
+  let mut input = child.stdin.take().context("stdin")?;
+  let mut reader = BufReader::new(child.stdout.take().context("stdout")?);
+  let mut prompt = Vec::new();
+  timeout(
+    Duration::from_secs(15),
+    reader.read_until(b'>', &mut prompt),
+  )
+  .await??;
+  let shown = String::from_utf8(prompt)?;
+  let resume = shown
+    .lines()
+    .next()
+    .and_then(|line| line.strip_prefix("Resume with "))
+    .context("resume command")?;
+  let args = shlex::split(resume).context("resume arguments")?;
+  let id = args
+    .windows(2)
+    .find_map(|pair| (pair[0] == "--resume").then_some(&pair[1]))
+    .context("session ID")?;
+  input.write_all(b"Unfinished planner answer").await?;
+  timeout(Duration::from_secs(5), async {
+    while rustix::io::ioctl_fionread(&input)? != 0 {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok::<_, rustix::io::Errno>(())
+  })
+  .await??;
   let pid =
     rustix::process::Pid::from_raw(i32::try_from(child.id().context("child")?)?).context("pid")?;
   rustix::process::kill_process(pid, rustix::process::Signal::INT)?;
@@ -140,6 +164,13 @@ async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
   drop(input);
   assert_eq!(status.code(), Some(130));
   assert!(!output.try_exists()?);
+  let events = FjallEventStore::open(temp.path().join("db"))?.load_events(id)?;
+  assert!(events
+    .iter()
+    .any(|event| event.event_type == "InterviewStarted"));
+  assert!(events
+    .iter()
+    .all(|event| event.event_type != "UserAnswerRecorded"));
   Ok(())
 }
 

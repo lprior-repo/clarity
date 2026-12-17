@@ -24,6 +24,7 @@ use clarity_web::domain::error::ClarityError;
 use clarity_web::storage::fjall_event_store::artifact_kind_for_event;
 use clarity_web::storage::{EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -173,36 +174,55 @@ struct CliFailure {
   warnings: Vec<String>,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
   let cli = Cli::parse();
   let json_mode = cli.json;
   let command = command_label(&cli.command);
   let session_id = session_id_of(&cli.command);
-  // §6A.2 row 130: a SIGINT must leave committed events untouched and exit 130.
-  // The command runs on a blocking thread (interactive stdin is synchronous), so
-  // we race it against the interrupt signal and emit a stable envelope on exit.
-  match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
-    Ok(mut interrupts) => tokio::select! {
-      result = tokio::task::spawn_blocking(move || run_cli(cli)) => match result {
-        Ok(Ok(output)) => print_success(&output, json_mode),
-        Ok(Err(failure)) => print_failure(&failure, json_mode),
-        Err(join_error) => {
-          print_failure(&join_failure(join_error, command, session_id), json_mode)
-        }
-      },
-      _ = interrupts.recv() => print_failure(&interrupted_failure(command, session_id), json_mode),
+  let mut interrupts =
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+      Ok(interrupts) => interrupts,
+      Err(error) => {
+        return print_failure(
+          &storage_failure(
+            command,
+            session_id,
+            format!("Could not listen for SIGINT: {error}"),
+          ),
+          json_mode,
+        );
+      }
+    };
+  let interrupt = CancellationToken::new();
+  let command_interrupt = interrupt.clone();
+  let mut worker = tokio::task::spawn_blocking(move || run_cli(cli, &command_interrupt));
+  let result = tokio::select! {
+    biased;
+    _ = interrupts.recv() => {
+      interrupt.cancel();
+      worker.await
     },
-    Err(_) => match run_cli(cli) {
-      Ok(output) => print_success(&output, json_mode),
-      Err(failure) => print_failure(&failure, json_mode),
-    },
+    result = &mut worker => result,
+  };
+  match result {
+    Ok(Ok(output)) if interrupt.is_cancelled() => {
+      let mut failure = interrupted_failure(output.command, output.session_id);
+      failure.state = output.state;
+      failure.last_seq = output.last_seq;
+      failure.message = "SIGINT received; the command finished before exit.".into();
+      failure.warnings = output.warnings;
+      print_failure(&failure, json_mode)
+    }
+    Ok(Ok(output)) => print_success(&output, json_mode),
+    Ok(Err(failure)) => print_failure(&failure, json_mode),
+    Err(error) => print_failure(&join_failure(error, command, session_id), json_mode),
   }
 }
 
-fn run_cli(cli: Cli) -> Result<CliOutput, CliFailure> {
+fn run_cli(cli: Cli, interrupt: &CancellationToken) -> Result<CliOutput, CliFailure> {
   match cli.command {
-    Commands::Interview { command } => run_interview(command),
+    Commands::Interview { command } => run_interview(command, interrupt),
     Commands::Gates { command } => run_gates(command),
     Commands::Spec { command } => run_spec(command),
     Commands::Beads { command } => run_beads(command),
@@ -284,18 +304,21 @@ fn interrupted_failure(command: &'static str, session_id: Option<String>) -> Cli
   }
 }
 
-fn run_interview(command: InterviewCommand) -> Result<CliOutput, CliFailure> {
+fn run_interview(
+  command: InterviewCommand,
+  interrupt: &CancellationToken,
+) -> Result<CliOutput, CliFailure> {
   match command {
     InterviewCommand::Start { profile } => start_interview(profile),
     InterviewCommand::Answer {
       session_id,
       expected_seq,
-    } => interview::answer(&session_id, expected_seq),
+    } => interview::answer(&session_id, expected_seq, interrupt),
     InterviewCommand::Revise {
       session_id,
       question,
       expected_seq,
-    } => interview::revise(&session_id, question, expected_seq),
+    } => interview::revise(&session_id, question, expected_seq, interrupt),
     InterviewCommand::Resume {
       session_id,
       rebuild_projection,
@@ -733,6 +756,11 @@ fn print_failure(failure: &CliFailure, json_mode: bool) -> ExitCode {
     }
   } else {
     eprintln!("{}: {}", failure.error_code, failure.message);
+    if failure.exit_code == 130 {
+      if let (Some(id), Some(state)) = (&failure.session_id, failure.state) {
+        eprintln!("{id}  {state}  sequence {}", failure.last_seq);
+      }
+    }
     if let Some(remediation) = &failure.remediation {
       eprintln!("remediation: {remediation}");
     }

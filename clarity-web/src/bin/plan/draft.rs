@@ -53,7 +53,7 @@ fn write(path: &Path, value: &Value) -> Result<(), Failure> {
 fn publish(
   stage: &Path,
   to: &Path,
-  rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+  rename: impl FnOnce(&Path, &Path) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
   File::open(stage)?.sync_all()?;
   rename(stage, to)?;
@@ -70,7 +70,9 @@ fn cue_unavailable() -> Failure {
 }
 
 pub fn check_cue(cli: &Runner) -> Result<(), Failure> {
-  match cli.execute(Command::new("cue").arg("version"), None) {
+  let result = cli.execute(Command::new("cue").arg("version"), None);
+  cli.checkpoint()?;
+  match result {
     Ok(result) if result.status.success() => Ok(()),
     _ => Err(cue_unavailable()),
   }
@@ -89,6 +91,7 @@ fn save_files(
   let stage = tmp.path().join("bundle");
   fs::create_dir(&stage)?;
   for ((name, schema, definition), value) in SCHEMAS.into_iter().zip(artifacts) {
+    cli.checkpoint()?;
     let path = stage.join(format!("{name}.json"));
     write(&path, value)?;
     let rules = tmp.path().join(format!("{name}.cue"));
@@ -101,6 +104,7 @@ fn save_files(
         .args(["-d", definition, "-c"]),
       None,
     );
+    cli.checkpoint()?;
     match result.ok().and_then(|out| out.status.code()) {
       Some(0) => {}
       Some(_) => {
@@ -112,7 +116,9 @@ fn save_files(
   }
   write(&stage.join("assessment.json"), report)?;
   publish(&stage, dir, |src, dst| {
-    Ok(renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE)?)
+    cli.checkpoint()?;
+    renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE).map_err(std::io::Error::from)?;
+    Ok(())
   })?;
   println!(
     "Private draft saved in {}. All three CUE schemas passed. Review pending.",
@@ -154,12 +160,10 @@ fn failed_rename_leaves_no_partial_output() -> Result<(), Failure> {
   let destination = tmp.path().join("output");
   fs::create_dir(&stage)?;
   fs::write(stage.join("spec.json"), "{}")?;
-  assert!(
-    publish(&stage, &destination, |_, _| Err(std::io::Error::other(
-      "interrupted"
-    )))
-    .is_err()
-  );
+  assert!(publish(&stage, &destination, |_, _| Err(
+    std::io::Error::other("interrupted").into()
+  ))
+  .is_err());
   assert!(!destination.try_exists()?);
   assert!(stage.join("spec.json").try_exists()?);
   Ok(())

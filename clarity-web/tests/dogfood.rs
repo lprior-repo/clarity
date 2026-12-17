@@ -10,6 +10,10 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
+#[cfg(target_os = "linux")]
+#[path = "dogfood/plan_interrupt.rs"]
+mod plan_interrupt;
+
 const CLI: &str = env!("CARGO_BIN_EXE_clarity-web");
 const PLAN: &str = env!("CARGO_BIN_EXE_clarity-plan");
 const REQUIREMENTS: [&str; 3] = [
@@ -770,6 +774,15 @@ async fn reject_answer_frame(
 ) -> Result<()> {
   let full = [&["--json"][..], args].concat();
   let out = db.process_env(CLI, &full, input, &[]).await?;
+  check_rejected_answer(&out, args, before, (code, exit))
+}
+
+fn check_rejected_answer(
+  out: &Output,
+  args: &[&str],
+  before: &Value,
+  (code, exit): (&str, i32),
+) -> Result<()> {
   assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
   assert!(out.stdout.is_empty());
   let err: Value = serde_json::from_slice(&out.stderr)?;
@@ -839,6 +852,91 @@ async fn answer_and_revision_preserve_prompt_on_incomplete_or_invalid_input() ->
       .context("committed answer")?;
     assert_eq!(answer.payload["answer"], saved);
   }
+  Ok(())
+}
+
+#[cfg(unix)]
+async fn interrupt_incomplete_answer(
+  db: &Workspace<'_>,
+  args: &[&str],
+  before: &Value,
+) -> Result<()> {
+  use std::io::Write;
+
+  let (reader, mut input) = std::io::pipe()?;
+  input.write_all(b"An interrupted answer must not be committed")?;
+  let probe = reader.try_clone()?;
+  let child = Command::new(CLI)
+    .arg("--json")
+    .args(args)
+    .env("CLARITY_FJALL_ROOT", db.0)
+    .stdin(Stdio::from(reader))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()?;
+  timeout(Duration::from_secs(15), async {
+    while rustix::io::ioctl_fionread(&probe)? != 0 {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok::<_, rustix::io::Errno>(())
+  })
+  .await
+  .context("CLI did not read the partial line")??;
+  drop(probe);
+  let pid = rustix::process::Pid::from_raw(i32::try_from(child.id().context("child pid")?)?)
+    .context("invalid child pid")?;
+  rustix::process::kill_process(pid, rustix::process::Signal::INT)?;
+  let out = timeout(Duration::from_secs(5), child.wait_with_output())
+    .await
+    .context("SIGINT must exit while stdin remains open")??;
+  drop(input);
+  check_rejected_answer(&out, args, before, ("Interrupted", 130))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_interrupt_preserves_the_prompt_and_creates_no_revision() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let started = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&started, "/session_id")?;
+  let resume = ["interview", "resume", sid];
+  let before = db.events(sid)?;
+  let seq = sequence(&started)?.to_string();
+  let answer = ["interview", "answer", sid, "--expected-seq", &seq];
+  interrupt_incomplete_answer(&db, &answer, &started).await?;
+  assert_eq!(db.events(sid)?, before);
+  let resumed = db.ok(&resume).await?;
+  assert_eq!(resumed["last_seq"], started["last_seq"]);
+  assert_eq!(resumed["data"]["question"], started["data"]["question"]);
+  let saved = db
+    .run(&answer, "Save the confirmed plan on restart", 0)
+    .await?;
+  assert_eq!(saved["data"]["question_counts"]["answered"], 1);
+  let answered = db.events(sid)?;
+  let seq = sequence(&saved)?.to_string();
+  let revise = [
+    "interview",
+    "revise",
+    sid,
+    "--question",
+    "1",
+    "--expected-seq",
+    &seq,
+  ];
+  interrupt_incomplete_answer(&db, &revise, &saved).await?;
+  let list = db.ok(&["sessions", "list"]).await?;
+  assert_eq!(array(&list, "/data/sessions")?.len(), 1);
+  assert_eq!(db.events(sid)?, answered);
+  let revised = db
+    .run(&revise, "Save and reopen the private plan", 0)
+    .await?;
+  assert_ne!(revised["session_id"], sid);
+  assert_eq!(revised["data"]["revision_of"], sid);
+  assert_eq!(db.events(sid)?, answered);
   Ok(())
 }
 

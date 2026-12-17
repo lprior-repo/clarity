@@ -39,7 +39,7 @@ target/debug/clarity-web sessions list
 scripts/clarity-plan --resume SESSION_ID --output "$HOME/continued-plan"
 ```
 
-The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, end of input before a complete line exits 3 without saving a partial answer, and Ctrl-C exits 130. LF and CRLF line endings don't count against the 64 KiB limit. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
+The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, end of input before a complete line exits 3 without saving a partial answer, and Ctrl-C exits 130. Direct `interview answer` and `interview revise` report the saved checkpoint if interrupted while waiting for a line, without recording the unfinished input. If the command has already started saving, an interrupt does not roll it back. LF and CRLF line endings don't count against the 64 KiB limit. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
 
 Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Copy the printed continuation command or pass the JSON `next_cursor` unchanged to `--after`. A malformed cursor returns `InvalidPage` and exit code 2. Listings use the latest saved state on each call; start again without `--after` to see sessions updated while you were paging.
 
@@ -49,7 +49,7 @@ After the 17 normal prompts, compilation may request a repair for a failed gate.
 
 To save a private draft from the current answers without responding to a pending repair, use `scripts/clarity-plan --resume SESSION_ID --draft-only --output NEW_DIRECTORY`. Saving a draft does not approve it for release.
 
-If another command has the same database open, the CLI returns `DatabaseAlreadyOpen` with exit code 6. Wait for the command to finish and resume the session. After an interruption, check `interview status SESSION_ID` before retrying. The answer may already have been saved even if the terminal did not display the next question. Never remove the database lock file to force a retry.
+If another command has the same database open, the CLI returns `DatabaseAlreadyOpen` with exit code 6. After Ctrl-C the planner waits for its active operation before stopping. Check `interview status SESSION_ID` before retrying: the answer may already have been saved even if the terminal did not display the next question. Never remove the database lock file to force a retry.
 
 If status reports that sanitized JSONL is out of sync, run `target/debug/clarity-web interview resume SESSION_ID --rebuild-projection`. The Fjall database remains authoritative; rebuilding does not change your pending question or saved answers.
 

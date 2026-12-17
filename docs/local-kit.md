@@ -16,7 +16,7 @@ Choose a new output directory under an existing parent. Each of the 17 prompts a
 ./clarity plan --resume SESSION_ID --output "$HOME/my-first-plan"
 ```
 
-The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, end of input before a complete line exits 3 without saving a partial answer, and Ctrl-C exits 130. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
+The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, end of input before a complete line exits 3 without saving a partial answer, and Ctrl-C exits 130. If Ctrl-C arrives while the planner is saving or validating, it waits for the active operation before stopping. Check the session before retrying: an operation already in progress may have saved changes. If a write returns `CommitOutcomeUnknown` (exit 7), use `./clarity interview status SESSION_ID` to check.
 
 Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the JSON `next_cursor` unchanged to `--after` for the next page. Start again without `--after` to see sessions updated while you were paging.
 

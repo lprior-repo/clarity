@@ -10,12 +10,12 @@ mod draft;
 mod tests;
 
 use clap::Parser;
-use clarity_web::input::{read_answer_line, InputError};
+use clarity_web::input::InputError;
 use command::Runner;
 use serde::Deserialize;
 use std::{
   env,
-  io::{self, BufRead, Write},
+  io::{self, Write},
   path::{Path, PathBuf},
   process::ExitCode,
 };
@@ -58,6 +58,8 @@ enum Failure {
   Retry,
   #[error("Paused")]
   Pause,
+  #[error("Interrupted. Check your session before retrying.")]
+  Interrupted,
   #[error(transparent)]
   Input(#[from] InputError),
 }
@@ -116,18 +118,18 @@ fn resume_hint(id: &str, output: Option<&Path>) -> Result<String, Failure> {
   Ok(hint)
 }
 
-fn read_line(source: impl BufRead) -> Result<String, Failure> {
-  let answer = read_answer_line(source)?;
-  if answer.trim() == "/pause" {
-    return Err(Failure::Pause);
-  }
-  Ok(answer)
-}
-
-fn prompt(state: &State, label: &str) -> Result<String, Failure> {
+fn prompt(cli: &Runner, state: &State, label: &str) -> Result<String, Failure> {
   print!("{label}");
   io::stdout().flush()?;
-  match read_line(io::stdin().lock()) {
+  match cli.read_answer() {
+    Ok(answer) if answer.trim() == "/pause" => Err(Failure::Pause),
+    Err(Failure::Interrupted) => {
+      eprintln!(
+        "Resume session {} ({}, last_seq {}).",
+        state.session_id, state.phase, state.last_seq
+      );
+      Err(Failure::Interrupted)
+    }
     Err(Failure::Input(error)) => {
       eprintln!(
         "{}: {error}. Resume session {} ({}, last_seq {}).",
@@ -144,7 +146,7 @@ fn prompt(state: &State, label: &str) -> Result<String, Failure> {
 
 fn submit(cli: &Runner, state: &State, args: &[&str]) -> Result<State, Failure> {
   for _ in 0..128 {
-    let answer = prompt(state, "> ")?;
+    let answer = prompt(cli, state, "> ")?;
     match cli.json(args, Some(&answer)) {
       Err(Failure::Retry) => {}
       response => return response,
@@ -164,7 +166,7 @@ fn revise(cli: &Runner, state: &State, number: usize) -> Result<State, Failure> 
     for (i, q) in (1..).zip(questions) {
       println!("{i:2}. {}", q.title);
     }
-    prompt(state, "Question number to revise > ")?
+    prompt(cli, state, "Question number to revise > ")?
       .trim()
       .parse()
       .map_err(|_| Failure::Message("Enter a question number."))?
@@ -280,9 +282,13 @@ fn ask_pending_questions(cli: &Runner, mut state: State) -> Result<State, Failur
 fn main() -> ExitCode {
   let args = Args::parse();
   let _previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-  match Runner::new().and_then(|cli| run(&cli, &args)) {
+  match Runner::new().and_then(|cli| run(&cli, &args).and_then(|()| cli.checkpoint())) {
     Ok(()) | Err(Failure::Pause) => ExitCode::SUCCESS,
     Err(Failure::Child(code)) => ExitCode::from(code),
+    Err(error @ Failure::Interrupted) => {
+      eprintln!("{error}");
+      ExitCode::from(130)
+    }
     Err(error) => {
       eprintln!("{error}");
       ExitCode::FAILURE

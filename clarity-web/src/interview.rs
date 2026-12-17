@@ -5,8 +5,8 @@ mod repair;
 #[cfg(test)]
 pub mod question_loader;
 use super::{
-  json, open_store, session_event, storage_failure, CliFailure, CliOutput, EventEnvelope,
-  FjallEventStore, FjallStoreError, Uuid, Value,
+  interrupted_failure, json, open_store, session_event, storage_failure, CliFailure, CliOutput,
+  EventEnvelope, FjallEventStore, FjallStoreError, Uuid, Value,
 };
 use bead::validate_requirement;
 use clarity_web::domain::assessment::{self, round_score, Assessment};
@@ -15,7 +15,7 @@ use clarity_web::domain::newtypes::SessionId;
 use clarity_web::domain::paths::SafeExportPath;
 use clarity_web::domain::pme_adapter::{self, PmeEvidence};
 use clarity_web::domain::HolePunchingResults;
-use clarity_web::input::read_answer_line;
+use clarity_web::input::read_stdin_line;
 use clarity_web::kirk::progressive_discover::KirkContract16;
 use clarity_web::providers::pme_input;
 use clarity_web::reducer::{ArtifactValidation, ReducerDecision, ShellEffect};
@@ -26,6 +26,7 @@ use clarity_web::storage::{session_projection, SessionLockGuard};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
 
 type Output = Result<CliOutput, CliFailure>;
 const PLAINTEXT_STORAGE_WARNING: &str = "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).";
@@ -586,15 +587,19 @@ fn read_answer(
   cmd: &'static str,
   id: &str,
   view: &InterviewPrompt<'_>,
+  interrupt: &CancellationToken,
 ) -> Result<String, CliFailure> {
-  let rejected = |exit_code, code, message: &str| {
-    let mut error = failure(cmd, id, exit_code, code, message);
+  let checkpoint = |mut error: CliFailure| {
     error.state = Some(view.state.as_str());
     error.last_seq = view.head.map_or(0, |event| event.seq);
     error
   };
-  let text = read_answer_line(std::io::stdin().lock())
-    .map_err(|error| rejected(error.exit_code(), error.code(), &error.to_string()))?;
+  let rejected =
+    |exit_code, code, message: &str| checkpoint(failure(cmd, id, exit_code, code, message));
+  let text = tokio::runtime::Handle::current()
+    .block_on(read_stdin_line(interrupt))
+    .map_err(|error| rejected(error.exit_code(), error.code(), &error.to_string()))?
+    .ok_or_else(|| checkpoint(interrupted_failure(cmd, Some(id.into()))))?;
   let trimmed = text.trim();
   if trimmed.is_empty() {
     return Err(rejected(2, "InvalidAnswer", "Enter one nonempty line"));
@@ -619,7 +624,7 @@ fn validate_answer(
   Ok(())
 }
 
-pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
+pub fn answer(id: &str, expected_seq: Option<u64>, interrupt: &CancellationToken) -> Output {
   const CMD: &str = "interview answer";
   let expected_seq = expected_seq.ok_or_else(|| {
     failure(
@@ -658,7 +663,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
       "No question is pending. Check interview status for the next action.",
     )
   })?;
-  let text = read_answer(CMD, id, &view)?;
+  let text = read_answer(CMD, id, &view, interrupt)?;
   let answer_input = answer_input(id, prompt, text)?;
   let result_state = reducer_gate(
     &events,
@@ -852,7 +857,12 @@ pub fn abort(id: &str) -> Output {
 }
 
 /// Copy the answered prefix into a separate session. The source remains replayable.
-pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
+pub fn revise(
+  id: &str,
+  question: usize,
+  expected_seq: u64,
+  interrupt: &CancellationToken,
+) -> Output {
   const CMD: &str = "interview revise";
   // §6A.5: load the source session before reading stdin so stdin failures carry state.
   let store = open_store(CMD, Some(id.into()))?;
@@ -869,7 +879,7 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
       "The source session changed. Resume it before revising.",
     ));
   }
-  let text = read_answer(CMD, id, &view)?;
+  let text = read_answer(CMD, id, &view, interrupt)?;
   let source = repair::effective_interview(&journal);
   let index = question
     .checked_sub(1)

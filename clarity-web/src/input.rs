@@ -2,6 +2,7 @@ use std::{
   io::{self, BufRead},
   string::FromUtf8Error,
 };
+use tokio_util::sync::CancellationToken;
 
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 const MAX_FRAME_BYTES: usize = MAX_ANSWER_BYTES + 2;
@@ -40,6 +41,24 @@ impl InputError {
       2
     }
   }
+}
+
+pub async fn read_stdin_line(interrupt: &CancellationToken) -> Result<Option<String>, InputError> {
+  tokio::select! {
+    biased;
+    () = interrupt.cancelled() => Ok(None),
+    result = stdin_line() => result.map(Some),
+  }
+}
+
+async fn stdin_line() -> Result<String, InputError> {
+  let (send, receive) = tokio::sync::oneshot::channel();
+  std::thread::Builder::new()
+    .name("clarity-stdin".into())
+    .spawn(move || {
+      drop(send.send(read_answer_line(io::stdin().lock())));
+    })?;
+  receive.await.map_err(io::Error::other)?
 }
 
 pub fn read_answer_line(source: impl BufRead) -> Result<String, InputError> {
