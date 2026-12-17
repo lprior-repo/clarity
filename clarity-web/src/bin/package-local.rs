@@ -25,6 +25,13 @@ const FILES: &[(&str, &str)] = &[
   ("schemas/clarity-spec.cue", "schemas/clarity-spec.cue"),
   ("schemas/enhanced-bead.cue", "schemas/enhanced-bead.cue"),
   ("schemas/reviewer-report.cue", "schemas/reviewer-report.cue"),
+  ("schemas/questions.cue", "schemas/questions.cue"),
+  (
+    "schemas/custom-questions.cue",
+    "schemas/custom-questions.cue",
+  ),
+  ("schemas/events.cue", "schemas/events.cue"),
+  ("schemas/manifest.json", "schemas/manifest.json"),
 ];
 
 #[derive(Parser)]

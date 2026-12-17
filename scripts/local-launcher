@@ -7,6 +7,7 @@ if [ -z "${HOME:-}" ] && [ -z "${XDG_CACHE_HOME:-}" ] && [ -n "${CLARITY_FJALL_R
   export XDG_CACHE_HOME="$CLARITY_FJALL_ROOT/.cache"
 fi
 export CLARITY_BIN="$root/bin/clarity-web"
+export CLARITY_KIT_ROOT="$root"
 case "${1:-}" in
   plan)
     shift

@@ -131,6 +131,7 @@ tasks:
       - "clarity-web/tests/**/*.rs"
       - "e2e-tests/tests/**/*.rs"
       - "/schemas/**/*.cue"
+      - "/schemas/manifest.json"
       - "/scripts/local-launcher"
       - "/tests/local-kit.sh"
       - "$CLARITY_TEST_ARCHIVE"

@@ -3,7 +3,6 @@ use super::{
   canonical_sha256, complete_answers, failure, json, latest_summary, CliFailure, EventEnvelope,
   Output, Value,
 };
-use std::path::Path;
 
 const CMD: &str = "beads generate";
 const EMIT: &str = "beads emit";
@@ -462,13 +461,13 @@ fn scan_bd_by_key(id: &str, local_bead_id: &str) -> Result<Vec<BdIssue>, CliFail
 }
 
 pub fn generate(id: &str) -> Output {
-  generate_at(&super::trusted_repo_root(), id)
+  generate_at(&super::trusted_schema_root(), id)
 }
 
 /// Body of [`generate`] with the trust root injected so tests can stage a
 /// regressed schema. The manifest check runs before any session lookup.
-fn generate_at(repo_root: &Path, id: &str) -> Output {
-  super::verify_schema_manifest_at(repo_root, CMD, id)?;
+fn generate_at(root: &super::SchemaRoot, id: &str) -> Output {
+  super::verify_schema_manifest_at(root, CMD, id)?;
   let all = complete_answers(CMD, id)?;
   let events = super::repair::effective_interview(&all);
   let (state, bundle) = super::run_artifact_command(
@@ -873,13 +872,13 @@ fn finish_bd_emission(
 }
 
 pub fn emit(id: &str, consent: bool) -> Output {
-  emit_at(&super::trusted_repo_root(), id, consent)
+  emit_at(&super::trusted_schema_root(), id, consent)
 }
 
 /// Body of [`emit`] with the trust root injected so tests can stage a regressed
 /// schema. The manifest check runs before consent, session lookup, or any bd call.
-fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
-  super::verify_schema_manifest_at(repo_root, EMIT, id)?;
+fn emit_at(root: &super::SchemaRoot, id: &str, consent: bool) -> Output {
+  super::verify_schema_manifest_at(root, EMIT, id)?;
   let all = complete_answers(EMIT, id)?;
   let events = super::repair::effective_interview(&all);
   let state_str = emit_consent_gate(id, &all, consent)?;
@@ -1009,7 +1008,8 @@ mod tests {
   #[test]
   fn beads_generate_fails_closed_on_regressed_schema_before_session_lookup() {
     let dir = regressed_enhanced_bead_repo();
-    let err = generate_at(dir.path(), "no-such-session")
+    let root = super::super::SchemaRoot::Checkout(dir.path().into());
+    let err = generate_at(&root, "no-such-session")
       .err()
       .expect("regressed enhanced-bead schema must fail closed");
     assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
@@ -1018,7 +1018,8 @@ mod tests {
   #[test]
   fn beads_emit_fails_closed_on_regressed_schema_before_consent_or_bd() {
     let dir = regressed_enhanced_bead_repo();
-    let err = emit_at(dir.path(), "no-such-session", true)
+    let root = super::super::SchemaRoot::Checkout(dir.path().into());
+    let err = emit_at(&root, "no-such-session", true)
       .err()
       .expect("regressed enhanced-bead schema must fail closed");
     assert_eq!(err.error_code, "SchemaTrustManifestMismatch");

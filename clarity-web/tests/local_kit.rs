@@ -7,8 +7,21 @@ use std::{
   io::Write,
   os::unix::fs::symlink,
   path::{Path, PathBuf},
-  process::{Command, Stdio},
+  process::{Command, Output, Stdio},
 };
+
+fn copy_schemas(source: &Path, root: &Path) -> Result<()> {
+  let manifest_path = "schemas/manifest.json";
+  let manifest: Value = serde_json::from_slice(&fs::read(source.join(manifest_path))?)?;
+  let entries = manifest["schemas"].as_array().context("schema entries")?;
+  fs::create_dir(root.join("schemas"))?;
+  fs::copy(source.join(manifest_path), root.join(manifest_path))?;
+  for entry in entries {
+    let path = entry["path"].as_str().context("schema path")?;
+    fs::copy(source.join(path), root.join(path))?;
+  }
+  Ok(())
+}
 
 fn setup(work: &Path) -> Result<PathBuf> {
   let root = work.join("unpacked kit/clarity-local");
@@ -22,8 +35,9 @@ fn setup(work: &Path) -> Result<PathBuf> {
       .status()?
       .success());
   } else {
-    let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/local-launcher");
-    fs::copy(launcher, root.join("clarity"))?;
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    fs::copy(source.join("scripts/local-launcher"), root.join("clarity"))?;
+    copy_schemas(&source, &root)?;
     for exe in [
       env!("CARGO_BIN_EXE_clarity-web"),
       env!("CARGO_BIN_EXE_clarity-review"),
@@ -49,7 +63,7 @@ struct Kit {
   work: PathBuf,
 }
 impl Kit {
-  fn run(&self, args: &[&str], input: &str, code: i32, headless: bool) -> Result<String> {
+  fn invoke(&self, args: &[&str], input: &str, headless: bool) -> Result<Output> {
     let mut cmd = Command::new(&self.launcher);
     cmd
       .current_dir(&self.work)
@@ -74,7 +88,10 @@ impl Kit {
       .take()
       .context("pipe")?
       .write_all(input.as_bytes())?;
-    let output = child.wait_with_output()?;
+    Ok(child.wait_with_output()?)
+  }
+  fn run(&self, args: &[&str], input: &str, code: i32, headless: bool) -> Result<String> {
+    let output = self.invoke(args, input, headless)?;
     assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
     Ok(String::from_utf8(output.stdout)?)
   }
@@ -175,4 +192,37 @@ fn relocated_runtime_preserves_original_after_revision() -> Result<()> {
     );
   }
   Ok(())
+}
+
+#[test]
+fn installed_schema_damage_blocks_artifact_commands() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let work = tmp.path();
+  let kit = Kit {
+    launcher: setup(work)?,
+    home: work.join("new home"),
+    work: work.to_owned(),
+  };
+  fs::create_dir(&kit.home)?;
+  let root = kit.launcher.parent().context("kit root")?;
+  let schema = root.join("schemas/enhanced-bead.cue");
+  fs::OpenOptions::new()
+    .append(true)
+    .open(&schema)?
+    .write_all(b"\n")?;
+  let args = ["--json", "beads", "generate", "placeholder-session"];
+  let rejects = |code, label: &str| -> Result<()> {
+    let output = kit.invoke(&args, "", false)?;
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(error["error"]["error_code"], label);
+    assert!(output.stdout.is_empty());
+    Ok(())
+  };
+  rejects(5, "SchemaTrustManifestMismatch")?;
+  let manifest = root.join("schemas/manifest.json");
+  fs::write(&manifest, r#"{"schemas":[]}"#)?;
+  rejects(5, "SchemaTrustManifestMismatch")?;
+  fs::remove_file(manifest)?;
+  rejects(7, "SchemaTrustManifestUnreadable")
 }
