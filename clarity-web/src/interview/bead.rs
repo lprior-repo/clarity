@@ -10,6 +10,7 @@ mod process;
 
 const CMD: &str = "beads generate";
 const EMIT: &str = "beads emit";
+const BD_CREATE: &str = "create";
 const BD_KEY_PREFIX: &str = "Clarity-Bead-Key: ";
 const RETRY_SAME_TRACKER: &str =
   "Retry in the same Beads database. Clarity checks the issue key before creating again.";
@@ -446,16 +447,17 @@ fn run_bd<T: serde::de::DeserializeOwned>(
   parse_bd(ctx.id, operation, &stdout)
 }
 
-/// Append one bd-emission event envelope with the §19A.6 payload and a
-/// seq-derived idempotency key (§19A.7).
 fn bd_event(id: &str, seq: u64, event_type: &str, state: &str, payload: Value) -> EventEnvelope {
   let mut event = super::session_event(id, seq, event_type, EMIT, state);
+  event.idempotency_key = payload["idempotency_key"].as_str().map_or_else(
+    || format!("bd:{}:{id}:{seq}", event_type.to_lowercase()),
+    str::to_owned,
+  );
   event.payload = payload;
   // §19A.1 actor taxonomy (User|AiProvider|Reviewer|System|Bd): bd-emission events
   // originate from the bd side effect, so actor is "Bd" (not the non-member
   // "Clarity").
   event.actor = "Bd".into();
-  event.idempotency_key = format!("bd:{}:{id}:{seq}", event_type.to_lowercase());
   event
 }
 
@@ -548,7 +550,7 @@ struct EmitCounts {
   failed: Vec<Value>,
 }
 
-pub(super) fn pending_creates(events: &[EventEnvelope]) -> BTreeMap<(&str, &str), &str> {
+pub(super) fn pending_creates(events: &[EventEnvelope]) -> BTreeMap<(&str, &str), &EventEnvelope> {
   let mut pending = BTreeMap::new();
   for event in events {
     let requested = match event.event_type.as_str() {
@@ -562,7 +564,7 @@ pub(super) fn pending_creates(events: &[EventEnvelope]) -> BTreeMap<(&str, &str)
     ) {
       let key = (local_id, content_hash);
       if requested {
-        pending.insert(key, event.event_id.as_str());
+        pending.insert(key, event);
       } else {
         pending.remove(&key);
       }
@@ -647,6 +649,31 @@ impl EmitCtx<'_> {
     Ok(event)
   }
 
+  fn request_create(
+    &mut self,
+    state: &str,
+    bundle: &BeadBundle,
+    consent_event_id: &str,
+    bd_command_args_hash: String,
+  ) -> Result<EventEnvelope, CliFailure> {
+    let mut payload = json!({
+      "kind": "bd-create-requested",
+      "local_bead_id": bundle.local_bead_id,
+      "canonical_task_id": TASK,
+      "content_hash": bundle.content_hash,
+      "schema_hash": bundle.schema_hash,
+      "privacy_consent_event_id": consent_event_id,
+      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+    });
+    payload["bd_command_args_hash"] = bd_command_args_hash.into();
+    payload["idempotency_key"] = format!(
+      "bd-create:{}:{}:{}",
+      self.id, bundle.local_bead_id, bundle.content_hash
+    )
+    .into();
+    self.append("BdCreateRequested", state, payload)
+  }
+
   fn record_issue(
     &mut self,
     state: &str,
@@ -703,50 +730,95 @@ fn check_bd_mapping_conflict(
   Ok(())
 }
 
+fn check_pending_create_args(
+  id: &str,
+  request: &EventEnvelope,
+  args: &[&str],
+) -> Result<(), CliFailure> {
+  let Some(recorded) = request.payload["bd_command_args_hash"].as_str() else {
+    return Ok(());
+  };
+  if recorded == process::args_hash(BD_CREATE, args)? {
+    return Ok(());
+  }
+  let mut error = failure(
+    EMIT,
+    id,
+    7,
+    "IdempotencyKeyCollision",
+    "The current Beads create arguments differ from the committed request.",
+  );
+  error.evidence_event_ids.push(request.event_id.clone());
+  error.remediation = Some(
+    "Retry with the Clarity version that recorded the request, in the original Beads database."
+      .into(),
+  );
+  Err(error)
+}
+
 fn bd_create_branch(
   ctx: &mut EmitCtx<'_>,
-  state_str: &str,
+  state: &str,
   bundle: &BeadBundle,
-  request_id: &str,
+  consent_event_id: &str,
+  pending: Option<&EventEnvelope>,
 ) -> Result<EmitCounts, CliFailure> {
   let title = bundle
     .bead
     .get("title")
     .and_then(Value::as_str)
-    .unwrap_or("Clarity scenario");
-  let description = format!(
-    "{BD_KEY_PREFIX}{}\n\n{}",
-    bundle.local_bead_id,
-    serde_json::to_string_pretty(&bundle.bead).unwrap_or_default()
-  );
+    .ok_or_else(|| invalid_bead(EMIT, ctx.id))?;
+  let body = serde_json::to_string_pretty(&bundle.bead)
+    .map_err(|error| crate::serialization_failure(error.to_string()))?;
+  let description = format!("{BD_KEY_PREFIX}{}\n\n{body}", bundle.local_bead_id);
   let metadata = format!(
     r#"{{"content_hash":"{}","local_bead_id":"{}"}}"#,
     bundle.content_hash, bundle.local_bead_id
   );
+  let args = [
+    title,
+    "--type",
+    "task",
+    "--priority",
+    "2",
+    "--description",
+    &description,
+    "--metadata",
+    &metadata,
+  ];
+  let committed;
+  let request = if let Some(pending) = pending {
+    check_pending_create_args(ctx.id, pending, &args)?;
+    pending
+  } else {
+    committed = ctx.request_create(
+      state,
+      bundle,
+      consent_event_id,
+      process::args_hash(BD_CREATE, &args)?,
+    )?;
+    &committed
+  };
+  let created = run_bd(ctx, BD_CREATE, &args)
+    .and_then(|issue: BdIssue| confirm_bd_create(ctx.id, bundle, issue));
+  record_create_attempt(ctx, state, bundle, &request.event_id, created)
+}
+
+fn record_create_attempt(
+  ctx: &mut EmitCtx<'_>,
+  state: &str,
+  bundle: &BeadBundle,
+  request_id: &str,
+  created: Result<String, CliFailure>,
+) -> Result<EmitCounts, CliFailure> {
   let mut counts = EmitCounts {
     created: Vec::new(),
     skipped: Vec::new(),
     failed: Vec::new(),
   };
-  let created = run_bd(
-    ctx,
-    "create",
-    &[
-      title,
-      "--type",
-      "task",
-      "--priority",
-      "2",
-      "--description",
-      &description,
-      "--metadata",
-      &metadata,
-    ],
-  )
-  .and_then(|issue: BdIssue| confirm_bd_create(ctx.id, bundle, issue));
   match created {
     Ok(bd_id) => {
-      ctx.record_issue(state_str, bundle, &bd_id, BdReceipt::Created(request_id))?;
+      ctx.record_issue(state, bundle, &bd_id, BdReceipt::Created(request_id))?;
       counts
         .created
         .push(json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id}));
@@ -854,32 +926,11 @@ fn reconcile_bd_issue(
   let key = (bundle.local_bead_id.as_str(), bundle.content_hash.as_str());
   let pending = pending_creates(history).get(&key).copied();
   match matches.as_slice() {
-    [] => {
-      let request;
-      let request_id = if let Some(request_id) = pending {
-        request_id
-      } else {
-        request = ctx
-          .append(
-            "BdCreateRequested",
-            state,
-            json!({
-              "kind": "bd-create-requested",
-              "local_bead_id": bundle.local_bead_id,
-              "canonical_task_id": TASK,
-              "content_hash": bundle.content_hash,
-              "schema_hash": bundle.schema_hash,
-              "privacy_consent_event_id": consent.event_id,
-              "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
-            }),
-          )?
-          .event_id;
-        request.as_str()
-      };
-      bd_create_branch(ctx, state, bundle, request_id)
-    }
+    [] => bd_create_branch(ctx, state, bundle, &consent.event_id, pending),
     [issue] => {
-      let receipt = pending.map_or(BdReceipt::Existing(&started.event_id), BdReceipt::Created);
+      let receipt = pending.map_or(BdReceipt::Existing(&started.event_id), |request| {
+        BdReceipt::Created(&request.event_id)
+      });
       bd_existing_branch(ctx, state, bundle, issue, receipt)
     }
     many => Err(failure(

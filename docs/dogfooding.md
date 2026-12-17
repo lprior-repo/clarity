@@ -104,6 +104,8 @@ The task starts with open questions. Confirm source paths, concrete fixtures, ac
 
 To file the validated task from a `SpecComplete` session, check that `bd` points to the intended Beads database and run `clarity-web beads emit SESSION_ID --privacy-consent`. Without this flag the command exits 9 and creates nothing. A retry checks the issue key, saved hash and actual task body. If the key matches but the task body changed, Clarity exits 10 (`BdKeyCollision`) without overwriting the issue or creating a duplicate. Reformatting the JSON without changing its contents still matches. Ctrl-C exits 130; if it interrupted creation, the issue may already exist. If `interview status` warns that creation is unconfirmed, retry with consent in the same Beads database. Clarity resolves the original request: it confirms a matching issue if one already exists, or creates the issue if it is still missing.
 
+New Beads create requests record a stable idempotency key and a SHA-256 hash of the ordered argument list as compact JSON, including `create` and `--json`. If a retry would send different arguments for a pending request, Clarity exits 7 (`IdempotencyKeyCollision`) without running `bd create`.
+
 ## Verify locally
 
 ```sh

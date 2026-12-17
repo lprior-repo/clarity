@@ -1316,6 +1316,7 @@ async fn fail_beads_create(root: &Path, failure: CreateFailure) -> Result<std::p
 set -eu
 export PATH="${{PATH#*:}}"
 if [ "$1" = create ]; then
+  printf '%s\000' "$@" > observed-create.argv
 {action}  exit 1
 fi
 exec bd "$@" --sandbox
@@ -1386,6 +1387,23 @@ async fn retries_uncreated_beads_issue_with_original_request() -> Result<()> {
   assert!(!before
     .iter()
     .any(|event| event.event_type == "BdBeadCreated"));
+  let observed = tokio::fs::read(root.join("observed-create.argv")).await?;
+  let argv = observed
+    .strip_suffix(b"\0")
+    .context("captured NUL-delimited Beads argv")?
+    .split(|&byte| byte == 0)
+    .map(std::str::from_utf8)
+    .collect::<Result<Vec<_>, _>>()?;
+  assert!(matches!(argv.as_slice(), ["create", .., "--json"]));
+  let args_hash = format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&argv)?));
+  let key = format!(
+    "bd-create:{sid}:{}:{}",
+    field(&pending.payload, "/local_bead_id")?,
+    field(&pending.payload, "/content_hash")?
+  );
+  assert_eq!(pending.payload["bd_command_args_hash"], args_hash);
+  assert_eq!(pending.payload["idempotency_key"], key);
+  assert_eq!(pending.idempotency_key, key);
   tokio::fs::remove_file(shim).await?;
 
   let receipt = isolated_tracker_json(root, CLI, &emit, 0).await?;
@@ -1403,6 +1421,80 @@ async fn retries_uncreated_beads_issue_with_original_request() -> Result<()> {
       .collect::<Vec<_>>(),
     [pending]
   );
+  Ok(())
+}
+
+#[cfg(unix)]
+fn seed_beads_request(db: &Workspace<'_>, sid: &str, draft: &Value) -> Result<String> {
+  let local_bead_id = field(draft, "/data/local_bead_id")?;
+  let content_hash = field(draft, "/data/content_hash")?;
+  let key = format!("bd-create:{sid}:{local_bead_id}:{content_hash}");
+  let store = clarity_web::storage::FjallEventStore::open(db.0)?;
+  let mut consent = store.load_events(sid)?.pop().context("session head")?;
+  consent.seq += 1;
+  consent.event_id = uuid::Uuid::now_v7().to_string();
+  consent.event_type = "PrivacyConsentRecorded".into();
+  consent.payload = json!({"kind": "projection", "consent_kind": "bd_privacy", "granted": true});
+  consent.idempotency_key = format!("bd:privacyconsentrecorded:{sid}:{}", consent.seq);
+  consent.actor = "Bd".into();
+  let request_event_id = uuid::Uuid::now_v7().to_string();
+  let request = clarity_web::storage::EventEnvelope {
+    seq: consent.seq + 1,
+    event_id: request_event_id.clone(),
+    event_type: "BdCreateRequested".into(),
+    payload: json!({
+      "kind": "bd-create-requested",
+      "local_bead_id": local_bead_id,
+      "canonical_task_id": "scenario",
+      "content_hash": content_hash,
+      "schema_hash": field(draft, "/data/schema_hash")?,
+      "bd_command_args_hash": format!("sha256:{:x}", Sha256::digest(b"previous command arguments")),
+      "idempotency_key": key,
+      "privacy_consent_event_id": consent.event_id,
+      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+    }),
+    idempotency_key: key,
+    ..consent.clone()
+  };
+  store.append_batch_sync_all(&[consent, request])?;
+  Ok(request_event_id)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a locally installed Beads CLI"]
+async fn refuses_to_retry_beads_create_with_different_arguments() -> Result<()> {
+  let temp = tempfile::tempdir()?;
+  let root = temp.path();
+  init_tracker(root).await?;
+  let store = root.join("sessions");
+  let db = Workspace(&store);
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  fill(&db, sid).await?;
+  assert_eq!(
+    db.ok(&["spec", "compile", sid]).await?["state"],
+    "SpecComplete"
+  );
+  let draft = db.ok(&["beads", "generate", sid]).await?;
+  let request = seed_beads_request(&db, sid, &draft)?;
+  fail_beads_create(root, CreateFailure::BeforeWrite).await?;
+
+  let emit = ["--json", "beads", "emit", sid, "--privacy-consent"];
+  let blocked = isolated_tracker_json(root, CLI, &emit, 7).await?;
+  assert_eq!(blocked["error"]["error_code"], "IdempotencyKeyCollision");
+  assert!(!root.join("observed-create.argv").exists());
+  assert!(list_tracker(root).await?.is_empty());
+  assert_create_warning(&db, sid, true).await?;
+  let log = db.events(sid)?;
+  let pending: Vec<_> = log
+    .iter()
+    .filter(|event| event.event_type == "BdCreateRequested")
+    .map(|event| event.event_id.as_str())
+    .collect();
+  assert_eq!(pending, [request.as_str()]);
   Ok(())
 }
 

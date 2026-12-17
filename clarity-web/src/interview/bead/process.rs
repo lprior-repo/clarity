@@ -1,5 +1,7 @@
 use super::{bd_unavailable, CliFailure, EMIT, RETRY_SAME_TRACKER};
 use rustix::process::{kill_process_group, Pid, Signal};
+use serde::Serializer;
+use sha2::{Digest, Sha256};
 use std::{
   io,
   process::{ExitStatus, Stdio},
@@ -23,6 +25,20 @@ pub(super) fn checkpoint(id: &str, interrupt: &CancellationToken) -> Result<(), 
   Ok(())
 }
 
+fn argv<'a>(operation: &'a str, args: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
+  std::iter::once(operation)
+    .chain(args.iter().copied())
+    .chain(std::iter::once("--json"))
+}
+
+pub(super) fn args_hash(operation: &str, args: &[&str]) -> Result<String, CliFailure> {
+  let mut digest = Sha256::new();
+  serde_json::Serializer::new(&mut digest)
+    .collect_seq(argv(operation, args))
+    .map_err(|error| crate::serialization_failure(error.to_string()))?;
+  Ok(format!("sha256:{:x}", digest.finalize()))
+}
+
 pub(super) async fn run(
   id: &str,
   operation: &str,
@@ -31,9 +47,7 @@ pub(super) async fn run(
 ) -> Result<(ExitStatus, Vec<u8>), CliFailure> {
   checkpoint(id, interrupt)?;
   let mut child = Command::new("bd")
-    .arg(operation)
-    .args(args)
-    .arg("--json")
+    .args(argv(operation, args))
     .process_group(0)
     .kill_on_drop(true)
     .stdin(Stdio::null())
