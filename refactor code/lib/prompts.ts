@@ -110,7 +110,6 @@ export const PROMPT_STEPS: PromptStep[] = [
       "Look at your plan in the sidebar. Any tasks missing acceptance criteria? Any unclear dependencies? Any edge cases you haven't considered?",
     hint: "This is your last checkpoint. The quality of your task specs directly determines agent output quality.",
     required: false,
-    followUp: "Plan looks solid. Ready for agent handoff.",
   },
 ]
 

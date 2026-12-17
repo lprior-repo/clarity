@@ -24,7 +24,7 @@ const TABS: { key: RightTab; label: string }[] = [
 ]
 
 function phaseDone(key: string, answers: Answer[]) {
-  const steps = getStepsForPhase(key).filter((s) => s.required)
+  const steps = getStepsForPhase(key)
   if (steps.length === 0) return false
   return steps.every((s) => answers.some((a) => a.stepId === s.id))
 }

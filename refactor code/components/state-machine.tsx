@@ -25,15 +25,14 @@ export function StateMachine({
   const phaseStates = useMemo(() => {
     return PHASES.map((phase) => {
       const steps = getStepsForPhase(phase)
-      const required = steps.filter((s) => s.required)
-      const done = required.filter((s) => completedIds.includes(s.id))
+      const done = steps.filter((s) => completedIds.includes(s.id))
       const currentStep = steps.find((s) => !completedIds.includes(s.id))
-      const isComplete = required.length > 0 && required.every((s) => completedIds.includes(s.id))
+      const isComplete = steps.length > 0 && currentStep === undefined
       const isActive = activePhase === phase
       return {
         phase,
         steps,
-        total: required.length,
+        total: steps.length,
         done: done.length,
         isComplete,
         isActive,

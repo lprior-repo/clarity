@@ -3,7 +3,7 @@
 // Minimal-React: all animation via rAF + CSS custom properties
 // Architecture mirrors Dioxus signal-driven components for portability
 import { useState, useRef, useEffect, useCallback, useMemo } from "react"
-import { getStepsForPhase } from "@/lib/prompts"
+import { PROMPT_STEPS, getStepsForPhase } from "@/lib/prompts"
 
 export interface Answer {
   stepId: string
@@ -14,7 +14,8 @@ export interface Answer {
 // ─────────────────────────────────────────────────────────────
 // Command generator – pure function, no React deps
 // ─────────────────────────────────────────────────────────────
-interface TermCmd { agent: "planner" | "claude-code" | "opencode"; cmd: string; out: string }
+type Agent = "planner" | "claude-code" | "opencode"
+interface TermCmd { agent: Agent; cmd: string; out: string }
 
 function cmdsForStep(id: string, val: string): TermCmd[] {
   const v = val.slice(0, 55)
@@ -78,17 +79,17 @@ function cmdsForStep(id: string, val: string): TermCmd[] {
 // Pure CSS scanlines + CRT vignette, no extra libraries
 // ─────────────────────────────────────────────────────────────
 
-const AGENT_COLOR: Record<string, { badge: string; glow: string }> = {
-  planner:      { badge: "bg-blue-500/20 text-blue-400 ring-1 ring-blue-500/30",   glow: "#3b82f6" },
-  "claude-code":{ badge: "bg-amber-500/20 text-amber-400 ring-1 ring-amber-500/30", glow: "#f59e0b" },
-  opencode:     { badge: "bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/30", glow: "#10b981" },
+const AGENT_COLOR: Record<Agent, { badge: string; text: string; glow: string }> = {
+  planner: { badge: "bg-blue-500/20 ring-1 ring-blue-500/30", text: "text-blue-400", glow: "#3b82f6" },
+  "claude-code": { badge: "bg-amber-500/20 ring-1 ring-amber-500/30", text: "text-amber-400", glow: "#f59e0b" },
+  opencode: { badge: "bg-emerald-500/20 ring-1 ring-emerald-500/30", text: "text-emerald-400", glow: "#10b981" },
 }
 
 // Each "frame" in the timeline
 interface TermFrame {
   lineIdx: number       // which TermLine this belongs to
   kind: "cmd" | "out"
-  agent?: string
+  agent?: Agent
   text: string
   ts: string            // timestamp string pre-computed
   delayAfterPrev: number // ms to pause before starting to type this line
@@ -230,7 +231,7 @@ function InlineTerminalStream({ cmds, stepId }: { cmds: TermCmd[]; stepId: strin
           if (text.length === 0 && i >= state.frameIdx) return null
 
           const isActive = i === state.frameIdx && !allDone
-          const agentColors = frame.agent ? (AGENT_COLOR[frame.agent] ?? AGENT_COLOR.planner) : null
+          const agentColors = frame.agent ? AGENT_COLOR[frame.agent] : null
 
           return (
             <div
@@ -246,7 +247,7 @@ function InlineTerminalStream({ cmds, stepId }: { cmds: TermCmd[]; stepId: strin
               {/* Agent badge (cmd lines only) */}
               {frame.kind === "cmd" && agentColors && (
                 <span
-                  className={`mt-px shrink-0 rounded px-1.5 py-px text-[9px] font-semibold leading-none tracking-wide ${agentColors.badge}`}
+                  className={`mt-px shrink-0 rounded px-1.5 py-px text-[9px] font-semibold leading-none tracking-wide ${agentColors.badge} ${agentColors.text}`}
                   style={isActive ? { boxShadow: `0 0 8px ${agentColors.glow}55` } : undefined}
                 >
                   {frame.agent}
@@ -322,24 +323,26 @@ function UserBubble({ children }: { children: React.ReactNode }) {
 // HUD – live call counter strip
 // ─────────────────────────────────────────────────────────────
 function HUDStrip({ answers }: { answers: Answer[] }) {
-  const total = useMemo(() =>
-    answers.reduce((acc, a) => acc + cmdsForStep(a.stepId, a.value).length, 0),
-  [answers])
-
-  const agents = useMemo(() => {
-    const counts: Record<string, number> = {}
-    answers.forEach(a => cmdsForStep(a.stepId, a.value).forEach(c => { counts[c.agent] = (counts[c.agent] ?? 0) + 1 }))
-    return counts
+  const { total, agents } = useMemo(() => {
+    const agents = new Map<Agent, number>()
+    let total = 0
+    for (const answer of answers) {
+      for (const { agent } of cmdsForStep(answer.stepId, answer.value)) {
+        agents.set(agent, (agents.get(agent) ?? 0) + 1)
+        total += 1
+      }
+    }
+    return { total, agents }
   }, [answers])
 
   if (total === 0) return null
 
   return (
     <div className="flex shrink-0 items-center gap-3 border-b border-white/[0.04] bg-[hsl(0,0%,3%)] px-6 py-1">
-      <span className="font-mono text-[10px] text-white/20">API CALLS</span>
+      <span className="font-mono text-[10px] text-white/20">SIMULATED CALLS</span>
       <span className="font-mono text-[10px] font-bold text-primary">{total}</span>
-      {Object.entries(agents).map(([agent, n]) => (
-        <span key={agent} className={`font-mono text-[10px] ${AGENT_STYLE[agent]?.split(" ")[1] ?? "text-white/40"}`}>
+      {Array.from(agents, ([agent, n]) => (
+        <span key={agent} className={`font-mono text-[10px] ${AGENT_COLOR[agent].text}`}>
           {agent}:{n}
         </span>
       ))}
@@ -410,9 +413,10 @@ export function PlanningCoach({
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); handleSubmit() }
   }, [handleSubmit])
 
-  const phaseComplete = phaseSteps.length > 0 && phaseSteps.every(s => !s.required || completedIds.includes(s.id))
+  const phaseComplete = phaseSteps.length > 0 && currentStep === undefined
   const PHASES = ["discover", "define", "develop", "deliver"]
   const nextPhase = PHASES[PHASES.indexOf(activePhase) + 1]
+  const ready = phaseComplete && !nextPhase && PROMPT_STEPS.every(s => !s.required || completedIds.includes(s.id))
 
   return (
     <div className="flex h-full flex-col">
@@ -457,7 +461,9 @@ export function PlanningCoach({
               <CoachBubble>
                 {nextPhase
                   ? "This phase is locked in. Ready to move forward?"
-                  : "Plan fully specified. Review tasks in the sidebar, then hand off to agents."}
+                  : ready
+                    ? "All required prompts are complete. Review tasks in the sidebar before handoff."
+                    : "Finish the required prompts in Discover, Define, and Develop before handoff."}
               </CoachBubble>
               {nextPhase && (
                 <div className="ml-10">
