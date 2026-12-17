@@ -106,6 +106,8 @@ To file the validated task from a `SpecComplete` session, check that `bd` points
 
 New Beads create requests record a stable idempotency key and a SHA-256 hash of the ordered argument list as compact JSON, including `create` and `--json`. If a retry would send different arguments for a pending request, Clarity exits 7 (`IdempotencyKeyCollision`) without running `bd create`.
 
+The local audit log identifies which tasks were created, skipped, failed, or still pending for each emission. A reused issue records the hashes of the exact Beads lookup arguments and response, not a copy of the issue inventory.
+
 ## Verify locally
 
 ```sh

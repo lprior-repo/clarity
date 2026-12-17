@@ -1033,7 +1033,7 @@ impl FjallEventStore {
       let item = lock_event.as_ref().unwrap_or(item);
       // §18A.1/§17A.5: payloads are validated against `schemas/events.cue`
       // (closed event union + kind constraints) before anything is committed.
-      validate_event_payload(&item.event_type, &item.payload).map_err(|reason| {
+      validate_current_event_payload(&item.event_type, &item.payload).map_err(|reason| {
         FjallStoreError::EventPayloadSchemaInvalid {
           seq: item.seq,
           reason,
@@ -1758,15 +1758,20 @@ impl FjallEventStore {
       // `schemas/events.cue`. Checked after the hash chain so tampered bytes
       // surface as corruption first. Sessions written before a schema revision
       // carry the prior stamp; those are tolerated (§18A.1 prior-hash list).
-      if stored_event.schema_hash != events_schema_hash()
-        && !PRIOR_EVENT_SCHEMA_HASHES.contains(&stored_event.schema_hash.as_str())
+      let current_schema = stored_event.schema_hash == EVENTS_SCHEMA_HASH.as_str();
+      if !current_schema && !PRIOR_EVENT_SCHEMA_HASHES.contains(&stored_event.schema_hash.as_str())
       {
         return Err(FjallStoreError::EventPayloadSchemaInvalid {
           seq: event.seq,
           reason: "stored schema_hash does not match schemas/events.cue".to_string(),
         });
       }
-      validate_event_payload(&event.event_type, &event.payload).map_err(|reason| {
+      let validate = if current_schema {
+        validate_current_event_payload
+      } else {
+        validate_event_payload
+      };
+      validate(&event.event_type, &event.payload).map_err(|reason| {
         FjallStoreError::EventPayloadSchemaInvalid {
           seq: event.seq,
           reason,
@@ -1951,6 +1956,7 @@ static PRIOR_EVENT_SCHEMA_HASHES: &[&str] = &[
   "sha256:cd2511ce9c762ad7e7510c44cc8da0c9b8403fef1ca892108111d1409dd475a9",
   "sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd",
   "sha256:849b8a3c5a941182036a3940d756021fc7786db5c602b69ca4e2b5dd8d102a87",
+  "sha256:b4f6c3b08af90e8de0690f4d987ab2c10940df4a3ff0600a9265abbe0964731b",
 ];
 
 /// §18A.1 stored-value cap for the named keyspace. Keysspaces without a
@@ -2299,6 +2305,90 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
         "unknown payload.kind {other:?} for event_type {event_type:?}"
       ));
     }
+  }
+  Ok(())
+}
+
+fn validate_current_event_payload(
+  event_type: &str,
+  payload: &serde_json::Value,
+) -> Result<(), String> {
+  validate_event_payload(event_type, payload)?;
+  match event_type {
+    "BdEmitPartial" | "BdEmitCompleted" => validate_bd_summary(event_type, payload),
+    "BdBeadSkippedExisting" => {
+      if payload["result"] != "skipped"
+        || !payload["bd_id"].is_string()
+        || !payload["content_hash"].is_string()
+      {
+        return Err("skipped receipt requires a matching issue ID and content hash".into());
+      }
+      validate_bd_scan(&payload["scan_evidence"])
+    }
+    "BdBeadCreated" => payload
+      .get("scan_evidence")
+      .map_or(Ok(()), validate_bd_scan),
+    _ => Ok(()),
+  }
+}
+
+fn validate_bd_scan(evidence: &serde_json::Value) -> Result<(), String> {
+  let evidence = evidence
+    .as_object()
+    .ok_or_else(|| "payload.scan_evidence must be an object".to_string())?;
+  reject_unknown_keys(
+    evidence,
+    &[
+      "bd_command_args_hash",
+      "response_hash",
+      "matching_issue_count",
+    ],
+  )?;
+  required_sha256(evidence, "bd_command_args_hash")?;
+  required_sha256(evidence, "response_hash")?;
+  if evidence
+    .get("matching_issue_count")
+    .and_then(serde_json::Value::as_u64)
+    != Some(1)
+  {
+    return Err("payload.scan_evidence must record exactly one matching issue".into());
+  }
+  Ok(())
+}
+
+fn validate_bd_summary(event_type: &str, payload: &serde_json::Value) -> Result<(), String> {
+  if !payload["request_event_id"].is_string() {
+    return Err("payload.request_event_id is required and must be a string".into());
+  }
+  for (list, count) in [
+    ("succeeded_local_bead_ids", Some("created")),
+    ("skipped_local_bead_ids", Some("skipped")),
+    ("failed_local_bead_ids", Some("failed")),
+    ("pending_local_bead_ids", None),
+  ] {
+    let ids = payload[list]
+      .as_array()
+      .filter(|ids| ids.iter().all(serde_json::Value::is_string))
+      .ok_or_else(|| format!("payload.{list} is required and must be an array of strings"))?;
+    if let Some(count) = count {
+      let actual = payload[count]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok());
+      if actual != Some(ids.len()) {
+        return Err(format!(
+          "payload.{count} must equal the number of IDs in {list}"
+        ));
+      }
+    }
+  }
+  let completed = event_type == "BdEmitCompleted";
+  if completed != (payload["failed"].as_u64() == Some(0))
+    || (completed
+      && payload["pending_local_bead_ids"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty()))
+  {
+    return Err(format!("payload outcome does not match {event_type}"));
   }
   Ok(())
 }
@@ -3439,18 +3529,71 @@ mod tests {
   }
 
   fn bead_receipt(event_type: &str, result: &str, bd_id: &str) -> EventEnvelope {
+    let mut payload = serde_json::json!({
+      "kind": "bd-terminal",
+      "request_event_id": "issue-request",
+      "local_bead_id": "local-1",
+      "content_hash": format!("sha256:{}", "a".repeat(64)),
+      "bd_id": bd_id,
+      "result": result,
+    });
+    if result == "skipped" {
+      payload["scan_evidence"] = serde_json::json!({
+        "bd_command_args_hash": canonical_sha256(b"list args"),
+        "response_hash": canonical_sha256(b"list response"),
+        "matching_issue_count": 1,
+      });
+    }
     EventEnvelope {
       event_type: event_type.into(),
-      payload: serde_json::json!({
-        "kind": "bd-terminal",
-        "request_event_id": "issue-request",
-        "local_bead_id": "local-1",
-        "content_hash": format!("sha256:{}", "a".repeat(64)),
-        "bd_id": bd_id,
-        "result": result,
-      }),
+      payload,
       ..lock_test_event("bead-receipt", 2)
     }
+  }
+
+  #[test]
+  fn invalid_current_bead_outcomes_do_not_commit() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let mut skip = bead_receipt("BdBeadSkippedExisting", "skipped", "tracker-1");
+    let sid = skip.session_id.clone();
+    store.append_event_sync_all(&lock_test_event(&sid, 1))?;
+    let evidence = skip.payload["scan_evidence"].take();
+    assert!(matches!(
+      store.append_event_sync_all(&skip),
+      Err(FjallStoreError::EventPayloadSchemaInvalid { seq: 2, .. })
+    ));
+    assert!(store.read_bd_mapping(&sid, "local-1")?.is_none());
+    let invalid_summary = EventEnvelope {
+      event_type: "BdEmitPartial".into(),
+      payload: serde_json::json!({
+        "kind": "bd-terminal",
+        "request_event_id": "emission",
+        "created": 0,
+        "skipped": 0,
+        "failed": 1,
+        "succeeded_local_bead_ids": [],
+        "skipped_local_bead_ids": [],
+        "failed_local_bead_ids": [],
+        "pending_local_bead_ids": ["local-1"],
+      }),
+      ..skip.clone()
+    };
+    assert!(matches!(
+      store.append_event_sync_all(&invalid_summary),
+      Err(FjallStoreError::EventPayloadSchemaInvalid { seq: 2, .. })
+    ));
+    assert_eq!(store.load_events(&sid)?.last().expect("prior event").seq, 1);
+    skip.payload["scan_evidence"] = evidence;
+    store.append_event_sync_all(&skip)?;
+    assert_eq!(
+      store
+        .read_bd_mapping(&sid, "local-1")?
+        .expect("valid receipt mapping")
+        .bd_id,
+      "tracker-1"
+    );
+    Ok(())
   }
 
   #[test]

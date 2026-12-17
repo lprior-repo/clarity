@@ -1199,6 +1199,93 @@ fn assert_created_history(
   Ok(())
 }
 
+fn assert_bead_outcome(
+  log: &[clarity_web::storage::EventEnvelope],
+  summary: &clarity_web::storage::EventEnvelope,
+  succeeded: &[&str],
+  skipped: &[&str],
+  failed: &[&str],
+) -> Result<()> {
+  let started = log
+    .iter()
+    .rev()
+    .find(|event| event.seq < summary.seq && event.event_type == "BdEmitStarted")
+    .context("start of the audited emission")?;
+  assert_eq!(
+    summary.payload,
+    json!({
+      "kind": "bd-terminal",
+      "request_event_id": started.event_id,
+      "created": succeeded.len(),
+      "skipped": skipped.len(),
+      "failed": failed.len(),
+      "succeeded_local_bead_ids": succeeded,
+      "skipped_local_bead_ids": skipped,
+      "failed_local_bead_ids": failed,
+      "pending_local_bead_ids": failed,
+    })
+  );
+  Ok(())
+}
+
+async fn observe_bead_scan(root: &Path, key: &str) -> Result<Value> {
+  let args = [
+    "list",
+    "--all",
+    "--limit",
+    "0",
+    "--desc-contains",
+    key,
+    "--json",
+  ];
+  let observed = isolated_tracker_command(root, "bd", &args).await?;
+  assert!(observed.status.success(), "{observed:?}");
+  let inventory: Vec<Value> = serde_json::from_slice(&observed.stdout)?;
+  assert_eq!(inventory.len(), 2);
+  Ok(json!({
+    "bd_command_args_hash": format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&args)?)),
+    "response_hash": format!("sha256:{:x}", Sha256::digest(&observed.stdout)),
+    "matching_issue_count": 1,
+  }))
+}
+
+fn assert_reused_bead_audit(
+  log: &[clarity_web::storage::EventEnvelope],
+  key: &str,
+  bd_id: &str,
+  content_hash: &Value,
+  scan_evidence: &Value,
+) -> Result<()> {
+  let skip_receipt = log
+    .iter()
+    .find(|e| e.event_type == "BdBeadSkippedExisting")
+    .context("receipt for reusing the real issue")?;
+  assert_eq!(skip_receipt.payload["bd_id"], bd_id);
+  assert_eq!(&skip_receipt.payload["content_hash"], content_hash);
+  assert_eq!(&skip_receipt.payload["scan_evidence"], scan_evidence);
+  let completed: Vec<_> = log
+    .iter()
+    .filter(|e| e.event_type == "BdEmitCompleted")
+    .collect();
+  let [created_outcome, skipped_outcome] = completed.as_slice() else {
+    anyhow::bail!("expected two completed emissions");
+  };
+  assert_bead_outcome(log, created_outcome, &[key], &[], &[])?;
+  assert_bead_outcome(log, skipped_outcome, &[], &[key], &[])?;
+  assert_eq!(
+    skip_receipt.payload["request_event_id"],
+    skipped_outcome.payload["request_event_id"]
+  );
+  assert_eq!(
+    log
+      .iter()
+      .filter(|event| event.event_type == "BdCreateRequested")
+      .count(),
+    1
+  );
+  Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires a locally installed Beads CLI"]
 async fn emits_and_reconciles_real_beads_issue() -> Result<()> {
@@ -1255,6 +1342,7 @@ async fn emits_and_reconciles_real_beads_issue() -> Result<()> {
     0,
   )
   .await?;
+  let scan_evidence = observe_bead_scan(root, key).await?;
   let replayed = isolated_tracker_json(root, CLI, &emit, 0).await?;
   assert_eq!(replayed["data"]["created"], 0);
   assert_eq!(replayed["data"]["skipped"], 1);
@@ -1283,15 +1371,13 @@ async fn emits_and_reconciles_real_beads_issue() -> Result<()> {
   let duplicate = isolated_tracker_json(root, CLI, &emit, 10).await?;
   assert_eq!(duplicate["error"]["error_code"], "BdExistingIssueAmbiguous");
   assert_eq!(list_tracker(root).await?.len(), 3);
-  let log = db.events(sid)?;
-  assert_eq!(
-    log
-      .iter()
-      .filter(|event| event.event_type == "BdCreateRequested")
-      .count(),
-    1
-  );
-  Ok(())
+  assert_reused_bead_audit(
+    &db.events(sid)?,
+    key,
+    bd_id,
+    &receipt["data"]["content_hash"],
+    &scan_evidence,
+  )
 }
 
 #[cfg(unix)]
@@ -1499,6 +1585,32 @@ async fn refuses_to_retry_beads_create_with_different_arguments() -> Result<()> 
 }
 
 #[cfg(unix)]
+fn assert_recovered_bead_audit(
+  log: &[clarity_web::storage::EventEnvelope],
+  skipped_receipts: usize,
+) -> Result<()> {
+  let recovered = log
+    .iter()
+    .find(|e| e.event_type == "BdBeadCreated")
+    .context("recovered creation receipt")?;
+  assert_eq!(
+    recovered.payload["scan_evidence"]["matching_issue_count"],
+    1
+  );
+  for (event_type, count) in [
+    ("BdCreateRequested", 1),
+    ("BdBeadCreated", 1),
+    ("BdBeadSkippedExisting", skipped_receipts),
+  ] {
+    assert_eq!(
+      log.iter().filter(|e| e.event_type == event_type).count(),
+      count
+    );
+  }
+  Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a locally installed Beads CLI"]
 async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()> {
@@ -1530,7 +1642,11 @@ async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()
   let key = field(issue, "/metadata/local_bead_id")?;
   let hash = field(issue, "/metadata/content_hash")?;
   let before_retry = db.events(sid)?;
-  assert!(before_retry.iter().any(|e| e.event_type == "BdEmitPartial"));
+  let partial = before_retry
+    .iter()
+    .find(|e| e.event_type == "BdEmitPartial")
+    .context("unconfirmed create must record a partial outcome")?;
+  assert_bead_outcome(&before_retry, partial, &[], &[], &[key])?;
   assert!(!before_retry.iter().any(|e| e.event_type == "BdBeadCreated"));
   assert_create_warning(&db, sid, true).await?;
   assert_eq!(db.events(sid)?, before_retry);
@@ -1576,17 +1692,7 @@ async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()
     assert_eq!(retry["data"]["skipped_mappings"][0]["bd_id"], bd_id);
     assert_created_history(&db, sid, bd_id, key, hash)?;
     assert_create_warning(&db, sid, false).await?;
-    let log = db.events(sid)?;
-    for (event_type, count) in [
-      ("BdCreateRequested", 1),
-      ("BdBeadCreated", 1),
-      ("BdBeadSkippedExisting", skipped_receipts),
-    ] {
-      assert_eq!(
-        log.iter().filter(|e| e.event_type == event_type).count(),
-        count
-      );
-    }
+    assert_recovered_bead_audit(&db.events(sid)?, skipped_receipts)?;
   }
   let final_issues = list_tracker(root).await?;
   let [final_issue] = final_issues.as_slice() else {

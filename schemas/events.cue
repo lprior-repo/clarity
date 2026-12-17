@@ -151,8 +151,6 @@ package schema
 #BdTerminalEventType:
 	"BdBeadCreated" |
 	"BdBeadSkippedExisting" |
-	"BdEmitPartial" |
-	"BdEmitCompleted" |
 	"BdEmitFailed"
 
 #EventEnvelope: #BaseEventEnvelope & ({
@@ -194,6 +192,15 @@ package schema
 } | {
 	event_type: #BdTerminalEventType
 	payload: #BdTerminalPayload
+	if event_type == "BdBeadSkippedExisting" {
+		payload: result: "skipped"
+	}
+} | {
+	event_type: "BdEmitPartial"
+	payload: #BdEmitSummaryPayload & {failed: >0}
+} | {
+	event_type: "BdEmitCompleted"
+	payload: #BdEmitSummaryPayload & {failed: 0, pending_local_bead_ids: []}
 })
 
 #EventPayload:
@@ -207,7 +214,8 @@ package schema
 	#ProjectionPayload |
 	#LockPayload |
 	#BdCreateRequestedPayload |
-	#BdTerminalPayload
+	#BdTerminalPayload |
+	#BdEmitSummaryPayload
 
 #SessionPayload: {
 	kind: "session"
@@ -338,5 +346,29 @@ package schema
 	local_bead_id: string
 	bd_id?: string
 	content_hash?: string & =~"^sha256:[a-f0-9]{64}$"
-	result: "created" | "skipped" | "partial" | "failed"
+	result: "created" | "skipped" | "failed"
+	scan_evidence?: #BdScanEvidence
+	if result == "skipped" {
+		bd_id: string
+		content_hash: string
+		scan_evidence: #BdScanEvidence
+	}
+}
+
+#BdScanEvidence: {
+	bd_command_args_hash: string & =~"^sha256:[a-f0-9]{64}$"
+	response_hash: string & =~"^sha256:[a-f0-9]{64}$"
+	matching_issue_count: 1
+}
+
+#BdEmitSummaryPayload: {
+	kind: "bd-terminal"
+	request_event_id: string
+	created: len(succeeded_local_bead_ids)
+	skipped: len(skipped_local_bead_ids)
+	failed: len(failed_local_bead_ids)
+	succeeded_local_bead_ids: [...string]
+	skipped_local_bead_ids: [...string]
+	failed_local_bead_ids: [...string]
+	pending_local_bead_ids: [...string]
 }
