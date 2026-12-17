@@ -1,10 +1,11 @@
-use super::{Failure, Runner};
+use super::{private_output, Failure, Runner};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::{
   fs::{self, File},
   io::Write,
+  os::unix::fs::DirBuilderExt,
   path::Path,
 };
 use tokio::process::Command;
@@ -45,7 +46,7 @@ pub fn encode(value: &Value) -> Result<String, Failure> {
 }
 
 fn write(path: &Path, value: &Value) -> Result<(), Failure> {
-  let mut f = File::create_new(path)?;
+  let mut f = private_output::file_options().create_new(true).open(path)?;
   f.write_all(encode(value)?.as_bytes())?;
   Ok(f.sync_all()?)
 }
@@ -87,9 +88,9 @@ fn save_files(
   let parent = dir
     .parent()
     .ok_or(Failure::Message("Choose a directory path."))?;
-  let tmp = tempfile::tempdir_in(parent)?;
+  let tmp = private_output::tempdir_builder().tempdir_in(parent)?;
   let stage = tmp.path().join("bundle");
-  fs::create_dir(&stage)?;
+  fs::DirBuilder::new().mode(0o700).create(&stage)?;
   for ((name, schema, definition), value) in SCHEMAS.into_iter().zip(artifacts) {
     cli.checkpoint()?;
     let path = stage.join(format!("{name}.json"));

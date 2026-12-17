@@ -1,7 +1,8 @@
 //! Black-box checks for local review of a real, isolated interview.
 use std::{
-  fs,
+  env, fs,
   io::{Seek, Write},
+  os::unix::fs::PermissionsExt,
   path::PathBuf,
   time::Duration,
 };
@@ -50,6 +51,28 @@ async fn run(cmd: &mut Command, code: i32) -> Result<Vec<u8>> {
     String::from_utf8_lossy(&output.stderr)
   );
   Ok(output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn set_default_read_acl(path: &std::path::Path) -> Result<()> {
+  use rustix::fs::{setxattr, XattrFlags};
+
+  // Linux's little-endian POSIX ACL xattr (version 2, no named IDs).
+  let read_acl = [
+    2, 0, 0, 0, // version
+    1, 0, 7, 0, 255, 255, 255, 255, // owner: rwx
+    4, 0, 5, 0, 255, 255, 255, 255, // group: r-x
+    32, 0, 5, 0, 255, 255, 255, 255, // other: r-x
+  ];
+  match setxattr(
+    path,
+    "system.posix_acl_default",
+    &read_acl,
+    XattrFlags::empty(),
+  ) {
+    Ok(()) | Err(rustix::io::Errno::NOTSUP) => Ok(()),
+    Err(error) => Err(error.into()),
+  }
 }
 
 struct Interview {
@@ -199,6 +222,14 @@ async fn reviewer_packets_are_scoped_and_repeatable() -> Result<()> {
   assert_eq!(*initial, session.review(&[], 4).await?);
   assert_eq!(*initial, session.review(&["--prepare"], 4).await?);
   let folder = session.root.path().join("reviewers");
+  let mut cmd = session.review_command();
+  cmd
+    .current_dir(session.root.path())
+    .args(["--prepare", "repeat checklists"]);
+  let repeated: Value = serde_json::from_slice(&run(&mut cmd, 4).await?)?;
+  assert_eq!(*initial, repeated);
+  let repeated_folder = session.root.path().join("repeat checklists");
+  assert_eq!(folder.metadata()?.permissions().mode() & 0o777, 0o700);
   let reviewers = at(initial, "/reviewers")?
     .as_object()
     .context("reviewers")?;
@@ -210,7 +241,11 @@ async fn reviewer_packets_are_scoped_and_repeatable() -> Result<()> {
     6
   );
   for (role, details) in reviewers {
-    let packet = fs::read_to_string(folder.join(format!("{role}.json")))?;
+    let name = format!("{role}.json");
+    let path = folder.join(&name);
+    assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+    let packet = fs::read_to_string(&path)?;
+    assert_eq!(packet, fs::read_to_string(repeated_folder.join(name))?);
     assert!(!packet.contains(PRIVATE));
     let rubric: Value = serde_json::from_str(&packet)?;
     assert_eq!(at(&rubric, "/reviewer")?, role);
@@ -227,6 +262,100 @@ async fn reviewer_packets_are_scoped_and_repeatable() -> Result<()> {
   }
   let existing = session.review(&["--prepare"], 5).await?;
   assert_eq!(at(&existing, "/error")?, "OutputExists");
+  Ok(())
+}
+
+#[tokio::test]
+async fn review_keeps_the_temporary_report_private_under_umask_022() -> Result<()> {
+  let session = Interview::create().await?;
+  session.write_report(&session.pass()?, at(&session.initial, "/bundle_hash")?)?;
+  fs::set_permissions(&session.source, fs::Permissions::from_mode(0o600))?;
+  let scratch = session.root.path().join("scratch");
+  let hook = session.root.path().join("cue-bin");
+  fs::create_dir(&scratch)?;
+  #[cfg(target_os = "linux")]
+  set_default_read_acl(&scratch)?;
+  fs::create_dir(&hook)?;
+  let path = env::var_os("PATH").context("PATH")?;
+  let cue = env::split_paths(&path)
+    .map(|dir| dir.join("cue"))
+    .find(|file| file.is_file())
+    .context("Install CUE for integration tests")?
+    .canonicalize()?;
+  let wrapper = hook.join("cue");
+  let modes = session.root.path().join("modes");
+  fs::write(
+    &wrapper,
+    r#"#!/bin/sh
+if [ "$1" = export ] && [ "${3##*/}" = report.json ]; then
+  stat -c '%a' -- "${3%/*}" "$3" > "$CLARITY_TEST_MODES" || exit 1
+fi
+exec "$CLARITY_TEST_CUE" "$@"
+"#,
+  )?;
+  fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700))?;
+
+  let mut cmd = Command::new("/bin/sh");
+  cmd
+    .args(["-c", "umask 022; exec \"$@\"", "review"])
+    .arg(env!("CARGO_BIN_EXE_clarity-review"))
+    .arg(&session.bundle)
+    .arg("--report")
+    .arg(&session.source)
+    .env("CLARITY_FJALL_ROOT", &session.db)
+    .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
+    .env("CLARITY_TEST_MODES", &modes)
+    .env("CLARITY_TEST_CUE", cue)
+    .env("TMPDIR", &scratch)
+    .env(
+      "PATH",
+      env::join_paths(std::iter::once(hook).chain(env::split_paths(&path)))?,
+    );
+  let output: Value = serde_json::from_slice(&run(&mut cmd, 4).await?)?;
+  assert_eq!(at(at(&output, REVIEWER)?, "/status")?, "evidence_checked");
+  assert_eq!(fs::read_to_string(modes)?, "700\n600\n");
+  assert!(scratch.read_dir()?.next().is_none());
+  Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn draft_and_checklists_are_private_under_a_default_acl() -> Result<()> {
+  let mut session = Interview::create().await?;
+  let parent = session.root.path().join("shared-work");
+  fs::create_dir(&parent)?;
+  set_default_read_acl(&parent)?;
+  let draft = parent.join("draft");
+  let id = at(&session.initial, "/session_id")?
+    .as_str()
+    .context("session id")?;
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_clarity-plan"));
+  cmd
+    .env("CLARITY_FJALL_ROOT", &session.db)
+    .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
+    .args(["--resume", id, "--draft-only", "--output"])
+    .arg(&draft);
+  run(&mut cmd, 0).await?;
+  assert_eq!(draft.metadata()?.permissions().mode() & 0o777, 0o700);
+  for name in ["spec.json", "kirk.json", "bead.json", "assessment.json"] {
+    let file = draft.join(name);
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(file)?, fs::read(session.bundle.join(name))?);
+  }
+  session.bundle = draft;
+  let checklists = parent.join("checklists");
+  let mut cmd = session.review_command();
+  cmd.arg("--prepare").arg(&checklists);
+  let status: Value = serde_json::from_slice(&run(&mut cmd, 4).await?)?;
+  assert_eq!(status, session.initial);
+  assert_eq!(checklists.metadata()?.permissions().mode() & 0o777, 0o700);
+  let reviewers = at(&status, "/reviewers")?
+    .as_object()
+    .context("reviewers")?;
+  for role in reviewers.keys() {
+    let file = checklists.join(format!("{role}.json"));
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+  }
   Ok(())
 }
 

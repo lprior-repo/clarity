@@ -5,6 +5,7 @@
 mod command;
 #[path = "plan/draft.rs"]
 mod draft;
+mod private_output;
 #[cfg(test)]
 #[path = "plan/tests.rs"]
 mod tests;

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #[path = "review/check.rs"]
 mod check;
+mod private_output;
 #[path = "review/roles.rs"]
 mod roles;
 
@@ -9,6 +10,7 @@ use clap::Parser;
 use clarity_web::storage::canonical_sha256 as digest;
 use clarity_web::storage::{EventEnvelope, FjallEventStore};
 use roles::{Role, ROLES};
+use rustix::fs::{renameat_with, RenameFlags, CWD};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -49,6 +51,7 @@ enum Error {
   OutputExists,
   TooManyReports,
   ReviewUnavailable,
+  ChecklistOutcomeUnknown,
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -314,7 +317,11 @@ async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Resul
     bundle_hash,
   } = serde_json::from_slice(&raw).map_err(|_| Error::InvalidReport)?;
   let candidate = stage.join("report.json");
-  fs::write(&candidate, serde_json::to_vec(&report)?)?;
+  private_output::file_options()
+    .create(true)
+    .truncate(true)
+    .open(&candidate)?
+    .write_all(&serde_json::to_vec(&report)?)?;
   // Evaluate the original decimal in CUE. An f64 conversion can change a verdict.
   let low_confidence = validate_report(stage, &candidate).await?;
   let slot = summary
@@ -339,20 +346,39 @@ async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Resul
   Ok(())
 }
 
-fn prepare(destination: &Path, summary: &Summary) -> Result<()> {
-  let mut dir = fs::DirBuilder::new();
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::DirBuilderExt;
-    dir.mode(0o700);
+fn publish_checklists(
+  destination: &Path,
+  populate: impl FnOnce(&Path) -> Result<()>,
+  sync_parent: impl FnOnce(&fs::File) -> io::Result<()>,
+) -> Result<()> {
+  match destination.symlink_metadata() {
+    Ok(_) => return Err(Error::OutputExists),
+    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+    Err(error) => return Err(error.into()),
   }
-  dir.create(destination).map_err(|e| {
-    if e.kind() == io::ErrorKind::AlreadyExists {
+  let parent = destination
+    .parent()
+    .filter(|path| !path.as_os_str().is_empty())
+    .unwrap_or_else(|| Path::new("."));
+  let directory = fs::File::open(parent)?;
+  let stage = private_output::tempdir_builder()
+    .prefix(".review-checklists-")
+    .tempdir_in(parent)?;
+  populate(stage.path())?;
+  fs::File::open(stage.path())?.sync_all()?;
+  renameat_with(CWD, stage.path(), CWD, destination, RenameFlags::NOREPLACE).map_err(|error| {
+    if error == rustix::io::Errno::EXIST {
       Error::OutputExists
     } else {
       Error::ReviewUnavailable
     }
   })?;
+  // The staging name is no longer ours after the rename.
+  let _ = stage.keep();
+  sync_parent(&directory).map_err(|_| Error::ChecklistOutcomeUnknown)
+}
+
+fn write_checklists(stage: &Path, summary: &Summary) -> Result<()> {
   for role in ROLES {
     let slot = summary
       .reviewers
@@ -369,17 +395,11 @@ fn prepare(destination: &Path, summary: &Summary) -> Result<()> {
         "Return the bundle_hash and a report that conforms to #ReviewerReport."
       ]
     });
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::OpenOptionsExt;
-      options.mode(0o600);
-    }
-    let mut file = options
+    let mut file = private_output::file_options()
       .create_new(true)
-      .write(true)
-      .open(destination.join(format!("{}.json", role.name)))?;
+      .open(stage.join(format!("{}.json", role.name)))?;
     writeln!(file, "{details:#}")?;
+    file.sync_all()?;
   }
   Ok(())
 }
@@ -388,7 +408,7 @@ async fn review(args: Args) -> Result<String> {
   if args.report.len() > ROLES.len() {
     return Err(Error::TooManyReports);
   }
-  let stage = tempfile::tempdir()?;
+  let stage = private_output::tempdir_builder().tempdir()?;
   let mut result = verify(&args.bundle, stage.path()).await?;
   fs::write(stage.path().join(SCHEMA_FILE), SCHEMA)?;
   for path in args.report {
@@ -396,29 +416,100 @@ async fn review(args: Args) -> Result<String> {
   }
   stage.close()?;
   if let Some(destination) = args.prepare {
-    prepare(&destination, &result)?;
+    publish_checklists(
+      &destination,
+      |stage| write_checklists(stage, &result),
+      fs::File::sync_all,
+    )?;
   }
   Ok(serde_json::to_string_pretty(&result)?)
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+  rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
   let (code, output) = match review(Args::parse()).await {
     Ok(value) => (4, value),
     Err(error) => {
-      let code = if matches!(error, Error::ReviewUnavailable) {
-        7
-      } else {
-        5
+      let mut output = json!({"error":error,"release_ready":false});
+      let code = match error {
+        Error::ChecklistOutcomeUnknown => {
+          output["remediation"] = json!("The checklists may already exist, but durability could not be confirmed. Inspect the destination before retrying.");
+          7
+        }
+        Error::ReviewUnavailable => 7,
+        _ => 5,
       };
-      (
-        code,
-        format!("{:#}", json!({"error":error,"release_ready":false})),
-      )
+      (code, format!("{output:#}"))
     }
   };
   if writeln!(io::stdout().lock(), "{output}").is_err() {
     return ExitCode::from(7);
   }
   ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod publication_tests {
+  use super::*;
+
+  #[test]
+  fn checklist_write_error_removes_stage_and_allows_retry() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let destination = root.path().join("checklists");
+    let write = |stage: &Path| -> Result<()> {
+      fs::write(stage.join("wardley.json"), b"packet")?;
+      Ok(())
+    };
+    let failed = publish_checklists(
+      &destination,
+      |stage| {
+        write(stage)?;
+        Err(io::Error::from(rustix::io::Errno::NOSPC).into())
+      },
+      fs::File::sync_all,
+    );
+    assert!(matches!(failed, Err(Error::ReviewUnavailable)));
+    assert!(root.path().read_dir()?.next().is_none());
+    assert!(publish_checklists(&destination, write, fs::File::sync_all).is_ok());
+    assert_eq!(fs::read(destination.join("wardley.json"))?, b"packet");
+    Ok(())
+  }
+
+  #[test]
+  fn destination_created_while_staging_is_not_replaced() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let destination = root.path().join("checklists");
+    let failed = publish_checklists(
+      &destination,
+      |stage| {
+        fs::write(stage.join("wardley.json"), b"packet")?;
+        fs::create_dir(&destination)?;
+        Ok(())
+      },
+      fs::File::sync_all,
+    );
+    assert!(matches!(failed, Err(Error::OutputExists)));
+    assert!(destination.read_dir()?.next().is_none());
+    assert_eq!(root.path().read_dir()?.count(), 1);
+    Ok(())
+  }
+
+  #[test]
+  fn parent_sync_error_leaves_the_published_directory() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let destination = root.path().join("checklists");
+    let failed = publish_checklists(
+      &destination,
+      |stage| {
+        fs::write(stage.join("wardley.json"), b"packet")?;
+        Ok(())
+      },
+      |_| Err(io::Error::other("could not sync output parent")),
+    );
+    assert!(matches!(failed, Err(Error::ChecklistOutcomeUnknown)));
+    assert_eq!(fs::read(destination.join("wardley.json"))?, b"packet");
+    assert_eq!(root.path().read_dir()?.count(), 1);
+    Ok(())
+  }
 }
