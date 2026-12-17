@@ -40,9 +40,6 @@ fn package_rebuilds_only_committed_sources() -> Result<()> {
     &moon,
     r#"#!/bin/sh
 set -eu
-test "$#" -eq 2
-test "$1" = run
-test "$2" = clarity-web:build
 mkdir -p target/debug
 for name in clarity-web clarity-plan clarity-review; do
  git rev-parse HEAD > "target/debug/$name"

@@ -5,7 +5,7 @@ umask 077
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 work=$(mktemp -d)
-moon run clarity-web:build
+moon run --base HEAD clarity-web:build
 scripts/package-local "$work/kit.tar.gz"
-CLARITY_TEST_ARCHIVE="$work/kit.tar.gz" moon run clarity-web:test -- --test local_kit
+CLARITY_TEST_ARCHIVE="$work/kit.tar.gz" moon run --base HEAD clarity-web:test -- --test local_kit
 echo "Verified archive: $work/kit.tar.gz"
