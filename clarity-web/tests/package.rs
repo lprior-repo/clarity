@@ -105,3 +105,42 @@ fn incomplete_cue_archive_never_publishes_a_kit() -> Result<()> {
   assert!(!destination.try_exists()?);
   Ok(())
 }
+
+#[test]
+fn corrupt_cue_gzip_never_starts_the_snapshot_build() -> Result<()> {
+  let temp = tempfile::tempdir()?;
+  let cue = temp.path().join("cue.tar.gz");
+  cue_fixture(&cue)?;
+  let mut gzip = fs::read(&cue)?;
+  let len = gzip.len();
+  let output_dir = temp.path().join("packages");
+  fs::create_dir(&output_dir)?;
+  let reject = |label, damaged: &[u8]| -> Result<()> {
+    fs::write(&cue, damaged)?;
+    let result = Command::new(PACKAGE)
+      .arg("--source-dir")
+      .arg(temp.path().join("unused source"))
+      .arg("--cue-archive")
+      .arg(&cue)
+      .arg(output_dir.join("kit.tar.gz"))
+      .output()?;
+    assert_eq!(result.status.code(), Some(1), "{label}: {result:?}");
+    assert!(
+      String::from_utf8_lossy(&result.stderr).contains("checking CUE archive gzip stream"),
+      "{label}: {result:?}"
+    );
+    assert!(result.stdout.is_empty(), "{label}: {result:?}");
+    assert!(output_dir.read_dir()?.next().is_none(), "{label}");
+    Ok(())
+  };
+
+  reject("missing trailer", &gzip[..len - 8])?;
+  gzip[len - 8] ^= 1;
+  reject("wrong CRC", &gzip)?;
+  gzip[len - 8] ^= 1;
+  gzip[len - 4] ^= 1;
+  reject("wrong uncompressed size", &gzip)?;
+  gzip[len - 4] ^= 1;
+  gzip.extend_from_within(..10);
+  reject("incomplete second gzip member", &gzip)
+}

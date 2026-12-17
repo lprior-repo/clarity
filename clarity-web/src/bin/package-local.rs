@@ -2,17 +2,21 @@
 #![forbid(unsafe_code)]
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use sha2::{Digest, Sha256};
 use std::{
   env,
   fs::{self, File},
-  io::{self, Write},
+  io::{self, Read, Write},
   os::unix::fs::PermissionsExt,
   path::{Path, PathBuf},
   process::Command,
 };
 use tar::{Archive, Builder};
+
+const MAX_CUE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+// Allow both required files plus the other release files and tar padding.
+const MAX_CUE_TAR_BYTES: u64 = 3 * MAX_CUE_ENTRY_BYTES;
 
 const FILES: &[(&str, &str)] = &[
   ("scripts/local-launcher", "clarity"),
@@ -98,7 +102,7 @@ fn build_snapshot(dir: &Path, source: &Path) -> Result<String> {
 }
 
 fn extract_cue(archive: &File, root: &Path) -> Result<()> {
-  let mut entries = Archive::new(GzDecoder::new(archive));
+  let mut entries = Archive::new(MultiGzDecoder::new(archive).take(MAX_CUE_TAR_BYTES + 1));
   for item in entries.entries()? {
     let mut entry = item?;
     let (path, mode) = match entry.path()?.to_str() {
@@ -108,7 +112,7 @@ fn extract_cue(archive: &File, root: &Path) -> Result<()> {
     };
     let size = entry.size();
     ensure!(
-      entry.header().entry_type().is_file() && (1..=64 * 1024 * 1024).contains(&size),
+      entry.header().entry_type().is_file() && (1..=MAX_CUE_ENTRY_BYTES).contains(&size),
       "Invalid CUE archive entry {path}"
     );
     let file = root.join(path);
@@ -116,6 +120,13 @@ fn extract_cue(archive: &File, root: &Path) -> Result<()> {
     ensure!(io::copy(&mut entry, &mut out)? == size, "Truncated {path}");
     out.set_permissions(fs::Permissions::from_mode(mode))?;
   }
+  // Tar stops at its end marker; read through gzip EOF to check the trailers.
+  let mut stream = entries.into_inner();
+  io::copy(&mut stream, &mut io::sink()).context("checking CUE archive gzip stream")?;
+  ensure!(
+    stream.limit() > 0,
+    "CUE archive exceeds {MAX_CUE_TAR_BYTES} uncompressed bytes"
+  );
   ensure!(
     root.join("bin/cue").is_file() && root.join("CUE-LICENSE").is_file(),
     "CUE archive requires cue and LICENSE"
