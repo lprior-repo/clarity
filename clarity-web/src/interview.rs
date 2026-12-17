@@ -1,5 +1,6 @@
 pub mod bead;
 mod repair;
+mod status_effects;
 // §10 runtime cutover pending: the loader is exercised by tests only until the
 // 17-slot runtime sequence is mapped onto the CUE bank (see question_loader.rs).
 #[cfg(test)]
@@ -633,16 +634,7 @@ pub fn summary(
   };
   if cmd == "interview status" {
     let _ = write!(out.human, "\nSanitized JSONL: {projection_label}");
-    if !bead::pending_creates(events).is_empty() {
-      out.warnings.push(format!(
-        "Beads creation is unconfirmed. Retry 'clarity beads emit {id} --privacy-consent' in the same Beads database."
-      ));
-    }
-    let pending = pending_raw_exports(events);
-    if !pending.is_empty() {
-      out.warnings.push("Raw export is unconfirmed. Inspect existing clarity-export-*.jsonl files in the session database directory before creating another private copy.".into());
-    }
-    out.data["pending_raw_exports"] = Value::Array(pending);
+    status_effects::add_to_status(&mut out, id, events);
   }
   Ok(out)
 }
@@ -1168,39 +1160,6 @@ fn tally_export_secrets(value: &Value, tally: &mut BTreeMap<u8, usize>) {
       .for_each(|item| tally_export_secrets(item, tally)),
     _ => {}
   }
-}
-
-fn pending_raw_exports(events: &[EventEnvelope]) -> Vec<Value> {
-  let mut pending = BTreeMap::new();
-  for event in events {
-    let requested = match event.event_type.as_str() {
-      "RawExportRequested" => true,
-      "RawExportWritten" | "RawExportFailed" => false,
-      _ => continue,
-    };
-    let (Some(destination), Some(source)) = (
-      event.payload["destination_path_hash"].as_str(),
-      event.payload["source_event_prefix_hash"].as_str(),
-    ) else {
-      continue;
-    };
-    let key = (destination, source);
-    if requested {
-      pending.insert(key, event);
-    } else {
-      pending.remove(&key);
-    }
-  }
-  pending
-    .into_values()
-    .map(|request| {
-      json!({
-        "request_event_id": request.event_id,
-        "destination_path_hash": request.payload["destination_path_hash"],
-        "source_seq": request.payload["source_seq"],
-      })
-    })
-    .collect()
 }
 
 struct ExportReceipt<'a> {

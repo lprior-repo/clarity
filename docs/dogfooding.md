@@ -94,6 +94,8 @@ If export returns `ExportOutcomeUnknown` or the process stops before reporting s
 
 `gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns; a scored interview (questions 3 and 7 parsed) adds the antithesis and VORP gates. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. A session can reach `SpecComplete` after local gates and CUE validation pass. That does not approve the draft for release or substitute for independent review.
 
+After an interrupted AI operation, `interview status SESSION_ID` warns if the provider outcome is still unconfirmed. With `--json`, `data.pending_ai_effects` gives the latest pending request per effect, its attempt number, and the ambiguity event ID when one was recorded. A verdict for an earlier attempt does not clear a newer one. Checking status does not call the provider or retry the request.
+
 ## Review the implementation task
 
 Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change and acceptance criteria. Add `--json` for the full draft, schema hash, content hash and local ID. The command validates the bead with CUE. Use `scripts/clarity-plan --resume SESSION_ID --output NEW_DIRECTORY` to save it with the rest of the draft.

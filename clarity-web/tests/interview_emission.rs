@@ -4,7 +4,7 @@
 //! These tests drive the real CLI against an isolated store root and assert
 //! the emitted label, so a regression to the legacy `AnswerRecorded` name
 //! fails here before event validation is wired against the schema.
-use clarity_web::storage::{canonical_sha256, FjallEventStore};
+use clarity_web::storage::{canonical_sha256, EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
 use std::{
   error::Error,
@@ -305,6 +305,157 @@ fn unresolved_raw_export_is_visible_after_reopen_and_later_exports() -> TestResu
     .ok_or("missing export path")?;
   assert_eq!(export_answer_line(path)?["payload"]["answer"], FIRST_ANSWER);
   assert_eq!(status()?["data"]["pending_raw_exports"], expected);
+  Ok(())
+}
+
+fn append_ai_audit(
+  root: &Path,
+  sid: &str,
+  event_type: &str,
+  payload: Value,
+) -> Result<EventEnvelope, Box<dyn Error>> {
+  let store = FjallEventStore::open(root)?;
+  let events = store.load_events(sid)?;
+  let head = events.last().ok_or("missing interview")?;
+  let mut event = head.clone();
+  event.seq = head.seq.checked_add(1).ok_or("invalid sequence")?;
+  event.event_id = uuid::Uuid::now_v7().to_string();
+  event.idempotency_key = format!("ai-status-fixture:{}", event.event_id);
+  event.event_type = event_type.into();
+  event.payload = payload;
+  event.actor = "System".into();
+  event.prev_event_hash = None;
+  event.event_hash = None;
+  drop(store.append_acquiring_lock_sync_all(std::slice::from_ref(&event), &[])?);
+  Ok(event)
+}
+
+fn record_ai_attempt(
+  root: &Path,
+  sid: &str,
+  effect_id: &str,
+  attempt_no: u64,
+) -> Result<EventEnvelope, Box<dyn Error>> {
+  append_ai_audit(
+    root,
+    sid,
+    "AiCallRequested",
+    json!({
+      "kind": "ai-call-requested",
+      "effect_id": effect_id,
+      "operation": "extract_fields",
+      "provider": "local",
+      "model": "private-fixture-model",
+      "attempt_no": attempt_no,
+      "max_attempts": 3,
+      "schema_hash": canonical_sha256(b"fixture schema"),
+      "prompt_hash": canonical_sha256(b"fixture prompt"),
+      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+      "secret_scan_result": "pass",
+      "input_event_ids": [],
+      "timeout_ms": 30_000,
+    }),
+  )
+}
+
+fn record_ai_verdict(
+  root: &Path,
+  request: &EventEnvelope,
+  event_type: &str,
+  attempt_no: u64,
+) -> Result<EventEnvelope, Box<dyn Error>> {
+  let passed = event_type == "AiExtractionSucceeded";
+  let mut payload = json!({
+    "kind": "ai-terminal",
+    "effect_id": request.payload["effect_id"],
+    "request_event_id": request.event_id,
+    "attempt_no": attempt_no,
+    "validation_result": if passed {"pass"} else {"fail"},
+  });
+  if passed {
+    payload["response_hash"] = canonical_sha256(b"fixture response").into();
+  }
+  append_ai_audit(root, &request.session_id, event_type, payload)
+}
+
+#[test]
+fn interview_status_reports_unconfirmed_ai_outcomes_without_mutating_history() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let path = root.path();
+  let sid = started_with_answer(path, FIRST_ANSWER)?;
+  let status = || json_output(&run(path, &["interview", "status", &sid], "")?);
+  let human = || -> Result<String, Box<dyn Error>> {
+    let output = Command::new(CLI)
+      .env("CLARITY_FJALL_ROOT", path)
+      .args(["interview", "status", &sid])
+      .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(String::from_utf8(output.stderr)?)
+  };
+  let before = status()?;
+  assert_eq!(before["data"]["pending_ai_effects"], json!([]));
+  let request = record_ai_attempt(path, &sid, "effect-1", 1)?;
+  let mut expected = json!([{
+    "request_event_id": request.event_id,
+    "effect_id": "effect-1",
+    "operation": "extract_fields",
+    "attempt_no": 1,
+    "ambiguity_event_id": null,
+  }]);
+  let unconfirmed = status()?;
+  assert_eq!(unconfirmed["state"], before["state"]);
+  assert_eq!(unconfirmed["data"]["question"], before["data"]["question"]);
+  assert_eq!(unconfirmed["data"]["pending_ai_effects"], expected);
+  assert!(!unconfirmed.to_string().contains("private-fixture-model"));
+
+  let recorded = record_ai_verdict(path, &request, "AiEffectAmbiguous", 1)?;
+  expected[0]["ambiguity_event_id"] = recorded.event_id.into();
+  let committed = FjallEventStore::open(path)?.load_events(&sid)?;
+  let ambiguous = status()?;
+  let warning = "AI provider outcomes are unconfirmed";
+  assert_eq!(ambiguous["data"]["pending_ai_effects"], expected);
+  assert!(ambiguous["warnings"].to_string().contains(warning));
+  assert!(human()?.contains(warning));
+  assert_eq!(FjallEventStore::open(path)?.load_events(&sid)?, committed);
+
+  record_ai_verdict(path, &request, "AiExtractionSucceeded", 1)?;
+  let confirmed = status()?;
+  assert_eq!(confirmed["data"]["pending_ai_effects"], json!([]));
+  assert!(!confirmed["warnings"].to_string().contains(warning));
+  assert!(!human()?.contains(warning));
+  Ok(())
+}
+
+#[test]
+fn interview_status_requires_the_latest_ai_request_and_attempt_to_match() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let path = root.path();
+  let sid = started_with_answer(path, FIRST_ANSWER)?;
+  let pending = || -> Result<Value, Box<dyn Error>> {
+    Ok(
+      json_output(&run(path, &["interview", "status", &sid], "")?)?["data"]["pending_ai_effects"]
+        .clone(),
+    )
+  };
+  let first = record_ai_attempt(path, &sid, "effect-1", 1)?;
+  record_ai_verdict(path, &first, "AiEffectAmbiguous", 1)?;
+  let retry = record_ai_attempt(path, &sid, "effect-1", 2)?;
+  let other = record_ai_attempt(path, &sid, "effect-2", 1)?;
+  let expected = json!([{
+    "request_event_id": retry.event_id,
+    "effect_id": "effect-1",
+    "operation": "extract_fields",
+    "attempt_no": 2,
+    "ambiguity_event_id": null,
+  }]);
+  record_ai_verdict(path, &other, "AiCallFailed", 1)?;
+  assert_eq!(pending()?, expected);
+  record_ai_verdict(path, &first, "AiExtractionSucceeded", 1)?;
+  assert_eq!(pending()?, expected);
+  record_ai_verdict(path, &retry, "AiExtractionSucceeded", 1)?;
+  assert_eq!(pending()?, expected);
+  record_ai_verdict(path, &retry, "AiCallFailed", 2)?;
+  assert_eq!(pending()?, json!([]));
   Ok(())
 }
 
