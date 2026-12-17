@@ -601,7 +601,6 @@ fn emit_consent_gate(
 
 /// Shared emission context: the held session lock, session id, and running sequence.
 struct EmitCtx<'a> {
-  store: &'a super::super::FjallEventStore,
   guard: clarity_web::storage::fjall_event_store::SessionLockGuard<'a>,
   id: &'a str,
   seq: u64,
@@ -648,10 +647,6 @@ impl EmitCtx<'_> {
         "result": result,
       }),
     )?;
-    let _ =
-      self
-        .store
-        .write_bd_mapping(self.id, &bundle.local_bead_id, bd_id, &bundle.content_hash);
     Ok(())
   }
 }
@@ -948,7 +943,6 @@ fn emit_at(root: &super::SchemaRoot, id: &str, consent: bool) -> Output {
     .append_acquiring_lock_sync_all(&pair, &[])
     .map_err(|e| super::super::write_failure(EMIT, id, &e))?;
   let mut ctx = EmitCtx {
-    store: &store,
     guard: lock_guard,
     id,
     seq: seq0 + 2,

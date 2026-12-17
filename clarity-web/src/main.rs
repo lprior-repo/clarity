@@ -445,14 +445,17 @@ fn confirmed_bd_mapping<'a>(
 }
 
 fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[EventEnvelope]) {
-  for event in events.iter().filter(|event| {
+  let mut seen = std::collections::BTreeSet::new();
+  for event in events.iter().rev().filter(|event| {
     matches!(
       event.event_type.as_str(),
       "BdBeadCreated" | "BdBeadSkippedExisting"
     )
   }) {
     if let Some((local_bead_id, bd_id, content_hash)) = confirmed_bd_mapping(event, events) {
-      let _ = store.write_bd_mapping(session_id, local_bead_id, bd_id, content_hash);
+      if seen.insert(local_bead_id) {
+        let _ = store.backfill_bd_mapping(session_id, local_bead_id, bd_id, content_hash);
+      }
     }
   }
   // §18A.1: refresh durable artifacts records from committed artifact-bearing

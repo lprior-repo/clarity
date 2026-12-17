@@ -1039,6 +1039,7 @@ impl FjallEventStore {
           reason,
         }
       })?;
+      self.stage_bd_mapping(&mut batch, item)?;
       let idem_key = idempotency_key_bytes(&item.session_id, &item.idempotency_key);
       if self
         .idempotency
@@ -1357,6 +1358,43 @@ impl FjallEventStore {
       .transpose()
   }
 
+  fn stage_bd_mapping(
+    &self,
+    batch: &mut fjall::OwnedWriteBatch,
+    receipt: &EventEnvelope,
+  ) -> Result<(), FjallStoreError> {
+    if !matches!(
+      receipt.event_type.as_str(),
+      "BdBeadCreated" | "BdBeadSkippedExisting"
+    ) {
+      return Ok(());
+    }
+    let field = |name: &str| {
+      receipt
+        .payload
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| FjallStoreError::EventPayloadSchemaInvalid {
+          seq: receipt.seq,
+          reason: format!("{} requires a nonempty {name}", receipt.event_type),
+        })
+    };
+    let local_id = field("local_bead_id")?;
+    let value = encode_bd_mapping(
+      local_id,
+      field("bd_id")?,
+      field("content_hash")?,
+      &receipt.created_at,
+    )?;
+    batch.insert(
+      &self.bd_mappings,
+      bd_mapping_key(&receipt.session_id, local_id),
+      value,
+    );
+    Ok(())
+  }
+
   /// §18A.1: persist the local-bead-to-bd mapping under the `bd_mappings`
   /// keyspace, keyed by `[session_id_hash_16 | local_bead_id_hash_16]`.
   ///
@@ -1364,42 +1402,32 @@ impl FjallEventStore {
   ///
   /// Returns [`FjallStoreError::BdMappingValueTooLarge`] when the record exceeds
   /// the 64 `KiB` cap, or a storage error on serialization/write failure.
-  pub fn write_bd_mapping(
+  pub fn backfill_bd_mapping(
     &self,
     session_id: &str,
     local_bead_id: &str,
     bd_id: &str,
     content_hash: &str,
   ) -> Result<(), FjallStoreError> {
-    let stored = BdMapping {
-      local_bead_id: local_bead_id.to_string(),
-      bd_id: bd_id.to_string(),
-      content_hash: content_hash.to_string(),
-      schema_version: BD_MAPPING_SCHEMA_VERSION.to_string(),
-      updated_at: Utc::now().to_rfc3339(),
-    };
-    let value = serde_json::to_vec(&stored).map_err(|error| FjallStoreError::Serialization {
-      message: error.to_string(),
-    })?;
-    if value.len() > MAX_BD_MAPPING_VALUE_BYTES {
-      return Err(FjallStoreError::BdMappingValueTooLarge {
-        size_bytes: value.len(),
-      });
-    }
     let key = bd_mapping_key(session_id, local_bead_id);
-    let _writable = self
+    let mut writable = self
       .writer
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    self
+    if !*writable {
+      return Err(FjallStoreError::WriterUnavailable);
+    }
+    if self.bd_mappings.contains_key(&key)? {
+      return Ok(());
+    }
+    let value = encode_bd_mapping(local_bead_id, bd_id, content_hash, &Utc::now().to_rfc3339())?;
+    let persisted = self
       .bd_mappings
-      .insert(&key, value)
-      .map_err(FjallStoreError::from)?;
-    self
-      .db
-      .persist(fjall::PersistMode::SyncAll)
-      .map_err(FjallStoreError::from)?;
-    Ok(())
+      .insert(key, value)
+      .and_then(|()| self.db.persist(fjall::PersistMode::SyncAll));
+    *writable = persisted.is_ok();
+    drop(writable);
+    persisted.map_err(FjallStoreError::from)
   }
 
   /// §18A.1: read the bd mapping for one local bead. A corrupt record fails
@@ -1800,12 +1828,36 @@ pub struct ProjectionStatus {
 /// §18A.1 `bd_mappings` value: the local-bead-to-bd mapping plus content hash.
 /// Keyed by `[session_id_hash_16 | local_bead_id_hash_16]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BdMapping {
-  pub local_bead_id: String,
-  pub bd_id: String,
-  pub content_hash: String,
-  pub schema_version: String,
-  pub updated_at: String,
+pub struct BdMapping<S = String> {
+  pub local_bead_id: S,
+  pub bd_id: S,
+  pub content_hash: S,
+  pub schema_version: S,
+  pub updated_at: S,
+}
+
+fn encode_bd_mapping(
+  local_bead_id: &str,
+  bd_id: &str,
+  content_hash: &str,
+  updated_at: &str,
+) -> Result<Vec<u8>, FjallStoreError> {
+  let value = serde_json::to_vec(&BdMapping {
+    local_bead_id,
+    bd_id,
+    content_hash,
+    schema_version: BD_MAPPING_SCHEMA_VERSION,
+    updated_at,
+  })
+  .map_err(|error| FjallStoreError::Serialization {
+    message: error.to_string(),
+  })?;
+  if value.len() > MAX_BD_MAPPING_VALUE_BYTES {
+    return Err(FjallStoreError::BdMappingValueTooLarge {
+      size_bytes: value.len(),
+    });
+  }
+  Ok(value)
 }
 
 /// §18A.1 `bd_mappings` key: `[session_id_hash_16 | sha256(local_bead_id)[..16]]`.
@@ -1813,13 +1865,7 @@ pub struct BdMapping {
 fn bd_mapping_key(session_id: &str, local_bead_id: &str) -> Vec<u8> {
   let mut key = session_key_prefix(session_id);
   let hash = Sha256::digest(local_bead_id.as_bytes());
-  key.extend_from_slice(
-    &hash
-      .iter()
-      .take(SESSION_HASH_BYTES)
-      .copied()
-      .collect::<Vec<u8>>(),
-  );
+  key.extend(hash.iter().copied().take(SESSION_HASH_BYTES));
   key
 }
 
@@ -2574,7 +2620,7 @@ mod tests {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FjallEventStore::open(dir.path()).expect("open");
     store
-      .write_bd_mapping("bd-sess", "bead-1", "bd-99", "sha256:abc")
+      .backfill_bd_mapping("bd-sess", "bead-1", "bd-99", "sha256:abc")
       .expect("write bd mapping");
     let stored = store
       .read_bd_mapping("bd-sess", "bead-1")
@@ -3390,6 +3436,99 @@ mod tests {
       prev_event_hash: None,
       event_hash: None,
     }
+  }
+
+  fn bead_receipt(event_type: &str, result: &str, bd_id: &str) -> EventEnvelope {
+    EventEnvelope {
+      event_type: event_type.into(),
+      payload: serde_json::json!({
+        "kind": "bd-terminal",
+        "request_event_id": "issue-request",
+        "local_bead_id": "local-1",
+        "content_hash": format!("sha256:{}", "a".repeat(64)),
+        "bd_id": bd_id,
+        "result": result,
+      }),
+      ..lock_test_event("bead-receipt", 2)
+    }
+  }
+
+  #[test]
+  fn bead_receipts_and_mappings_survive_a_lost_sync_reply() -> Result<(), Box<dyn std::error::Error>>
+  {
+    for (event_type, disposition) in [
+      ("BdBeadCreated", "created"),
+      ("BdBeadSkippedExisting", "skipped"),
+    ] {
+      let dir = tempfile::tempdir()?;
+      let store = FjallEventStore::open(dir.path())?;
+      let receipt = bead_receipt(event_type, disposition, "tracker-1");
+      let sid = &receipt.session_id;
+      let guard = store.append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])?;
+      let refresh = LockMutation::Refresh {
+        owner_token: guard.lock.owner_token,
+        expected_epoch: guard.lock.epoch,
+        ttl: DEFAULT_LOCK_TTL,
+      };
+      let result = store.append_with_sync(
+        std::slice::from_ref(&receipt),
+        &[],
+        Some(&refresh),
+        Utc::now,
+        |db| {
+          db.persist(fjall::PersistMode::SyncAll)?;
+          Err(std::io::Error::other("lost sync reply").into())
+        },
+      );
+      assert!(matches!(
+        result,
+        Err(FjallStoreError::CommitOutcomeUnknown {
+          previous: 1,
+          attempted: 2,
+          ..
+        })
+      ));
+      drop(guard);
+      drop(store);
+
+      let reopened = FjallEventStore::open(dir.path())?;
+      let events = reopened.load_events(sid)?;
+      let committed = events.last().expect("confirmed receipt");
+      assert_eq!(committed.event_type, event_type);
+      assert_eq!(committed.payload, receipt.payload);
+      reopened.backfill_bd_mapping(sid, "local-1", "older-issue", "older-hash")?;
+      let mapping = reopened
+        .read_bd_mapping(sid, "local-1")?
+        .expect("atomic mapping");
+      assert_eq!(mapping.local_bead_id, "local-1");
+      assert_eq!(mapping.bd_id, "tracker-1");
+      assert_eq!(mapping.content_hash, format!("sha256:{}", "a".repeat(64)));
+      assert_eq!(mapping.updated_at, receipt.created_at);
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn oversized_bead_mapping_leaves_no_receipt() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let receipt = bead_receipt(
+      "BdBeadCreated",
+      "created",
+      &"x".repeat(MAX_BD_MAPPING_VALUE_BYTES),
+    );
+    let sid = &receipt.session_id;
+    let mut guard = store.append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])?;
+    let before = store.load_events(sid)?;
+    let original_lock = store.read_session_lock(sid)?;
+    assert!(matches!(
+      guard.append_refreshing(std::slice::from_ref(&receipt), &[]),
+      Err(FjallStoreError::BdMappingValueTooLarge { .. })
+    ));
+    assert_eq!(store.load_events(sid)?, before);
+    assert_eq!(store.read_session_lock(sid)?, original_lock);
+    assert!(store.read_bd_mapping(sid, "local-1")?.is_none());
+    Ok(())
   }
 
   #[test]
