@@ -10,6 +10,7 @@ mod process;
 
 const CMD: &str = "beads generate";
 const EMIT: &str = "beads emit";
+const BD_KEY_PREFIX: &str = "Clarity-Bead-Key: ";
 const RETRY_SAME_TRACKER: &str =
   "Retry in the same Beads database. Clarity checks the issue key before creating again.";
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
@@ -378,19 +379,31 @@ impl BdIssue {
     self
       .description
       .lines()
-      .any(|line| line.strip_prefix("Clarity-Bead-Key: ") == Some(key))
+      .any(|line| line.strip_prefix(BD_KEY_PREFIX) == Some(key))
   }
 
   fn has_id(&self) -> bool {
     !self.id.is_empty() && !self.id.chars().any(|c| c.is_control() || c.is_whitespace())
   }
 
-  fn has_content_hash(&self, expected: &str) -> bool {
-    self
+  fn matches_bead(&self, bundle: &BeadBundle) -> bool {
+    let recorded_hash = self
       .metadata
       .as_ref()
-      .and_then(|metadata| metadata.content_hash.as_deref())
-      == Some(expected)
+      .and_then(|metadata| metadata.content_hash.as_deref());
+    if recorded_hash != Some(bundle.content_hash.as_str()) {
+      return false;
+    }
+    let Some((issue_key, body)) = self
+      .description
+      .strip_prefix(BD_KEY_PREFIX)
+      .and_then(|description| description.split_once('\n'))
+    else {
+      return false;
+    };
+    let key = bundle.local_bead_id.as_str();
+    (issue_key == key || issue_key.strip_suffix('\r') == Some(key))
+      && serde_json::from_str::<Value>(body).is_ok_and(|bead| bead == bundle.bead)
   }
 }
 
@@ -702,7 +715,7 @@ fn bd_create_branch(
     .and_then(Value::as_str)
     .unwrap_or("Clarity scenario");
   let description = format!(
-    "Clarity-Bead-Key: {}\n\n{}",
+    "{BD_KEY_PREFIX}{}\n\n{}",
     bundle.local_bead_id,
     serde_json::to_string_pretty(&bundle.bead).unwrap_or_default()
   );
@@ -749,10 +762,7 @@ fn bd_create_branch(
 }
 
 fn confirm_bd_create(id: &str, bundle: &BeadBundle, issue: BdIssue) -> Result<String, CliFailure> {
-  if issue.has_id()
-    && issue.has_key(&bundle.local_bead_id)
-    && issue.has_content_hash(&bundle.content_hash)
-  {
+  if issue.has_id() && issue.matches_bead(bundle) {
     Ok(issue.id)
   } else {
     Err(bd_unavailable(
@@ -771,7 +781,7 @@ fn bd_existing_branch(
   receipt: BdReceipt<'_>,
 ) -> Result<EmitCounts, CliFailure> {
   let bd_id = &issue.id;
-  if !issue.has_content_hash(&bundle.content_hash) {
+  if !issue.matches_bead(bundle) {
     return Err(failure(
       EMIT,
       ctx.id,
@@ -1103,9 +1113,9 @@ mod tests {
   }
 
   #[test]
-  fn create_requires_id_exact_key_and_matching_content_hash() {
+  fn create_requires_id_exact_key_and_matching_bead() {
     let bundle = BeadBundle {
-      bead: json!({}),
+      bead: json!({"title": "Scenario: Original"}),
       name: "scenario".into(),
       schema_hash: canonical_sha256(b"schema"),
       content_hash: canonical_sha256(b"bead"),
@@ -1118,20 +1128,23 @@ mod tests {
       let issue = parse_bd("sid", "create", &serde_json::to_vec(&body).unwrap()).unwrap();
       confirm_bd_create("sid", &bundle, issue)
     };
+    let matching = format!("{key}\r\n\r\n{{\"title\": \"Scenario: Original\"}}");
+    let expected_hash = bundle.content_hash.as_str();
     assert_eq!(
-      response("smoke-abc", &key, &bundle.content_hash).unwrap(),
+      response("smoke-abc", &matching, expected_hash).unwrap(),
       "smoke-abc"
     );
-    let wrong_key = format!("{key}a");
+    let wrong_key = format!("{key}a\n\n{}", bundle.bead);
+    let edited = format!("{key}\n\n{{\"title\": \"Scenario: Edited\"}}");
+    let invalid = format!("{key}\n\nnot JSON");
     for (id, description, hash) in [
-      ("", key.as_str(), bundle.content_hash.as_str()),
-      ("wrong id", key.as_str(), bundle.content_hash.as_str()),
-      (
-        "smoke-abc",
-        wrong_key.as_str(),
-        bundle.content_hash.as_str(),
-      ),
-      ("smoke-abc", key.as_str(), "wrong-content"),
+      ("", matching.as_str(), expected_hash),
+      ("wrong id", matching.as_str(), expected_hash),
+      ("smoke-abc", wrong_key.as_str(), expected_hash),
+      ("smoke-abc", edited.as_str(), expected_hash),
+      ("smoke-abc", invalid.as_str(), expected_hash),
+      ("smoke-abc", key.as_str(), expected_hash),
+      ("smoke-abc", matching.as_str(), "wrong-content"),
     ] {
       let error = response(id, description, hash).unwrap_err();
       assert_eq!(error.error_code, "BdUnavailable");

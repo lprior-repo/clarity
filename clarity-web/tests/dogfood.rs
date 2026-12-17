@@ -1343,20 +1343,11 @@ async fn assert_create_warning(db: &Workspace<'_>, sid: &str, pending: bool) -> 
 }
 
 #[cfg(unix)]
-async fn set_tracker_content_hash(root: &Path, row: &Value, hash: &str) -> Result<()> {
-  let mut metadata = row["metadata"].clone();
-  metadata["content_hash"] = json!(hash);
+async fn update_tracker_issue(root: &Path, id: &str, flag: &str, value: &str) -> Result<()> {
   isolated_tracker_json(
     root,
     "bd",
-    &[
-      "update",
-      field(row, "/id")?,
-      "--metadata",
-      &metadata.to_string(),
-      "--json",
-      "--sandbox",
-    ],
+    &["update", id, flag, value, "--json", "--sandbox"],
     0,
   )
   .await?;
@@ -1452,14 +1443,39 @@ async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()
   assert_create_warning(&db, sid, true).await?;
   assert_eq!(db.events(sid)?, before_retry);
 
-  set_tracker_content_hash(root, issue, &format!("sha256:{}", "0".repeat(64))).await?;
-  let collision = isolated_tracker_json(root, CLI, &emit, 10).await?;
-  assert_eq!(collision["error"]["error_code"], "BdKeyCollision");
-  assert_create_warning(&db, sid, true).await?;
-  assert!(clarity_web::storage::FjallEventStore::open(&store)?
-    .read_bd_mapping(sid, key)?
-    .is_none());
-  set_tracker_content_hash(root, issue, hash).await?;
+  let mut metadata = issue["metadata"].clone();
+  metadata["content_hash"] = json!(format!("sha256:{}", "0".repeat(64)));
+  let (header, body) = field(issue, "/description")?
+    .split_once('\n')
+    .context("issued description with a key and task body")?;
+  let mut bead: Value = serde_json::from_str(body)?;
+  let equivalent = format!("{header}\n\n{bead}");
+  bead["title"] = json!("Scenario: Edited directly in Beads");
+  let edited = format!("{header}\n\n{bead}");
+  for (flag, changed, restore) in [
+    (
+      "--metadata",
+      metadata.to_string().as_str(),
+      issue["metadata"].to_string().as_str(),
+    ),
+    ("--description", edited.as_str(), equivalent.as_str()),
+  ] {
+    update_tracker_issue(root, bd_id, flag, changed).await?;
+    let before = list_tracker(root).await?;
+    assert_eq!(before.len(), 1);
+    if flag == "--description" {
+      assert_eq!(before[0]["description"], edited);
+      assert_eq!(before[0]["metadata"], issue["metadata"]);
+    }
+    let collision = isolated_tracker_json(root, CLI, &emit, 10).await?;
+    assert_eq!(collision["error"]["error_code"], "BdKeyCollision");
+    assert_create_warning(&db, sid, true).await?;
+    assert!(clarity_web::storage::FjallEventStore::open(&store)?
+      .read_bd_mapping(sid, key)?
+      .is_none());
+    assert_eq!(list_tracker(root).await?, before);
+    update_tracker_issue(root, bd_id, flag, restore).await?;
+  }
 
   for skipped_receipts in 0..=1 {
     let retry = isolated_tracker_json(root, CLI, &emit, 0).await?;
@@ -1484,7 +1500,8 @@ async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()
   let [final_issue] = final_issues.as_slice() else {
     anyhow::bail!("retry created a duplicate task")
   };
-  for field in ["id", "description", "metadata"] {
+  assert_eq!(final_issue["description"], equivalent);
+  for field in ["id", "metadata"] {
     assert_eq!(final_issue[field], issue[field]);
   }
   Ok(())
