@@ -1,4 +1,8 @@
 //! Black-box checks for local review of a real, isolated interview.
+#[cfg(target_os = "linux")]
+#[path = "review/interrupt.rs"]
+mod interrupt;
+
 use std::{
   env, fs,
   io::{Seek, Write},
@@ -378,6 +382,39 @@ async fn review_can_retry_when_cue_becomes_available() -> Result<()> {
   assert!(!destination.try_exists()?);
   assert_eq!(session.review(&["--prepare"], 4).await?, session.initial);
   assert!(destination.join("wardley.json").is_file());
+  Ok(())
+}
+
+#[tokio::test]
+async fn review_refuses_an_open_database_and_retries_after_release() -> Result<()> {
+  let session = Interview::create().await?;
+  let id = at(&session.initial, "/session_id")?
+    .as_str()
+    .context("session id")?;
+  let owner = FjallEventStore::open(&session.db)?;
+  let committed = owner.load_events(id)?;
+  let destination = session.root.path().join("reviewers");
+  let scratch = session.root.path().join("scratch");
+  fs::create_dir(&scratch)?;
+  let mut cmd = session.review_command();
+  cmd
+    .env("TMPDIR", &scratch)
+    .arg("--prepare")
+    .arg(&destination);
+  let blocked: Value = serde_json::from_slice(&run(&mut cmd, 6).await?)?;
+  assert_eq!(at(&blocked, "/error")?, "DatabaseAlreadyOpen");
+  assert_eq!(at(&blocked, "/release_ready")?, false);
+  assert!(!destination.try_exists()?);
+  assert!(scratch.read_dir()?.next().is_none());
+  assert_eq!(owner.load_events(id)?, committed);
+  drop(owner);
+
+  assert_eq!(session.review(&["--prepare"], 4).await?, session.initial);
+  assert!(destination.join("wardley.json").is_file());
+  assert_eq!(
+    FjallEventStore::open(&session.db)?.load_events(id)?,
+    committed
+  );
   Ok(())
 }
 

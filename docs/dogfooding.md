@@ -137,7 +137,9 @@ Save each independent assessment as a private JSON object with two fields. Use t
 
 Supply all required lists explicitly, even when empty. Cite at least one eligible event per category and keep all citations within the combined eligible events. CUE compares the submitted decimal directly. The `low_confidence` flag records confidence below 0.75 even when the status is `unrecoverable`.
 
-The checker returns 4 for pending release review, 5 for an invalid bundle or report or an existing output path, and 7 for environment or output errors, including an unconfirmed checklist write. If CUE is missing, restore it and retry against the same bundle and session database. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
+The checker returns 4 for pending release review, 5 for an invalid bundle or report or an existing output path, 6 (`DatabaseAlreadyOpen`) if another Clarity command has the session database open, and 7 for environment or output errors, including an unconfirmed checklist write. Close the other Clarity command or restore CUE if it is missing, then retry against the same bundle and database. Ctrl-C during replay or report validation waits for that work to stop, removes the temporary copy and returns 130 (`Interrupted`) without publishing checklists.
+
+Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
 
 
 ## Check local recovery

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #[path = "review/check.rs"]
 mod check;
+#[path = "review/child.rs"]
+mod child;
 mod private_output;
 #[path = "review/roles.rs"]
 mod roles;
@@ -10,7 +12,7 @@ use clap::Parser;
 use clarity_web::storage::canonical_sha256 as digest;
 use clarity_web::storage::{EventEnvelope, FjallEventStore};
 use roles::{Role, ROLES};
-use rustix::fs::{renameat_with, RenameFlags, CWD};
+use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags, CWD};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -18,10 +20,13 @@ use std::{
   env, fs,
   io::{self, Read, Write},
   path::{Path, PathBuf},
-  process::{ExitCode, Stdio},
-  time::Duration,
+  process::ExitCode,
 };
-use tokio::{process::Command, time::timeout};
+use tokio::{
+  process::Command,
+  signal::unix::{signal, SignalKind},
+};
+use tokio_util::sync::CancellationToken;
 
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/reviewer-report.cue");
 const SCHEMA_FILE: &str = "reviewer-report.cue";
@@ -52,6 +57,8 @@ enum Error {
   TooManyReports,
   ReviewUnavailable,
   ChecklistOutcomeUnknown,
+  DatabaseAlreadyOpen,
+  Interrupted,
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -119,7 +126,21 @@ fn read_file(path: &Path, limit: u64, error: Error) -> Result<Vec<u8>> {
   Ok(bytes)
 }
 
-async fn replay(session_id: &str, output: &Path, store_root: &Path) -> Result<()> {
+fn checkpoint(interrupt: &CancellationToken) -> Result<()> {
+  if interrupt.is_cancelled() {
+    Err(Error::Interrupted)
+  } else {
+    Ok(())
+  }
+}
+
+async fn replay(
+  session_id: &str,
+  stage: &Path,
+  store_root: &Path,
+  interrupt: &CancellationToken,
+) -> Result<PathBuf> {
+  let output = stage.join("replay");
   let exe = env::current_exe()?;
   let bin =
     env::var_os("CLARITY_BIN").map_or_else(|| exe.with_file_name("clarity-web"), PathBuf::from);
@@ -127,17 +148,12 @@ async fn replay(session_id: &str, output: &Path, store_root: &Path) -> Result<()
   command
     .env("CLARITY_BIN", bin)
     .env("CLARITY_FJALL_ROOT", store_root)
+    .env("TMPDIR", stage)
     .args(["--resume", session_id, "--draft-only", "--output"])
-    .arg(output)
-    .kill_on_drop(true)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-  let status = timeout(Duration::from_secs(45), command.status())
-    .await
-    .map_err(|_| Error::ReviewUnavailable)??;
+    .arg(&output);
+  let (status, _) = child::run(&mut command, child::Work::Replay, interrupt).await?;
   match status.code() {
-    Some(0) => Ok(()),
+    Some(0) => Ok(output),
     Some(7) | None => Err(Error::ReviewUnavailable),
     Some(_) => Err(Error::ReplayFailed),
   }
@@ -154,9 +170,31 @@ fn fjall_root() -> Result<PathBuf> {
   )
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+fn copy_snapshot(src: &Path, dst: &Path, interrupt: &CancellationToken) -> Result<()> {
+  // Fjall 3 holds an exclusive File lock on this inode until its workers stop.
+  // Opening the live database would run recovery; just coordinate the copy.
+  let lock = open(
+    src.join("lock"),
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+    Mode::empty(),
+  )
+  .map(fs::File::from)
+  .map_err(|_| Error::ReplayFailed)?;
+  if !lock.metadata().map_err(|_| Error::ReplayFailed)?.is_file() {
+    return Err(Error::ReplayFailed);
+  }
+  lock.try_lock_shared().map_err(|error| match error {
+    fs::TryLockError::WouldBlock => Error::DatabaseAlreadyOpen,
+    fs::TryLockError::Error(_) => Error::ReplayFailed,
+  })?;
+  copy_tree(src, dst, interrupt)
+}
+
+fn copy_tree(src: &Path, dst: &Path, interrupt: &CancellationToken) -> Result<()> {
+  checkpoint(interrupt)?;
   fs::create_dir_all(dst).map_err(|_| Error::ReplayFailed)?;
   for entry in fs::read_dir(src).map_err(|_| Error::ReplayFailed)? {
+    checkpoint(interrupt)?;
     let entry = entry.map_err(|_| Error::ReplayFailed)?;
     let name = entry.file_name();
     if clarity_web::storage::session_projection::is_transcript_entry(&name) {
@@ -166,7 +204,7 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     let target = dst.join(name);
     let kind = entry.file_type().map_err(|_| Error::ReplayFailed)?;
     if kind.is_dir() {
-      copy_tree(&path, &target)?;
+      copy_tree(&path, &target, interrupt)?;
     } else if kind.is_file() {
       fs::copy(&path, &target).map_err(|_| Error::ReplayFailed)?;
     } else {
@@ -232,7 +270,7 @@ fn artifact(folder: &Path, name: &str) -> Result<Vec<u8>> {
   Ok(raw)
 }
 
-async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
+async fn verify(folder: &Path, stage: &Path, interrupt: &CancellationToken) -> Result<Summary> {
   if folder.is_symlink() {
     return Err(Error::ArtifactMismatch);
   }
@@ -250,16 +288,19 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
   {
     return Err(Error::ArtifactMismatch);
   }
+  checkpoint(interrupt)?;
   let replay_store = stage.join("replay-store");
-  copy_tree(&fjall_root()?, &replay_store)?;
-  let events = FjallEventStore::open(&replay_store)
-    .and_then(|store| store.load_events(&spec.session_id))
-    .map_err(|_| Error::ReplayFailed)?;
+  let events = tokio::task::block_in_place(|| {
+    copy_snapshot(&fjall_root()?, &replay_store, interrupt)?;
+    checkpoint(interrupt)?;
+    FjallEventStore::open(&replay_store)
+      .and_then(|store| store.load_events(&spec.session_id))
+      .map_err(|_| Error::ReplayFailed)
+  })?;
   if events.is_empty() {
     return Err(Error::ReplayFailed);
   }
-  let fresh = stage.join("replay");
-  replay(&spec.session_id, &fresh, &replay_store).await?;
+  let fresh = replay(&spec.session_id, stage, &replay_store, interrupt).await?;
   let mut hashes = BTreeMap::new();
   for (&name, bytes) in &files {
     if *bytes != read_file(&fresh.join(name), FILE_LIMIT, Error::ArtifactMismatch)? {
@@ -288,27 +329,33 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
   })
 }
 
-async fn validate_report(stage: &Path, candidate: &Path) -> Result<bool> {
+async fn validate_report(
+  stage: &Path,
+  candidate: &Path,
+  interrupt: &CancellationToken,
+) -> Result<bool> {
   let mut cmd = Command::new("cue");
   cmd
+    .env("TMPDIR", stage)
     .arg("export")
     .arg(stage.join(SCHEMA_FILE))
     .arg(candidate)
-    .args(["-d", "#ReviewerReport", "-e", "confidence < 0.75"])
-    .kill_on_drop(true)
-    .stdin(Stdio::null())
-    .stderr(Stdio::null());
-  let output = timeout(Duration::from_secs(15), cmd.output())
-    .await
-    .map_err(|_| Error::ReviewUnavailable)??;
-  match output.status.code() {
-    Some(0) => Ok(serde_json::from_slice(&output.stdout)?),
+    .args(["-d", "#ReviewerReport", "-e", "confidence < 0.75"]);
+  let (status, output) = child::run(&mut cmd, child::Work::Report, interrupt).await?;
+  match status.code() {
+    Some(0) => Ok(serde_json::from_slice(&output)?),
     Some(_) => Err(Error::InvalidReport),
     None => Err(Error::ReviewUnavailable),
   }
 }
 
-async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Result<()> {
+async fn apply_report(
+  path: &Path,
+  summary: &mut Summary,
+  stage: &Path,
+  interrupt: &CancellationToken,
+) -> Result<()> {
+  checkpoint(interrupt)?;
   let raw = read_file(path, REPORT_LIMIT, Error::InvalidReport)?;
   // Typed deserialization rejects duplicate keys and missing lists, including
   // lists that CUE could otherwise infer as empty during unification.
@@ -323,7 +370,7 @@ async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Resul
     .open(&candidate)?
     .write_all(&serde_json::to_vec(&report)?)?;
   // Evaluate the original decimal in CUE. An f64 conversion can change a verdict.
-  let low_confidence = validate_report(stage, &candidate).await?;
+  let low_confidence = validate_report(stage, &candidate, interrupt).await?;
   let slot = summary
     .reviewers
     .get_mut(report.reviewer.as_str())
@@ -348,6 +395,7 @@ async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Resul
 
 fn publish_checklists(
   destination: &Path,
+  interrupt: &CancellationToken,
   populate: impl FnOnce(&Path) -> Result<()>,
   sync_parent: impl FnOnce(&fs::File) -> io::Result<()>,
 ) -> Result<()> {
@@ -366,6 +414,7 @@ fn publish_checklists(
     .tempdir_in(parent)?;
   populate(stage.path())?;
   fs::File::open(stage.path())?.sync_all()?;
+  checkpoint(interrupt)?;
   renameat_with(CWD, stage.path(), CWD, destination, RenameFlags::NOREPLACE).map_err(|error| {
     if error == rustix::io::Errno::EXIST {
       Error::OutputExists
@@ -404,31 +453,52 @@ fn write_checklists(stage: &Path, summary: &Summary) -> Result<()> {
   Ok(())
 }
 
-async fn review(args: Args) -> Result<String> {
+async fn review(args: Args, interrupt: &CancellationToken) -> Result<String> {
   if args.report.len() > ROLES.len() {
     return Err(Error::TooManyReports);
   }
   let stage = private_output::tempdir_builder().tempdir()?;
-  let mut result = verify(&args.bundle, stage.path()).await?;
+  let mut result = verify(&args.bundle, stage.path(), interrupt).await?;
   fs::write(stage.path().join(SCHEMA_FILE), SCHEMA)?;
   for path in args.report {
-    apply_report(&path, &mut result, stage.path()).await?;
+    apply_report(&path, &mut result, stage.path(), interrupt).await?;
   }
   stage.close()?;
+  let output = serde_json::to_string_pretty(&result)?;
+  checkpoint(interrupt)?;
   if let Some(destination) = args.prepare {
-    publish_checklists(
-      &destination,
-      |stage| write_checklists(stage, &result),
-      fs::File::sync_all,
-    )?;
+    tokio::task::block_in_place(|| {
+      publish_checklists(
+        &destination,
+        interrupt,
+        |stage| write_checklists(stage, &result),
+        fs::File::sync_all,
+      )
+    })?;
   }
-  Ok(serde_json::to_string_pretty(&result)?)
+  Ok(output)
 }
 
-#[tokio::main(flavor = "current_thread")]
+async fn run_review(args: Args) -> Result<String> {
+  let mut signals = signal(SignalKind::interrupt())?;
+  let interrupt = CancellationToken::new();
+  let token = interrupt.clone();
+  let mut worker = tokio::spawn(async move { review(args, &token).await });
+  let result = tokio::select! {
+    biased;
+    _ = signals.recv() => {
+      interrupt.cancel();
+      worker.await
+    }
+    result = &mut worker => result,
+  };
+  result.map_err(|_| Error::ReviewUnavailable)?
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 1)]
 async fn main() -> ExitCode {
   rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-  let (code, output) = match review(Args::parse()).await {
+  let (code, output) = match run_review(Args::parse()).await {
     Ok(value) => (4, value),
     Err(error) => {
       let mut output = json!({"error":error,"release_ready":false});
@@ -437,6 +507,12 @@ async fn main() -> ExitCode {
           output["remediation"] = json!("The checklists may already exist, but durability could not be confirmed. Inspect the destination before retrying.");
           7
         }
+        Error::DatabaseAlreadyOpen => {
+          output["remediation"] =
+            json!("Close the other Clarity process using this database, then retry.");
+          6
+        }
+        Error::Interrupted => 130,
         Error::ReviewUnavailable => 7,
         _ => 5,
       };
@@ -461,8 +537,10 @@ mod publication_tests {
       fs::write(stage.join("wardley.json"), b"packet")?;
       Ok(())
     };
+    let interrupt = CancellationToken::new();
     let failed = publish_checklists(
       &destination,
+      &interrupt,
       |stage| {
         write(stage)?;
         Err(io::Error::from(rustix::io::Errno::NOSPC).into())
@@ -471,7 +549,7 @@ mod publication_tests {
     );
     assert!(matches!(failed, Err(Error::ReviewUnavailable)));
     assert!(root.path().read_dir()?.next().is_none());
-    assert!(publish_checklists(&destination, write, fs::File::sync_all).is_ok());
+    assert!(publish_checklists(&destination, &interrupt, write, fs::File::sync_all).is_ok());
     assert_eq!(fs::read(destination.join("wardley.json"))?, b"packet");
     Ok(())
   }
@@ -482,6 +560,7 @@ mod publication_tests {
     let destination = root.path().join("checklists");
     let failed = publish_checklists(
       &destination,
+      &CancellationToken::new(),
       |stage| {
         fs::write(stage.join("wardley.json"), b"packet")?;
         fs::create_dir(&destination)?;
@@ -496,11 +575,32 @@ mod publication_tests {
   }
 
   #[test]
+  fn interrupt_before_rename_discards_the_staged_directory() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let destination = root.path().join("checklists");
+    let interrupt = CancellationToken::new();
+    let failed = publish_checklists(
+      &destination,
+      &interrupt,
+      |stage| {
+        fs::write(stage.join("wardley.json"), b"packet")?;
+        interrupt.cancel();
+        Ok(())
+      },
+      fs::File::sync_all,
+    );
+    assert!(matches!(failed, Err(Error::Interrupted)));
+    assert!(root.path().read_dir()?.next().is_none());
+    Ok(())
+  }
+
+  #[test]
   fn parent_sync_error_leaves_the_published_directory() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let destination = root.path().join("checklists");
     let failed = publish_checklists(
       &destination,
+      &CancellationToken::new(),
       |stage| {
         fs::write(stage.join("wardley.json"), b"packet")?;
         Ok(())
