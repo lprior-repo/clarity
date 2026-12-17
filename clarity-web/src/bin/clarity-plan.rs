@@ -51,6 +51,10 @@ enum Failure {
   Message(&'static str),
   #[error("{0}")]
   Io(#[from] io::Error),
+  #[error("Choose a new output directory to preserve existing files.")]
+  DraftOutputExists,
+  #[error("DraftOutcomeUnknown: the draft may already exist at {path:?}, but its durability could not be confirmed: {source}. Inspect the destination before retrying.")]
+  DraftOutcomeUnknown { path: PathBuf, source: io::Error },
   #[error("Invalid Clarity JSON response: {0}")]
   Json(#[from] serde_json::Error),
   #[error("Child exited with code {0}")]
@@ -211,8 +215,7 @@ fn run(cli: &Runner, args: &Args) -> Result<(), Failure> {
     .as_ref()
     .is_some_and(|p| p.symlink_metadata().is_ok())
   {
-    eprintln!("Choose a new output directory to preserve existing files.");
-    return Err(Failure::Child(2));
+    return Err(Failure::DraftOutputExists);
   }
   if output.is_some() {
     draft::check_cue(cli)?;
@@ -286,13 +289,15 @@ fn main() -> ExitCode {
   match Runner::new().and_then(|cli| run(&cli, &args).and_then(|()| cli.checkpoint())) {
     Ok(()) | Err(Failure::Pause) => ExitCode::SUCCESS,
     Err(Failure::Child(code)) => ExitCode::from(code),
-    Err(error @ Failure::Interrupted) => {
-      eprintln!("{error}");
-      ExitCode::from(130)
-    }
     Err(error) => {
+      let code = match error {
+        Failure::DraftOutputExists => 2,
+        Failure::DraftOutcomeUnknown { .. } => 7,
+        Failure::Interrupted => 130,
+        _ => 1,
+      };
       eprintln!("{error}");
-      ExitCode::FAILURE
+      ExitCode::from(code)
     }
   }
 }

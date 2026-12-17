@@ -54,15 +54,30 @@ fn write(path: &Path, value: &Value) -> Result<(), Failure> {
 fn publish(
   stage: &Path,
   to: &Path,
-  rename: impl FnOnce(&Path, &Path) -> Result<(), Failure>,
+  ready: impl FnOnce() -> Result<(), Failure>,
+  sync_parent: impl FnOnce(&File) -> std::io::Result<()>,
 ) -> Result<(), Failure> {
-  File::open(stage)?.sync_all()?;
-  rename(stage, to)?;
   let parent = to
     .parent()
+    .filter(|path| !path.as_os_str().is_empty())
+    .unwrap_or_else(|| Path::new("."));
+  let directory = File::open(parent)?;
+  let name = to
+    .file_name()
     .ok_or(Failure::Message("Choose a directory path."))?;
-  File::open(parent)?.sync_all()?;
-  Ok(())
+  File::open(stage)?.sync_all()?;
+  ready()?;
+  renameat_with(CWD, stage, &directory, name, RenameFlags::NOREPLACE).map_err(|error| {
+    if error == rustix::io::Errno::EXIST {
+      Failure::DraftOutputExists
+    } else {
+      std::io::Error::from(error).into()
+    }
+  })?;
+  sync_parent(&directory).map_err(|source| Failure::DraftOutcomeUnknown {
+    path: to.to_path_buf(),
+    source,
+  })
 }
 
 fn cue_unavailable() -> Failure {
@@ -116,11 +131,7 @@ fn save_files(
     }
   }
   write(&stage.join("assessment.json"), report)?;
-  publish(&stage, dir, |src, dst| {
-    cli.checkpoint()?;
-    renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE).map_err(std::io::Error::from)?;
-    Ok(())
-  })?;
+  publish(&stage, dir, || cli.checkpoint(), File::sync_all)?;
   println!(
     "Private draft saved in {}. All three CUE schemas passed. Review pending.",
     dir.display()
@@ -155,17 +166,50 @@ pub fn save(cli: &Runner, id: &str, dir: &Path) -> Result<(), Failure> {
 }
 
 #[test]
-fn failed_rename_leaves_no_partial_output() -> Result<(), Failure> {
+fn refusing_an_output_created_during_staging_preserves_its_files() -> Result<(), Failure> {
   let tmp = tempfile::tempdir()?;
   let stage = tmp.path().join("stage");
   let destination = tmp.path().join("output");
   fs::create_dir(&stage)?;
   fs::write(stage.join("spec.json"), "{}")?;
-  assert!(publish(&stage, &destination, |_, _| Err(
-    std::io::Error::other("interrupted").into()
-  ))
-  .is_err());
-  assert!(!destination.try_exists()?);
-  assert!(stage.join("spec.json").try_exists()?);
+  let result = publish(
+    &stage,
+    &destination,
+    || {
+      fs::create_dir(&destination)?;
+      fs::write(destination.join("notes.txt"), "Keep this file.")?;
+      Ok(())
+    },
+    File::sync_all,
+  );
+  assert!(matches!(result, Err(Failure::DraftOutputExists)));
+  assert_eq!(
+    fs::read_to_string(destination.join("notes.txt"))?,
+    "Keep this file."
+  );
+  assert!(!destination.join("spec.json").try_exists()?);
+  assert_eq!(fs::read_to_string(stage.join("spec.json"))?, "{}");
+  Ok(())
+}
+
+#[test]
+fn failed_parent_sync_reports_the_already_visible_draft() -> Result<(), Failure> {
+  let tmp = tempfile::tempdir()?;
+  let stage = tmp.path().join("stage");
+  let destination = tmp.path().join("output");
+  fs::create_dir(&stage)?;
+  fs::write(stage.join("spec.json"), "{\"requirements\":[]}")?;
+  let failure = publish(
+    &stage,
+    &destination,
+    || Ok(()),
+    |_| Err(std::io::Error::other("sync failed")),
+  );
+  assert!(matches!(failure, Err(Failure::DraftOutcomeUnknown { path, .. }) if path == destination));
+  assert!(!stage.try_exists()?);
+  assert_eq!(
+    fs::read_to_string(destination.join("spec.json"))?,
+    "{\"requirements\":[]}"
+  );
   Ok(())
 }

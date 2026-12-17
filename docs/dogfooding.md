@@ -84,7 +84,9 @@ These scores use word counts, numbers and keywords. They cannot verify claims or
 
 ## Review the result
 
-The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner also writes one proposed implementation task in `bead.json`. It checks all three artifacts against their CUE schemas before creating the output directory. If validation fails, fix the environment and resume the session to retry compilation. The runner validates and syncs all four files in a staging folder before publishing the folder in one rename.
+The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner also writes a proposed implementation task in `bead.json` and its gate assessment in `assessment.json`. It checks the three artifacts against their CUE schemas and syncs all four files before publishing the folder in one rename. If validation fails, fix the environment and resume the session to retry compilation.
+
+If the planner reports `DraftOutcomeUnknown` (exit 7), inspect the requested output directory before retrying. All four files may already be present. To save another copy, use a new directory; the planner will not replace an existing one.
 
 **Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. `interview export SESSION_ID --raw --export-consent` records consent and includes private payloads. Without `--export-consent`, a raw export exits 9 with `RawExportRequiresExplicitConsent`.
 
