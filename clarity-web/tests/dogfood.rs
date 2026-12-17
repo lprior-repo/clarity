@@ -890,6 +890,206 @@ async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
   Ok(())
 }
 
+async fn isolated_tracker_command(root: &Path, program: &str, args: &[&str]) -> Result<Output> {
+  let mut cmd = Command::new(program);
+  cmd
+    .args(args)
+    .current_dir(root)
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").context("PATH")?)
+    .env("HOME", root.join("home"))
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_AUTHOR_NAME", "Clarity test")
+    .env("GIT_AUTHOR_EMAIL", "clarity-test@example.invalid")
+    .env("GIT_COMMITTER_NAME", "Clarity test")
+    .env("GIT_COMMITTER_EMAIL", "clarity-test@example.invalid")
+    .env("CLARITY_FJALL_ROOT", root.join("sessions"))
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
+  Ok(timeout(Duration::from_secs(15), cmd.output()).await??)
+}
+
+async fn isolated_tracker_json(
+  root: &Path,
+  program: &str,
+  args: &[&str],
+  exit: i32,
+) -> Result<Value> {
+  let out = isolated_tracker_command(root, program, args).await?;
+  assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
+  Ok(serde_json::from_slice(if exit == 0 {
+    &out.stdout
+  } else {
+    &out.stderr
+  })?)
+}
+
+async fn init_tracker(root: &Path) -> Result<()> {
+  tokio::fs::create_dir(root.join("home")).await?;
+  let init_git = isolated_tracker_command(root, "git", &["init", "--quiet", "--template="]).await?;
+  assert!(init_git.status.success(), "{init_git:?}");
+  let init_bd = isolated_tracker_command(
+    root,
+    "bd",
+    &[
+      "init",
+      "--prefix",
+      "claritytest",
+      "--non-interactive",
+      "--skip-hooks",
+      "--skip-agents",
+      "--sandbox",
+    ],
+  )
+  .await?;
+  assert!(init_bd.status.success(), "{init_bd:?}");
+  assert!(root.join(".beads/metadata.json").is_file());
+  Ok(())
+}
+
+async fn list_tracker(root: &Path) -> Result<Vec<Value>> {
+  let listed =
+    isolated_tracker_json(root, "bd", &["list", "--all", "--json", "--sandbox"], 0).await?;
+  Ok(serde_json::from_value(listed)?)
+}
+
+fn assert_created_receipt(
+  db: &Workspace<'_>,
+  sid: &str,
+  row: &Value,
+  receipt: &Value,
+) -> Result<()> {
+  let bd_id = field(row, "/id")?;
+  let local_bead_id = field(receipt, "/data/local_bead_id")?;
+  let expected = field(row, "/metadata/content_hash")?;
+  assert!(bd_id.starts_with("claritytest-"));
+  assert_eq!(receipt["data"]["created"], 1);
+  assert_eq!(receipt["data"]["mappings"][0]["bd_id"], bd_id);
+  assert_eq!(receipt["data"]["content_hash"], expected);
+  let log = db.events(sid)?;
+  let created = log
+    .iter()
+    .find(|e| e.event_type == "BdBeadCreated")
+    .context("creation event")?;
+  let request = log
+    .iter()
+    .find(|e| e.event_type == "BdCreateRequested")
+    .context("request event")?;
+  let consent = log
+    .iter()
+    .find(|e| e.event_type == "PrivacyConsentRecorded")
+    .context("consent event")?;
+  assert!(consent.seq < request.seq && request.seq < created.seq);
+  assert_eq!(
+    request.payload["privacy_consent_event_id"],
+    consent.event_id
+  );
+  assert_eq!(created.payload["request_event_id"], request.event_id);
+  assert_eq!(created.payload["bd_id"], bd_id);
+  assert_eq!(created.payload["content_hash"], expected);
+  let mapping = clarity_web::storage::FjallEventStore::open(db.0)?
+    .read_bd_mapping(sid, local_bead_id)?
+    .context("durable mapping")?;
+  assert_eq!(mapping.bd_id, bd_id);
+  assert_eq!(mapping.content_hash, expected);
+  Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a locally installed Beads CLI"]
+async fn emits_and_reconciles_real_beads_issue() -> Result<()> {
+  let temp = tempfile::tempdir()?;
+  let root = temp.path();
+  init_tracker(root).await?;
+  let db_root = root.join("sessions");
+  let db = Workspace(&db_root);
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  fill(&db, sid).await?;
+  assert_eq!(
+    db.ok(&["spec", "compile", sid]).await?["state"],
+    "SpecComplete"
+  );
+
+  let denied = isolated_tracker_json(root, CLI, &["--json", "beads", "emit", sid], 9).await?;
+  assert_eq!(
+    denied["error"]["error_code"],
+    "RawExportRequiresExplicitConsent"
+  );
+  assert!(list_tracker(root).await?.is_empty());
+  let emit = ["--json", "beads", "emit", sid, "--privacy-consent"];
+  let receipt = isolated_tracker_json(root, CLI, &emit, 0).await?;
+  let rows = list_tracker(root).await?;
+  let [row] = rows.as_slice() else {
+    anyhow::bail!("expected one issued task")
+  };
+  assert_created_receipt(&db, sid, row, &receipt)?;
+  let bd_id = field(row, "/id")?;
+  let key = field(&receipt, "/data/local_bead_id")?;
+
+  let closed = isolated_tracker_command(
+    root,
+    "bd",
+    &["close", bd_id, "--reason", "synthetic fixture", "--sandbox"],
+  )
+  .await?;
+  assert!(closed.status.success(), "{closed:?}");
+  let near_key = format!("Clarity-Bead-Key: {key}extra");
+  isolated_tracker_json(
+    root,
+    "bd",
+    &[
+      "create",
+      "Similar key",
+      "--description",
+      &near_key,
+      "--json",
+      "--sandbox",
+    ],
+    0,
+  )
+  .await?;
+  let replayed = isolated_tracker_json(root, CLI, &emit, 0).await?;
+  assert_eq!(replayed["data"]["created"], 0);
+  assert_eq!(replayed["data"]["skipped"], 1);
+  assert_eq!(replayed["data"]["skipped_mappings"][0]["bd_id"], bd_id);
+  let before = list_tracker(root).await?;
+  assert_eq!(before.len(), 2);
+  assert!(before
+    .iter()
+    .any(|row| row["id"] == bd_id && row["status"] == "closed"));
+
+  let exact_key = format!("Clarity-Bead-Key: {key}");
+  isolated_tracker_json(
+    root,
+    "bd",
+    &[
+      "create",
+      "Conflicting key",
+      "--description",
+      &exact_key,
+      "--json",
+      "--sandbox",
+    ],
+    0,
+  )
+  .await?;
+  let duplicate = isolated_tracker_json(root, CLI, &emit, 10).await?;
+  assert_eq!(duplicate["error"]["error_code"], "BdExistingIssueAmbiguous");
+  assert_eq!(list_tracker(root).await?.len(), 3);
+  let log = db.events(sid)?;
+  assert_eq!(
+    log
+      .iter()
+      .filter(|event| event.event_type == "BdCreateRequested")
+      .count(),
+    1
+  );
+  Ok(())
+}
+
 /// §8A.3 / §14A.4 reviewer-repair happy path across process boundaries: a freeform
 /// VORP answer fails the VORP gate closed, `spec compile` routes to repair
 /// questioning with the bound VORP Justification prompt, a stale answer at the

@@ -368,13 +368,13 @@ The commands below are the current `clarity` CLI surface. Sections 6A, 8, and 8A
 
 `clarity interview revise <session_id> --question <index> --expected-seq <seq>` reads one replacement answer from stdin and creates a new session replaying the answered prefix with that answer replaced; `revision_of` records the source session, which remains replayable.
 
-`clarity interview resume <session_id>` prints the current question and next required action.
+`clarity interview resume <session_id>` prints the current question and next required action. `--rebuild-projection` rebuilds missing or stale sanitized JSONL from committed Fjall history without changing the pending question.
 
 `clarity interview status <session_id>` prints session state, draft gate results, question counts, and next action.
 
 `clarity interview export <session_id>` exports sanitized JSONL: event metadata with payloads removed.
 
-`clarity interview export <session_id> --raw` fails closed with `RawExportRequiresExplicitConsent` (exit 9); raw export requires a recorded privacy-consent event that is not yet implemented.
+`clarity interview export <session_id> --raw --export-consent` records explicit consent and exports payloads. Without `--export-consent`, raw export fails with `RawExportRequiresExplicitConsent` (exit 9).
 
 `clarity interview abort <session_id>` transitions the session to `Aborted`.
 
@@ -386,7 +386,7 @@ The commands below are the current `clarity` CLI surface. Sections 6A, 8, and 8A
 
 `clarity beads generate <session_id>` generates one enhanced bead packet locally from the interview's EARS scenario.
 
-`clarity beads emit <session_id>` emits generated beads to `bd`. It currently fails closed (exit 9): bd emission requires validated local beads and explicit privacy consent, which is pending.
+`clarity beads emit <session_id> --privacy-consent` emits locally validated beads from a `SpecComplete` session to the current Beads database. Without `--privacy-consent`, emission fails closed (exit 9).
 
 `clarity sessions list [--limit <n>] [--after <cursor>]` lists sessions; limit is 1..=1000 (default 100) and `--after` accepts a cursor from a previous listing.
 

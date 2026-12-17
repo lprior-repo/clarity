@@ -398,51 +398,39 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
   interview::summary_with_live_lock(&store, command, session_id, &events)
 }
 
+fn confirmed_bd_mapping<'a>(
+  event: &'a EventEnvelope,
+  events: &'a [EventEnvelope],
+) -> Option<(&'a str, &'a str, &'a str)> {
+  let local_id = event.payload["local_bead_id"]
+    .as_str()
+    .filter(|id| !id.is_empty())?;
+  let bd_id = event.payload["bd_id"]
+    .as_str()
+    .filter(|id| !id.is_empty())?;
+  let content_hash = event.payload["request_event_id"]
+    .as_str()
+    .or_else(|| event.payload["bd_create_requested_event_id"].as_str())
+    .and_then(|id| {
+      events
+        .iter()
+        .find(|request| request.event_id == id && request.event_type == "BdCreateRequested")
+    })
+    .and_then(|request| request.payload["content_hash"].as_str())
+    .or_else(|| event.payload["content_hash"].as_str())?;
+  Some((local_id, bd_id, content_hash))
+}
+
 fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[EventEnvelope]) {
-  // §18A.1: refresh durable bd_mappings records from committed BdBeadCreated
-  // events so the bd_mappings keyspace carries a per-session mapping cache. The
-  // content hash comes from the BdCreateRequested payload that authorized the
-  // creation, not the sealed event hash. Best-effort; a write failure must not
-  // block the read-only status command.
-  for event in events
-    .iter()
-    .filter(|event| event.event_type == "BdBeadCreated")
-  {
-    let local_bead_id = event
-      .payload
-      .get("local_bead_id")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or(event.event_id.as_str());
-    let bd_id = event
-      .payload
-      .get("bd_id")
-      .and_then(serde_json::Value::as_str)
-      .unwrap_or(event.event_id.as_str());
-    // §18A.1: the mapping content hash derives from the BdCreateRequested
-    // payload that authorized the creation; fall back to the terminal event's
-    // own content hash, then to the event hash.
-    let request_event_id = event
-      .payload
-      .get("bd_create_requested_event_id")
-      .and_then(serde_json::Value::as_str);
-    let content_hash = request_event_id
-      .and_then(|request_id| {
-        events
-          .iter()
-          .find(|candidate| {
-            candidate.event_type == "BdCreateRequested" && candidate.event_id == request_id
-          })
-          .and_then(|request| request.payload.get("content_hash"))
-          .and_then(serde_json::Value::as_str)
-      })
-      .or_else(|| {
-        event
-          .payload
-          .get("content_hash")
-          .and_then(serde_json::Value::as_str)
-      })
-      .unwrap_or_else(|| event.event_hash.as_deref().unwrap_or("sha256:unsealed"));
-    let _ = store.write_bd_mapping(session_id, local_bead_id, bd_id, content_hash);
+  for event in events.iter().filter(|event| {
+    matches!(
+      event.event_type.as_str(),
+      "BdBeadCreated" | "BdBeadSkippedExisting"
+    )
+  }) {
+    if let Some((local_bead_id, bd_id, content_hash)) = confirmed_bd_mapping(event, events) {
+      let _ = store.write_bd_mapping(session_id, local_bead_id, bd_id, content_hash);
+    }
   }
   // §18A.1: refresh durable artifacts records from committed artifact-bearing
   // events so the artifacts keyspace carries a per-session artifact cache, with

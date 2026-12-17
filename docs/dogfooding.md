@@ -25,7 +25,7 @@ All profiles currently share the same 17 prompts. A profile labels the draft. It
 | 7 | Storage/projection failure: session not found (`SessionNotFound`), Fjall commit failed (`FjallCommitFailed`), idempotency-key collision (`IdempotencyKeyCollision`), storage corruption detected (`StorageCorruptionDetected`), unknown commit outcome (`CommitOutcomeUnknown`), projection out of sync (`ProjectionOutOfSync`), or CUE review setup failure (`ReviewUnavailable`) |
 | 8 | AI/provider failure: provider unavailable or an invalid AI response after retries. The current CLI drives the local deterministic `clarity-local` provider, so this code is reserved for real provider integrations |
 | 9 | Privacy/security failure: raw export or `beads emit` without a recorded consent event (`RawExportRequiresExplicitConsent`) |
-| 10 | `bd` emission failure: key collision (`BdKeyCollision`) or `bd` unavailable (`BdUnavailable`) |
+| 10 | `bd` emission failure: conflicting or ambiguous issue key (`BdKeyCollision`, `BdExistingIssueAmbiguous`), unusable inventory (`BdUnavailable`), or an unconfirmed create (`BdEmissionPartialFailure`) |
 | 11 | Recovery/degraded-state block: the session is in `RecoveredDegraded` and cannot complete the command (`RecoveredDegraded`) |
 | 12 | Interview exhausted: the repair budget is depleted and the session reached the terminal `InterviewExhausted` state (`InterviewExhausted`) |
 | 130 | Ctrl-C interrupted the run |
@@ -39,7 +39,7 @@ target/debug/clarity-web sessions list
 scripts/clarity-plan --resume SESSION_ID --output "$HOME/continued-plan"
 ```
 
-The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, unexpected end of input exits 1 and Ctrl-C exits 130. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
+The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, end of input before a complete line exits 3 without saving a partial answer, and Ctrl-C exits 130. LF and CRLF line endings don't count against the 64 KiB limit. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
 
 Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the returned `next_cursor` unchanged to `--after` for the next page. A malformed cursor returns `InvalidPage` and exit code 2.
 
@@ -50,6 +50,8 @@ After the 17 normal prompts, compilation may request a repair for a failed gate.
 To save a private draft from the current answers without responding to a pending repair, use `scripts/clarity-plan --resume SESSION_ID --draft-only --output NEW_DIRECTORY`. Saving a draft does not approve it for release.
 
 If another command has the same database open, the CLI returns `DatabaseAlreadyOpen` with exit code 6. Wait for the command to finish and resume the session. After an interruption, check `interview status SESSION_ID` before retrying. The answer may already have been saved even if the terminal did not display the next question. Never remove the database lock file to force a retry.
+
+If status reports that sanitized JSONL is out of sync, run `target/debug/clarity-web interview resume SESSION_ID --rebuild-projection`. The Fjall database remains authoritative; rebuilding does not change your pending question or saved answers.
 
 The final three prompts ask for testable requirements. For example, a CLI that saves plans might use these statements.
 
@@ -84,17 +86,19 @@ These scores use word counts, numbers and keywords. They cannot verify claims or
 
 The output directory contains `kirk.json` with 16 ordered sections and `spec.json` with three requirements. Each cites source event IDs. The runner also writes one proposed implementation task in `bead.json`. It checks all three artifacts against their CUE schemas before creating the output directory. If validation fails, fix the environment and resume the session to retry compilation. The runner validates and syncs all four files in a staging folder before publishing the folder in one rename.
 
-**Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. Raw export (`interview export SESSION_ID --raw`) requires an explicit privacy-consent event and returns `RawExportRequiresExplicitConsent` with exit code 9 while consent is unrecorded. No command records consent yet.
+**Keep the files private.** Answers, local drafts and the session database contain plaintext. Omit credentials and personal information. Set `CLARITY_FJALL_ROOT` consistently to choose a private database directory. The separate `interview export SESSION_ID` command saves only event metadata as JSONL and omits all answer payloads. `interview export SESSION_ID --raw --export-consent` records consent and includes private payloads. Without `--export-consent`, a raw export exits 9 with `RawExportRequiresExplicitConsent`.
 
-`gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns; a scored interview (questions 3 and 7 parsed) adds the antithesis and VORP gates. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. The draft still requires substantive review. Full scoring, independent reviewer approval and external issue emission remain unavailable. No interview is promoted to `SpecComplete`.
+`gates run SESSION_ID --draft` checks interview coverage, the three scenario gaps and the three requirement patterns; a scored interview (questions 3 and 7 parsed) adds the antithesis and VORP gates. Each result lists its source event IDs. Use `interview status SESSION_ID --json` to check partial progress. Without `--draft`, the command exits with code 4 while release gates are pending. A session can reach `SpecComplete` after local gates and CUE validation pass. That does not approve the draft for release or substitute for independent review.
 
 ## Review the implementation task
 
-Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change and acceptance criteria. Add `--json` for the full draft, schema hash, content hash and local ID. The command produces a draft in memory. Use `scripts/clarity-plan --resume SESSION_ID --output NEW_DIRECTORY` to validate and save it.
+Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change and acceptance criteria. Add `--json` for the full draft, schema hash, content hash and local ID. The command validates the bead with CUE. Use `scripts/clarity-plan --resume SESSION_ID --output NEW_DIRECTORY` to save it with the rest of the draft.
 
 The task maps one scenario to success and failure tests, research questions, implementation steps and verification checkpoints. Its source event IDs connect the proposal to the interview. The ID is stable for the same session, task, schema and payload.
 
-The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires a confirmed access decision, nonblank fixtures for both paths and no open clarifications. Each of the three required EARS lists must contain at least one requirement. Test names and instructions describe proposed work. They provide no proof that a test exists or passed. `clarity-web beads emit SESSION_ID` prepares the privacy-consented emission; without a recorded consent event it returns `RawExportRequiresExplicitConsent` with exit code 9. No issue is sent to an external tracker.
+The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires a confirmed access decision, nonblank fixtures for both paths and no open clarifications. Each of the three required EARS lists must contain at least one requirement. Test names and instructions describe proposed work. They provide no proof that a test exists or passed.
+
+To file the validated task from a `SpecComplete` session, check that `bd` points to the intended Beads database and run `clarity-web beads emit SESSION_ID --privacy-consent`. Without this flag the command exits 9 and creates nothing. An unchanged retry checks for the same issue key and content and skips a matching issue. If creation could not be confirmed, retry in the same Beads database so Clarity can reconcile the existing issue before attempting another create.
 
 ## Verify locally
 
@@ -104,6 +108,8 @@ moon run clarity-web:quick
 ```
 
 The Rust integration tests run through Moon and use temporary sessions to check interruption, revision, scoring, evidence, packaging and CUE validation. Run the integration tests with CUE on PATH. Packaging rebuilds the committed HEAD in a clean checkout. Commit intended changes before running `tests/local-kit.sh` with `CUE_ARCHIVE` set.
+
+With `bd` on PATH, run the opt-in emission check against a temporary Beads database: `moon run clarity-web:test -- --exclude e2e-tests --test dogfood -- --ignored emits_and_reconciles_real_beads_issue`.
 
 Run the focused checks or build and verify a relocatable Linux archive with the following commands. The archive test runs the same Rust test against the extracted files with a minimal PATH.
 

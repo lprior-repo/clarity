@@ -6,6 +6,7 @@ use super::{
 use std::path::Path;
 
 const CMD: &str = "beads generate";
+const EMIT: &str = "beads emit";
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
 const TASK: &str = "scenario";
 const TEST: &str = "moon run clarity-web:test";
@@ -362,38 +363,82 @@ fn build_bead_bundle(
   })
 }
 
-/// Run a `bd` subcommand and capture stdout, mapping any failure to the stable
-/// `BdUnavailable` taxonomy error (§24). Emission is the only command surface
-/// that touches `bd`; failure never rolls back prior successes (§23).
-fn run_bd(args: &[&str]) -> Result<String, CliFailure> {
-  let output = std::process::Command::new("bd").args(args).output();
-  match output {
-    Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).to_string()),
-    Ok(out) => Err(failure(
-      CMD,
-      "",
-      10,
-      "BdUnavailable",
-      &format!(
-        "bd {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr).trim()
-      ),
-    )),
-    Err(e) => Err(failure(
-      CMD,
-      "",
-      10,
-      "BdUnavailable",
-      &format!("bd binary unavailable: {e}"),
-    )),
+#[derive(serde::Deserialize)]
+struct BdIssue {
+  id: String,
+  description: String,
+  metadata: Option<BdMetadata>,
+}
+
+#[derive(serde::Deserialize)]
+struct BdMetadata {
+  content_hash: Option<String>,
+}
+
+impl BdIssue {
+  fn has_key(&self, key: &str) -> bool {
+    self
+      .description
+      .lines()
+      .any(|line| line.strip_prefix("Clarity-Bead-Key: ") == Some(key))
   }
+
+  fn has_id(&self) -> bool {
+    !self.id.is_empty() && !self.id.chars().any(|c| c.is_control() || c.is_whitespace())
+  }
+
+  fn has_content_hash(&self, expected: &str) -> bool {
+    self
+      .metadata
+      .as_ref()
+      .and_then(|metadata| metadata.content_hash.as_deref())
+      == Some(expected)
+  }
+}
+
+fn bd_unavailable(id: &str, operation: &str, reason: &str) -> CliFailure {
+  failure(
+    EMIT,
+    id,
+    10,
+    "BdUnavailable",
+    &format!("bd {operation}: {reason}"),
+  )
+}
+
+fn parse_bd<T: serde::de::DeserializeOwned>(
+  id: &str,
+  operation: &str,
+  stdout: &[u8],
+) -> Result<T, CliFailure> {
+  serde_json::from_slice(stdout).map_err(|_| bd_unavailable(id, operation, "invalid JSON response"))
+}
+
+fn run_bd<T: serde::de::DeserializeOwned>(
+  id: &str,
+  operation: &str,
+  args: &[&str],
+) -> Result<T, CliFailure> {
+  let output = std::process::Command::new("bd")
+    .arg(operation)
+    .args(args)
+    .arg("--json")
+    .output()
+    .map_err(|error| bd_unavailable(id, operation, &format!("could not start: {error}")))?;
+  if !output.status.success() {
+    return Err(bd_unavailable(
+      id,
+      operation,
+      &format!("process failed ({})", output.status),
+    ));
+  }
+  parse_bd(id, operation, &output.stdout)
 }
 
 /// Append one bd-emission event envelope with the §19A.6 payload and a
 /// seq-derived idempotency key (§19A.7).
 fn bd_event(id: &str, seq: u64, event_type: &str, state: &str, payload: Value) -> EventEnvelope {
-  let mut event = super::session_event(id, seq, event_type, CMD, state);
+  let mut event = super::session_event(id, seq, event_type, EMIT, state);
   event.payload = payload;
   // §19A.1 actor taxonomy (User|AiProvider|Reviewer|System|Bd): bd-emission events
   // originate from the bd side effect, so actor is "Bd" (not the non-member
@@ -403,34 +448,16 @@ fn bd_event(id: &str, seq: u64, event_type: &str, state: &str, payload: Value) -
   event
 }
 
-/// Scan bd for issues carrying the Clarity-Bead-Key (§23 step 1). Returns the
-/// matching issues as (`bd_id`, `content_hash`) pairs parsed from metadata.
-fn scan_bd_by_key(id: &str, local_bead_id: &str) -> Result<Vec<(String, String)>, CliFailure> {
-  let raw = run_bd(&["list", "--json", "--all", "--desc-contains", local_bead_id])?;
-  let issues: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
-  let mut matches = Vec::new();
-  for issue in issues {
-    let description = issue
-      .get("description")
-      .and_then(Value::as_str)
-      .unwrap_or("");
-    if !description.contains(local_bead_id) {
-      continue;
-    }
-    let bd_id = issue
-      .get("id")
-      .and_then(Value::as_str)
-      .unwrap_or("")
-      .to_string();
-    let content_hash = issue
-      .get("metadata")
-      .and_then(|m| m.get("content_hash"))
-      .and_then(Value::as_str)
-      .unwrap_or("")
-      .to_string();
-    matches.push((bd_id, content_hash));
+fn scan_bd_by_key(id: &str, local_bead_id: &str) -> Result<Vec<BdIssue>, CliFailure> {
+  let mut matches: Vec<BdIssue> = run_bd(
+    id,
+    "list",
+    &["--all", "--limit", "0", "--desc-contains", local_bead_id],
+  )?;
+  matches.retain(|issue| issue.has_key(local_bead_id));
+  if matches.iter().any(|issue| !issue.has_id()) {
+    return Err(bd_unavailable(id, "list", "matching issue has no valid ID"));
   }
-  let _ = id;
   Ok(matches)
 }
 
@@ -490,10 +517,9 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
     "Private task draft {}\n{}\n\nProposed change\n{}\n\nAcceptance criteria\n- {}\n- {}\n- {}\n\nReview permissions, scope and estimates before implementation. Use --json for the full task.",
     bundle.name, redact_str(s.scope), redact_str(s.solution), redact_str(s.invariant), redact_str(s.event), redact_str(s.unwanted)
   );
-  out.warnings.push(
-    "Private draft. Use clarity-plan --output for CUE validation. No external issue created."
-      .into(),
-  );
+  out
+    .warnings
+    .push("Private draft. Use clarity-plan --output to save it. No external issue created.".into());
   Ok(out)
 }
 
@@ -516,7 +542,6 @@ fn emit_consent_gate(
   all: &[EventEnvelope],
   consent: bool,
 ) -> Result<&'static str, CliFailure> {
-  const EMIT: &str = "beads emit";
   let current = super::reducer_current_state(all);
   let now = chrono::Utc::now().to_rfc3339();
   let decision = clarity_web::reducer::reduce(
@@ -650,88 +675,79 @@ fn bd_create_branch(
     skipped: Vec::new(),
     failed: Vec::new(),
   };
-  match run_bd(&[
+  let created = run_bd(
+    ctx.id,
     "create",
-    title,
-    "--type",
-    "task",
-    "--priority",
-    "2",
-    "--description",
-    &description,
-    "--metadata",
-    &metadata,
-  ]) {
-    Ok(raw) => {
-      let parsed: Value = serde_json::from_str(&raw).unwrap_or_default();
-      let bd_id = parsed
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    &[
+      title,
+      "--type",
+      "task",
+      "--priority",
+      "2",
+      "--description",
+      &description,
+      "--metadata",
+      &metadata,
+    ],
+  )
+  .and_then(|issue: BdIssue| confirm_bd_create(ctx.id, bundle, issue));
+  match created {
+    Ok(bd_id) => {
       ctx.append(
         "BdBeadCreated",
         state_str,
         json!({
           "kind": "bd-terminal",
-          "bd_create_requested_event_id": requested.event_id,
+          "request_event_id": requested.event_id,
           "bd_id": bd_id,
           "local_bead_id": bundle.local_bead_id,
           "content_hash": bundle.content_hash,
+          "result": "created",
         }),
       )?;
-      // §18A.1: persist the durable bd_mappings record keyed by local bead id;
-      // the content hash comes from the BdCreateRequested payload that
-      // authorized the creation. Best-effort: a keyspace failure must not
-      // block the event log.
-      let mapping_content_hash = requested
-        .payload
-        .get("content_hash")
-        .and_then(Value::as_str)
-        .unwrap_or(bundle.content_hash.as_str());
       let _ =
         ctx
           .store
-          .write_bd_mapping(ctx.id, &bundle.local_bead_id, &bd_id, mapping_content_hash);
+          .write_bd_mapping(ctx.id, &bundle.local_bead_id, &bd_id, &bundle.content_hash);
       counts
         .created
         .push(json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id}));
     }
     Err(e) => {
-      counts
-        .failed
-        .push(json!({"error": e.error_code, "local_bead_id": bundle.local_bead_id}));
+      counts.failed.push(
+        json!({"error": e.error_code, "message": e.message, "local_bead_id": bundle.local_bead_id}),
+      );
     }
   }
   Ok(counts)
 }
 
-/// §23 steps 2-4: an existing bd issue matches the key. Skip on an exact
-/// content match, fail `BdKeyCollision` on differing content, and fail
-/// `BdExistingIssueAmbiguous` when multiple issues share the key.
+fn confirm_bd_create(id: &str, bundle: &BeadBundle, issue: BdIssue) -> Result<String, CliFailure> {
+  if issue.has_id()
+    && issue.has_key(&bundle.local_bead_id)
+    && issue.has_content_hash(&bundle.content_hash)
+  {
+    Ok(issue.id)
+  } else {
+    Err(bd_unavailable(
+      id,
+      "create",
+      "response does not identify the requested issue",
+    ))
+  }
+}
+
 fn bd_existing_branch(
   ctx: &mut EmitCtx<'_>,
   state_str: &str,
   bundle: &BeadBundle,
-  matches: &[(String, String)],
+  issue: &BdIssue,
+  request_id: &str,
 ) -> Result<EmitCounts, CliFailure> {
-  if matches.len() > 1 {
+  let bd_id = &issue.id;
+  if !issue.has_content_hash(&bundle.content_hash) {
     return Err(failure(
-      "beads emit",
-      ctx.id,
-      10,
-      "BdExistingIssueAmbiguous",
-      &format!(
-        "bd has {} issues carrying Clarity-Bead-Key {}",
-        matches.len(),
-        bundle.local_bead_id
-      ),
-    ));
-  }
-  let (bd_id, content_hash) = &matches[0];
-  if content_hash != &bundle.content_hash {
-    return Err(failure(
-      "beads emit",
+      EMIT,
       ctx.id,
       10,
       "BdKeyCollision",
@@ -748,8 +764,9 @@ fn bd_existing_branch(
       "kind": "bd-terminal",
       "bd_id": bd_id,
       "local_bead_id": bundle.local_bead_id,
-      "content_hash": content_hash,
-      "scan_evidence": "bd list --desc-contains key; metadata content_hash match",
+      "content_hash": bundle.content_hash,
+      "request_event_id": request_id,
+      "result": "skipped",
     }),
   )?;
   // §18A.1: persist the durable bd_mappings record for the already-existing
@@ -757,7 +774,7 @@ fn bd_existing_branch(
   // event log.
   let _ = ctx
     .store
-    .write_bd_mapping(ctx.id, &bundle.local_bead_id, bd_id, content_hash);
+    .write_bd_mapping(ctx.id, &bundle.local_bead_id, bd_id, &bundle.content_hash);
   Ok(EmitCounts {
     created: Vec::new(),
     skipped: vec![json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id})],
@@ -806,12 +823,55 @@ fn emit_terminal(
   }))
 }
 
-/// `clarity beads emit <session_id> --privacy-consent` (§23): emit the locally
-/// validated, redacted enhanced bead to `bd` only after explicit privacy
-/// consent. Idempotent per §23: scan bd by `Clarity-Bead-Key`, skip a
-/// content-matching existing issue, fail `BdKeyCollision` on a differing-content
-/// match, and record `BdEmitPartial` when emission is incomplete so a retry
-/// emits only the missing beads.
+fn reconcile_bd_issue(
+  ctx: &mut EmitCtx<'_>,
+  state: &str,
+  bundle: &BeadBundle,
+  [consent, started]: &[EventEnvelope; 2],
+) -> Result<EmitCounts, CliFailure> {
+  let matches = scan_bd_by_key(ctx.id, &bundle.local_bead_id)?;
+  match matches.as_slice() {
+    [] => bd_create_branch(ctx, state, bundle, &consent.event_id),
+    [issue] => bd_existing_branch(ctx, state, bundle, issue, &started.event_id),
+    many => Err(failure(
+      EMIT,
+      ctx.id,
+      10,
+      "BdExistingIssueAmbiguous",
+      &format!(
+        "bd has {} issues carrying Clarity-Bead-Key {}",
+        many.len(),
+        bundle.local_bead_id
+      ),
+    )),
+  }
+}
+
+fn finish_bd_emission(
+  ctx: &mut EmitCtx<'_>,
+  state: &str,
+  bundle: &BeadBundle,
+  pair: &[EventEnvelope; 2],
+) -> Result<(EmitCounts, Value), CliFailure> {
+  match reconcile_bd_issue(ctx, state, bundle, pair) {
+    Ok(counts) => emit_terminal(ctx, state, &counts).map(|data| (counts, data)),
+    Err(error) if error.exit_code == 10 => {
+      ctx.append(
+        "BdEmitFailed",
+        state,
+        json!({
+          "kind": "bd-terminal",
+          "request_event_id": pair[1].event_id,
+          "local_bead_id": bundle.local_bead_id,
+          "result": "failed",
+        }),
+      )?;
+      Err(error)
+    }
+    Err(error) => Err(error),
+  }
+}
+
 pub fn emit(id: &str, consent: bool) -> Output {
   emit_at(&super::trusted_repo_root(), id, consent)
 }
@@ -819,7 +879,6 @@ pub fn emit(id: &str, consent: bool) -> Output {
 /// Body of [`emit`] with the trust root injected so tests can stage a regressed
 /// schema. The manifest check runs before consent, session lookup, or any bd call.
 fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
-  const EMIT: &str = "beads emit";
   super::verify_schema_manifest_at(repo_root, EMIT, id)?;
   let all = complete_answers(EMIT, id)?;
   let events = super::repair::effective_interview(&all);
@@ -861,19 +920,14 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
     id,
     seq: seq0 + 2,
   };
-  let result = (|| {
-    let matches = scan_bd_by_key(id, &bundle.local_bead_id)?;
-    let counts = if matches.is_empty() {
-      bd_create_branch(&mut ctx, state_str, &bundle, &pair[0].event_id)?
-    } else {
-      bd_existing_branch(&mut ctx, state_str, &bundle, &matches)?
-    };
-    let data = emit_terminal(&mut ctx, state_str, &counts)?;
-    Ok::<_, CliFailure>((counts, data))
-  })();
+  let result = finish_bd_emission(&mut ctx, state_str, &bundle, &pair);
   super::refresh_projection(&store, id, Some(&mut ctx.guard));
   drop(ctx);
-  let (counts, mut data) = result?;
+  let (counts, mut data) = result.map_err(|error| match store.load_events(id) {
+    Ok(committed) => super::bind_failure(error, &committed),
+    Err(_) => error,
+  })?;
+  let committed = super::load(&store, EMIT, id)?;
   if let Some(m) = data.as_object_mut() {
     m.insert("local_bead_id".into(), json!(bundle.local_bead_id));
     m.insert("content_hash".into(), json!(bundle.content_hash));
@@ -891,20 +945,24 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
     );
   }
   if !counts.failed.is_empty() {
-    return Err(failure(
+    let detail = counts
+      .failed
+      .first()
+      .and_then(|entry| entry["message"].as_str())
+      .unwrap_or("bd did not confirm creation");
+    let mut error = failure(
       EMIT,
       id,
       10,
       "BdEmissionPartialFailure",
-      &format!(
-        "Partial bd emission: {} created, {} skipped, {} failed. Retry to emit only the missing beads.",
-        counts.created.len(),
-        counts.skipped.len(),
-        counts.failed.len()
-      ),
-    ));
+      &format!("Issue creation was not confirmed: {detail}."),
+    );
+    error.remediation = Some(
+      "Retry in the same Beads database. Clarity checks the issue key before creating again."
+        .into(),
+    );
+    return Err(super::bind_failure(error, &committed));
   }
-  let committed = super::load(&store, EMIT, id)?;
   let mut out = super::summary_with_live_lock(&store, EMIT, id, &committed)?;
   out.state = Some(state_str);
   out.data = data;
@@ -965,6 +1023,64 @@ mod tests {
       .expect("regressed enhanced-bead schema must fail closed");
     assert_eq!(err.error_code, "SchemaTrustManifestMismatch");
   }
+  #[test]
+  fn bd_inventory_rejects_malformed_rows_instead_of_allowing_creation() {
+    for input in [
+      b"unexpected stdout".as_slice(),
+      b"{}",
+      b"[{\"id\":\"missing-description\"}]",
+      b"[null]",
+    ] {
+      let error = parse_bd::<Vec<BdIssue>>("sid", "list", input)
+        .err()
+        .unwrap();
+      assert_eq!(
+        (error.command, error.exit_code, error.error_code),
+        (EMIT, 10, "BdUnavailable")
+      );
+      assert_eq!(error.session_id.as_deref(), Some("sid"));
+    }
+    assert!(parse_bd::<Vec<BdIssue>>("sid", "list", b"[]")
+      .unwrap()
+      .is_empty());
+  }
+
+  #[test]
+  fn create_requires_id_exact_key_and_matching_content_hash() {
+    let bundle = BeadBundle {
+      bead: json!({}),
+      name: "scenario".into(),
+      schema_hash: canonical_sha256(b"schema"),
+      content_hash: canonical_sha256(b"bead"),
+      local_bead_id: canonical_sha256(b"key"),
+      findings: Vec::new(),
+    };
+    let key = format!("Clarity-Bead-Key: {}", bundle.local_bead_id);
+    let response = |id: &str, description: &str, hash: &str| {
+      let body = json!({"id": id, "description": description, "metadata": {"content_hash": hash}});
+      let issue = parse_bd("sid", "create", &serde_json::to_vec(&body).unwrap()).unwrap();
+      confirm_bd_create("sid", &bundle, issue)
+    };
+    assert_eq!(
+      response("smoke-abc", &key, &bundle.content_hash).unwrap(),
+      "smoke-abc"
+    );
+    let wrong_key = format!("{key}a");
+    for (id, description, hash) in [
+      ("", key.as_str(), bundle.content_hash.as_str()),
+      ("wrong id", key.as_str(), bundle.content_hash.as_str()),
+      (
+        "smoke-abc",
+        wrong_key.as_str(),
+        bundle.content_hash.as_str(),
+      ),
+      ("smoke-abc", key.as_str(), "wrong-content"),
+    ] {
+      let error = response(id, description, hash).unwrap_err();
+      assert_eq!(error.error_code, "BdUnavailable");
+    }
+  }
+
   #[test]
   fn bd_mapping_conflict_blocks_emission_on_hash_mismatch() {
     // §18A.1: a durable bd_mapping whose content hash disagrees with the

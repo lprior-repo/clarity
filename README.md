@@ -55,10 +55,10 @@ Design constraints:
 
 The pipeline drives an EARS interview → `KirkContract16` → enhanced bead:
 
-1. `clarity-plan` runs the interview. Each answer is one line of up to 8 KiB, saved before the next question; `/pause` stops and prints a resume command.
+1. `clarity-plan` runs the interview. Each answer is one UTF-8 line of up to 64 KiB, excluding the line ending. Each complete answer is saved before the next question; `/pause` stops and prints a resume command.
 2. `clarity-web gates run --draft SESSION_ID` checks interview coverage, scenario gaps and requirement patterns. It never certifies release readiness.
 3. `clarity-web spec compile SESSION_ID` produces the CUE-validated spec (`schemas/clarity-spec.cue`).
-4. `clarity-web beads generate` / `beads emit SESSION_ID` produce the enhanced bead (`schemas/enhanced-bead.cue`).
+4. `clarity-web beads generate SESSION_ID` validates the enhanced bead locally (`schemas/enhanced-bead.cue`). Use `beads emit SESSION_ID --privacy-consent` only to create an issue in the intended Beads database.
 5. `clarity-web sessions list` pages through saved sessions (`--limit`, `--after`).
 
 ## Architecture
@@ -115,7 +115,8 @@ The web UI is a React 19 / Next.js app under [`refactor code/`](./refactor%20cod
 
 - **Rust**: 1.90 or newer (Fjall requires it); the verified toolchain is Rust 1.97.0-nightly with Cargo, rustfmt and Clippy
 - **Moon**: 2.6.9 or newer
-- **CUE**: 0.18.0, required only for validating saved drafts and reviewer reports
+- **CUE**: 0.18.0, required for spec and bead validation, saved drafts, and reviewer reports
+- **Beads (`bd`)**: required only to emit issues
 
 ```bash
 rustc --version && cargo --version
@@ -146,7 +147,7 @@ moon run clarity-web:build
 scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 ```
 
-Choose a new output directory under an existing parent. Omit `--output` to print the draft in the terminal without running CUE. Each answer is one line; enter `/pause` to save your place and continue later with the printed resume command. See the [dogfooding guide](docs/dogfooding.md) for scoring, revisions and review.
+Choose a new output directory under an existing parent. Omit `--output` to print the draft in the terminal instead of saving files. Each answer is one line; enter `/pause` to save your place and continue later with the printed resume command. See the [dogfooding guide](docs/dogfooding.md) for scoring, revisions and review.
 
 ### 4. Verify it works
 
@@ -213,13 +214,14 @@ clarity-web [--json] <command>
 - `interview start --profile <PROFILE>` — start a session (profiles: `rust-cli`, `rust-library`, `rust-web-service`, `rust-async-service`, `rust-storage`, `rust-ui`, `rust-refactor`)
 - `interview answer SESSION_ID [--expected-seq N]` — read one answer from stdin
 - `interview revise SESSION_ID --question N --expected-seq N` — new session with one replaced answer
-- `interview resume SESSION_ID` — continue a partial session
-- `interview status SESSION_ID` — show session state and sequence
-- `interview export SESSION_ID [--raw]` — export the session
+- `interview resume SESSION_ID [--rebuild-projection]` — continue a session; rebuild missing or stale sanitized JSONL when requested
+- `interview status SESSION_ID` — show session state, prompt sequence, and projection status
+- `interview export SESSION_ID [--raw --export-consent]` — export metadata by default; include private payloads only with explicit consent
 - `interview abort SESSION_ID` — abort a session
 - `gates run SESSION_ID [--draft]` — coverage, scenario gaps and requirement patterns
 - `spec compile SESSION_ID` — compile the CUE-validated spec
-- `beads generate SESSION_ID` / `beads emit SESSION_ID` — produce the enhanced bead
+- `beads generate SESSION_ID` — generate a locally validated enhanced bead
+- `beads emit SESSION_ID --privacy-consent` — create or verify the matching issue in Beads
 - `sessions list [--limit N] [--after CURSOR]` — page through saved sessions
 
 `scripts/clarity-plan` and `scripts/clarity-review` are thin wrappers around the `clarity-plan` and `clarity-review` binaries; `scripts/package-local` builds the offline Linux kit.
