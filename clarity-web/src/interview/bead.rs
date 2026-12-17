@@ -281,15 +281,8 @@ impl BeadBundle {
   }
 
   fn validate(&self, cmd: &'static str, id: &str) -> Result<(), CliFailure> {
-    super::cue_vet(&self.bead, SCHEMA, "#ClarityEnhancedBead").map_err(|detail| {
-      failure(
-        cmd,
-        id,
-        5,
-        "SchemaValidationFailed",
-        &format!("enhanced bead failed CUE validation: {detail}"),
-      )
-    })
+    super::cue_vet(&self.bead, SCHEMA, "#ClarityEnhancedBead")
+      .map_err(|error| error.into_failure(cmd, id, "enhanced bead"))
   }
 }
 

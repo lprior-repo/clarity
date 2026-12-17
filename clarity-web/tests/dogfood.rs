@@ -841,11 +841,77 @@ async fn answer_and_revision_preserve_prompt_on_incomplete_or_invalid_input() ->
   Ok(())
 }
 
-/// §23/§26.10 fail-closed: `beads generate` runs the real CUE validation of the
-/// enhanced bead and must reject with exit 5 `SchemaValidationFailed` when the
-/// validation cannot pass, committing no `EnhancedBeadsValidated` evidence. A
-/// session with complete answers and clean draft gates still fails closed while
-/// `cue` is unavailable, then succeeds once validation can run.
+#[tokio::test]
+async fn terminal_draft_can_resume_after_cue_is_restored() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  fill(&db, sid).await?;
+  let status = ["interview", "status", sid];
+  let before = db.ok(&status).await?;
+  let empty_path = tmp.path().join("without cue");
+  tokio::fs::create_dir(&empty_path).await?;
+  let args = ["--resume", sid];
+  let rejected = db
+    .process_env(
+      PLAN,
+      &args,
+      "",
+      &[("PATH", empty_path.to_str().context("empty PATH")?)],
+    )
+    .await?;
+  assert_eq!(rejected.status.code(), Some(7), "{rejected:?}");
+  let error = String::from_utf8(rejected.stderr)?;
+  assert!(
+    error.contains("CueUnavailable") && error.contains("Install CUE"),
+    "{error}"
+  );
+  let printed = String::from_utf8(rejected.stdout)?;
+  assert!(
+    printed.contains(sid) && !printed.contains("Private draft for"),
+    "{printed}"
+  );
+  let after = db.ok(&status).await?;
+  assert_eq!(after["state"], before["state"]);
+  assert_eq!(after["last_seq"], before["last_seq"]);
+  assert_eq!(after["data"]["question_counts"]["answered"], 17);
+  assert_eq!(after["data"]["artifacts"], before["data"]["artifacts"]);
+  let pending = db.events(sid)?;
+  let request = pending
+    .iter()
+    .find(|event| event.event_type == "ArtifactCompileRequested")
+    .context("saved compile request")?;
+  assert!(!pending.iter().any(|event| matches!(
+    event.event_type.as_str(),
+    "CueSpecValidated" | "EnhancedBeadsValidated" | "SpecCompleted"
+  )));
+
+  let printed = db.plan(&args, "").await?;
+  assert!(
+    printed.contains(&format!("Private draft for {sid}")),
+    "{printed}"
+  );
+  assert!(REQUIREMENTS
+    .iter()
+    .all(|requirement| printed.contains(requirement)));
+  assert_eq!(db.ok(&status).await?["state"], "SpecComplete");
+  let completed = db.events(sid)?;
+  assert_eq!(
+    completed
+      .iter()
+      .filter(|event| event.event_type == "ArtifactCompileRequested")
+      .collect::<Vec<_>>(),
+    [request]
+  );
+  assert!(completed
+    .iter()
+    .any(|event| event.event_type == "CueSpecValidated" && event.seq > request.seq));
+  Ok(())
+}
+
 #[tokio::test]
 async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
   let tmp = tempfile::tempdir()?;
@@ -861,13 +927,13 @@ async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
     .run_with(
       &["beads", "generate", &sid],
       "",
-      5,
+      7,
       &[("PATH", "/nonexistent")],
     )
     .await?;
   assert_eq!(
     field(&rejected, "/error/error_code")?,
-    "SchemaValidationFailed",
+    "CueUnavailable",
     "generation must fail closed when CUE validation cannot run"
   );
   // Fail closed means no bead-validation event reached the committed log.

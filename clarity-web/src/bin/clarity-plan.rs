@@ -21,14 +21,20 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(about = "Guide a private local interview with a checkpoint after each answer.")]
+#[command(
+  about = "Guide a private local interview with a checkpoint after each answer.",
+  after_help = "Compiling a new draft requires CUE on PATH, even when printing to the terminal."
+)]
 struct Args {
   #[arg(long, conflicts_with = "resume")]
   profile: Option<String>,
   #[arg(long, value_name = "SESSION_ID")]
   resume: Option<String>,
-  /// Validate and save the private draft with CUE. Omit to print without CUE.
-  #[arg(long, value_name = "NEW_DIRECTORY")]
+  #[arg(
+    long,
+    value_name = "NEW_DIRECTORY",
+    help = "Save the CUE-validated draft to a new directory instead of printing it"
+  )]
   output: Option<PathBuf>,
   /// Save a draft from the current answers without asking outstanding repair questions.
   #[arg(long, requires_all = ["resume", "output"], conflicts_with = "revise")]

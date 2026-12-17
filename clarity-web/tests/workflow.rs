@@ -163,7 +163,7 @@ fn invalid_output_parent_fails_before_opening_a_session() -> Result<()> {
 }
 
 #[test]
-fn missing_cue_blocks_only_saved_drafts_before_opening_a_session() -> Result<()> {
+fn saved_plans_preflight_cue_but_interviews_can_start_without_it() -> Result<()> {
   let root = tempfile::tempdir()?;
   let db = root.path().join("db");
   let plan = || {
@@ -184,11 +184,16 @@ fn missing_cue_blocks_only_saved_drafts_before_opening_a_session() -> Result<()>
     let out = plan().arg("--output").arg(&draft).output()?;
     assert_eq!(out.status.code(), Some(7), "{out:?}");
     let msg = String::from_utf8(out.stderr)?;
-    assert!(msg.contains("CUE") && msg.contains("offline kit"), "{msg}");
+    assert!(
+      msg.contains("Install CUE") && msg.contains("offline kit"),
+      "{msg}"
+    );
+    assert!(!msg.contains("omit --output"), "{msg}");
     assert!(!db.try_exists()?);
     assert!(!draft.try_exists()?);
   }
   let out = plan().output()?;
+  assert_eq!(out.status.code(), Some(3), "{out:?}");
   assert!(String::from_utf8(out.stdout)?.contains("Resume with "));
   Ok(())
 }

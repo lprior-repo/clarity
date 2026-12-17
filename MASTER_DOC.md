@@ -455,7 +455,7 @@ Errors printed in either human or JSON form shall include:
 | 4 | Hard gate failure | `GateScoreBelowThreshold`, missing required evidence |
 | 5 | Schema/artifact validation failure | CUE validation failed, KIRK16 invalid |
 | 6 | Lock/concurrency failure | `SessionLockAlreadyHeld`, `SessionLockOwnerMismatch` |
-| 7 | Storage/event failure | Fjall commit failure, event sequence conflict |
+| 7 | Storage/event or local tool setup failure | Fjall commit failure, event sequence conflict, `CueUnavailable` |
 | 8 | AI/provider failure | provider unavailable, invalid AI response after retries |
 | 9 | Security/privacy failure | secret detected, unsafe export path, raw consent missing |
 | 10 | `bd` emission failure | `BdUnavailable`, partial emission, key collision |
@@ -656,8 +656,8 @@ The reducer shall not transition to `SpecComplete` unless all SpecComplete accep
 | `/done` | `Interviewing`, `RepairQuestioning` | `PhaseCompleted` or `NormalQuestioningFrozen` | gate calculations, reviewer panel, artifact compilation only after request events | reviewer/gate/artifact events | `Reviewing`, `RepairQuestioning`, `SpecComplete`, or `InterviewExhausted` | `GateScoreBelowThreshold`, `ReviewerFailed` |
 | `/skip` | `Interviewing`, `RepairQuestioning` | `SkipAttempted` | none required | replacement question or reviewer escalation event | same state or `RepairQuestioning` | `SkipLimitExceeded` |
 | `gates run` | all non-aborted states | none unless a recheck is requested | deterministic gate calculation | `GatePassed`, `GateFailed`, `GateRecheckRequested` | unchanged unless exhaustion/completion criteria met | `SchemaValidationFailed` |
-| `spec compile` | `Reviewing`, `RepairQuestioning`, `Interviewing` after `/done`, not degraded | `ArtifactCompileRequested` | compile KIRK16 and CUE artifacts | `KirkCompiled`, `CueSpecCompiled`, `CueSpecValidated` | unchanged unless bead criteria also complete | `ArtifactGenerationIncomplete`, `SchemaValidationFailed` |
-| `beads generate` | artifact-ready states, not degraded | `BeadGenerationRequested` | generate local enhanced bead artifacts | `EnhancedBeadsGenerated`, `EnhancedBeadsValidated` | `SpecComplete` only if all gates/reviewers/artifacts pass | `SchemaValidationFailed`, `ArtifactGenerationIncomplete` |
+| `spec compile` | `Reviewing`, `RepairQuestioning`, `Interviewing` after `/done`, not degraded | `ArtifactCompileRequested` | compile KIRK16 and CUE artifacts | `KirkCompiled`, `CueSpecCompiled`, `CueSpecValidated` | unchanged unless bead criteria also complete | `ArtifactGenerationIncomplete`, `SchemaValidationFailed`, `CueUnavailable` |
+| `beads generate` | artifact-ready states, not degraded | `BeadGenerationRequested` | generate local enhanced bead artifacts | `EnhancedBeadsGenerated`, `EnhancedBeadsValidated` | `SpecComplete` only if all gates/reviewers/artifacts pass | `SchemaValidationFailed`, `ArtifactGenerationIncomplete`, `CueUnavailable` |
 | `beads emit` | `SpecComplete` | `BdEmitStarted`, `BdCreateRequested` per missing bead before each create | `bd create` shell command | `BdBeadCreated`, `BdBeadSkippedExisting`, `BdEmitPartial`, `BdEmitCompleted`, `BdEmitFailed` | `SpecComplete` | `RawExportRequiresExplicitConsent`, `BdKeyCollision`, `BdUnavailable` |
 | `interview abort` | any non-terminal | `InterviewAborted`, `SessionLockReleased` | none | none | `Aborted` | `SessionLockOwnerMismatch` |
 | `interview export` | any state with committed events | `RawExportRequested` for raw export; none for sanitized unless export audit enabled | write export file | `RawExportWritten` or `SanitizedExportWritten` | unchanged | `RawExportRequiresExplicitConsent`, `UnsafePathRejected` |
@@ -668,7 +668,7 @@ If all six reviewers pass but any hard gate fails, the session shall not enter `
 
 If a reviewer fails and emits no `required_questions`, the output is schema-invalid unless it marks each blocking finding as `unrecoverable: true` with deterministic evidence. Unrecoverable blocking findings transition to `InterviewExhausted` after recording `ReviewerFailed`.
 
-If an artifact compiles but validation fails, the artifact may be retained as failed evidence, but it shall not satisfy the artifact gate. The session remains in the previous non-terminal state and reports `SchemaValidationFailed`.
+If CUE rejects a compiled artifact, the artifact may be retained as failed evidence, but it shall not satisfy the artifact gate. The session remains in the previous non-terminal state and reports `SchemaValidationFailed`. If CUE cannot run, the system reports `CueUnavailable` without satisfying the artifact gate. Restore CUE and retry the same session.
 
 If JSONL projection fails after a successful canonical commit, the reducer shall keep the canonical transition and mark projection out of sync. Projection status shall never block `SpecComplete` when it is explicitly marked out of sync and canonical state is intact.
 
@@ -2004,6 +2004,8 @@ The Rust error enum should include at least these variants.
 ### Gate and Artifact Errors
 
 `SchemaValidationFailed { artifact_kind, schema_version, schema_hash, errors }`
+
+`CueUnavailable`: CUE could not run validation. Restore CUE and retry the same session.
 
 `UnsupportedSchemaVersion { artifact_kind, found, supported }`
 

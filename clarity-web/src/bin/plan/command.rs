@@ -91,17 +91,19 @@ impl Runner {
     } else {
       eprint!("{}", String::from_utf8_lossy(&output.stderr));
     }
-    match text("/error/error_code") {
-      Some("InvalidAnswer") => return Err(Failure::Retry),
-      Some("CommitOutcomeUnknown") => {
-        if let Some(id) = text("/session_id") {
-          eprintln!("Check session {id}");
-        }
-        if let Some(hint) = text("/error/remediation") {
-          eprintln!("{hint}");
-        }
+    let code = text("/error/error_code");
+    if code == Some("InvalidAnswer") {
+      return Err(Failure::Retry);
+    }
+    if code == Some("CommitOutcomeUnknown") {
+      if let Some(id) = text("/session_id") {
+        eprintln!("Check session {id}");
       }
-      _ => {}
+    }
+    if matches!(code, Some("CommitOutcomeUnknown" | "CueUnavailable")) {
+      if let Some(hint) = text("/error/remediation") {
+        eprintln!("{hint}");
+      }
     }
     Err(child_failure(&output))
   }

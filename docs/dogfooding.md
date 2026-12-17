@@ -7,7 +7,7 @@ moon run clarity-web:build
 scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 ```
 
-Choose a new directory under an existing parent for each draft. Omit `--output` to print the draft in the terminal without running CUE. With `--output`, the runner checks `cue version` before starting or resuming. Exit 7 with a CUE setup message means no session changes were made. Install CUE or use the [offline Linux kit](local-kit.md) and retry. Keep plaintext drafts outside version control.
+Choose a new directory under an existing parent for each saved draft. Omit `--output` to print the draft instead. CUE is required to compile a new draft either way. With `--output`, the runner checks `cue version` before changing the session. Without `--output`, you can answer questions and pause without CUE. If validation is unavailable when you finish, your answers are already saved. Install CUE or use the [offline Linux kit](local-kit.md), then use the printed resume command. Keep plaintext drafts outside version control.
 
 All profiles currently share the same 17 prompts. A profile labels the draft. It does not tailor the questions yet.
 
@@ -22,7 +22,7 @@ All profiles currently share the same 17 prompts. A profile labels the draft. It
 | 4 | Hard gate failure: release gates pending without `--draft` (`GateScoreBelowThreshold`), reviewer panel failure (`ReviewerFailed`) |
 | 5 | Schema or artifact validation failure (`SchemaValidationFailed`, `ArtifactGenerationIncomplete`) |
 | 6 | Lock/concurrency failure: database already open (`DatabaseAlreadyOpen`), session lock held, mismatched or expired |
-| 7 | Storage/projection failure: session not found (`SessionNotFound`), Fjall commit failed (`FjallCommitFailed`), idempotency-key collision (`IdempotencyKeyCollision`), storage corruption detected (`StorageCorruptionDetected`), unknown commit outcome (`CommitOutcomeUnknown`), projection out of sync (`ProjectionOutOfSync`), or CUE review setup failure (`ReviewUnavailable`) |
+| 7 | Storage, projection, or tool setup failure: session not found (`SessionNotFound`), Fjall commit failed (`FjallCommitFailed`), idempotency-key collision (`IdempotencyKeyCollision`), storage corruption detected (`StorageCorruptionDetected`), unknown commit outcome (`CommitOutcomeUnknown`), projection out of sync (`ProjectionOutOfSync`), unavailable CUE validation (`CueUnavailable`), or unavailable review environment (`ReviewUnavailable`) |
 | 8 | AI/provider failure: provider unavailable or an invalid AI response after retries. The current CLI drives the local deterministic `clarity-local` provider, so this code is reserved for real provider integrations |
 | 9 | Privacy/security failure: raw export or `beads emit` without a recorded consent event (`RawExportRequiresExplicitConsent`) |
 | 10 | `bd` emission failure: conflicting or ambiguous issue key (`BdKeyCollision`, `BdExistingIssueAmbiguous`), unusable inventory (`BdUnavailable`), or an unconfirmed create (`BdEmissionPartialFailure`) |
@@ -135,7 +135,7 @@ Save each independent assessment as a private JSON object with two fields. Use t
 
 Supply all required lists explicitly, even when empty. Cite at least one eligible event per category and keep all citations within the combined eligible events. CUE compares the submitted decimal directly. The `low_confidence` flag records confidence below 0.75 even when the status is `unrecoverable`.
 
-The checker returns 4 for pending release review, 5 for an invalid bundle or report and 7 for an unavailable tool. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
+The checker returns 4 for pending release review, 5 for an invalid bundle or report and 7 if review cannot run, for example when CUE is missing. Restore CUE and retry against the same bundle and session database. Check the individual statuses in the JSON. `evidence_checked` means citations, coverage and confidence meet the local structural checks. Identity, independence and substantive accuracy still require verification. Current sessions lack some evidence families, including recovery tests and privacy events. There is no automatic release approval.
 
 
 ## Check local recovery

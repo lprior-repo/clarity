@@ -11,7 +11,7 @@ moon run clarity-web:build
 scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 ```
 
-Saved drafts require CUE on PATH. Keep plaintext plans outside your checkout. If you have the [offline Linux kit](docs/local-kit.md), it includes CUE and runs without a build.
+Compiling a new draft requires CUE on PATH, whether you save it or print it. Keep plaintext plans outside your checkout. If you have the [offline Linux kit](docs/local-kit.md), it includes CUE and runs without a build.
 
 ## Table of Contents
 
@@ -157,7 +157,7 @@ Choose a new output directory under an existing parent. Omit `--output` to print
 target/debug/clarity-web sessions list
 ```
 
-Your session should appear. If CUE is missing, `clarity-plan` exits 7 with a setup message before changing any session.
+Your session should appear. With `--output`, the runner checks for CUE before changing the session. Without `--output`, you can answer questions and pause without CUE. If you finish and compilation reports unavailable CUE (exit 7), install it and run the printed resume command; your answers are already saved.
 
 ## Development Setup
 

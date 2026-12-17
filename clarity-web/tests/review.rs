@@ -105,12 +105,17 @@ impl Interview {
     Ok(session)
   }
 
-  async fn review(&self, args: &[&str], code: i32) -> Result<Value> {
+  fn review_command(&self) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_clarity-review"));
     cmd
       .env("CLARITY_FJALL_ROOT", &self.db)
       .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
       .arg(&self.bundle);
+    cmd
+  }
+
+  async fn review(&self, args: &[&str], code: i32) -> Result<Value> {
+    let mut cmd = self.review_command();
     for arg in args {
       cmd.arg(arg);
       if *arg == "--prepare" {
@@ -226,6 +231,28 @@ async fn reviewer_packets_are_scoped_and_repeatable() -> Result<()> {
 }
 
 #[tokio::test]
+async fn review_can_retry_when_cue_becomes_available() -> Result<()> {
+  let session = Interview::create().await?;
+  let empty_path = session.root.path().join("without cue");
+  fs::create_dir(&empty_path)?;
+  let destination = session.root.path().join("reviewers");
+  let mut cmd = session.review_command();
+  cmd
+    .env("PATH", empty_path)
+    .arg("--prepare")
+    .arg(&destination);
+  let response: Value = serde_json::from_slice(&run(&mut cmd, 7).await?)?;
+  assert_eq!(
+    response,
+    json!({"error":"ReviewUnavailable","release_ready":false})
+  );
+  assert!(!destination.try_exists()?);
+  assert_eq!(session.review(&["--prepare"], 4).await?, session.initial);
+  assert!(destination.join("wardley.json").is_file());
+  Ok(())
+}
+
+#[tokio::test]
 async fn review_evidence_survives_relocation_and_projection_rebuild() -> Result<()> {
   let mut session = Interview::create().await?;
   let id = at(&session.initial, "/session_id")?
@@ -276,6 +303,14 @@ async fn bundle_must_match_the_committed_interview() -> Result<()> {
   fs::write(&spec, original.replace("preserve", "replace"))?;
   let changed = session.review(&[], 5).await?;
   assert_eq!(at(&changed, "/error")?, "ArtifactMismatch");
+  let absent = replace(
+    serde_json::from_str(&original)?,
+    "/session_id",
+    json!("clarity-00000000-0000-0000-0000-000000000000"),
+  )?;
+  fs::write(&spec, serde_json::to_vec(&absent)?)?;
+  let changed = session.review(&[], 5).await?;
+  assert_eq!(at(&changed, "/error")?, "ReplayFailed");
   fs::write(spec, original)?;
   assert_eq!(session.review(&[], 4).await?, session.initial);
   let assessment = session.bundle.join("assessment.json");

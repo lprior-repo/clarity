@@ -116,35 +116,28 @@ fn read_file(path: &Path, limit: u64, error: Error) -> Result<Vec<u8>> {
   Ok(bytes)
 }
 
-async fn run(command: &mut Command, seconds: u64, failed: Error) -> Result<()> {
-  command
-    .kill_on_drop(true)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-  let status = timeout(Duration::from_secs(seconds), command.status())
-    .await
-    .map_err(|_| Error::ReviewUnavailable)??;
-  if !status.success() {
-    return Err(failed);
-  }
-  Ok(())
-}
-
 async fn replay(session_id: &str, output: &Path, store_root: &Path) -> Result<()> {
   let exe = env::current_exe()?;
   let bin =
     env::var_os("CLARITY_BIN").map_or_else(|| exe.with_file_name("clarity-web"), PathBuf::from);
-  run(
-    Command::new(exe.with_file_name("clarity-plan"))
-      .env("CLARITY_BIN", bin)
-      .env("CLARITY_FJALL_ROOT", store_root)
-      .args(["--resume", session_id, "--draft-only", "--output"])
-      .arg(output),
-    45,
-    Error::ReplayFailed,
-  )
-  .await
+  let mut command = Command::new(exe.with_file_name("clarity-plan"));
+  command
+    .env("CLARITY_BIN", bin)
+    .env("CLARITY_FJALL_ROOT", store_root)
+    .args(["--resume", session_id, "--draft-only", "--output"])
+    .arg(output)
+    .kill_on_drop(true)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+  let status = timeout(Duration::from_secs(45), command.status())
+    .await
+    .map_err(|_| Error::ReviewUnavailable)??;
+  match status.code() {
+    Some(0) => Ok(()),
+    Some(7) | None => Err(Error::ReviewUnavailable),
+    Some(_) => Err(Error::ReplayFailed),
+  }
 }
 
 fn fjall_root() -> Result<PathBuf> {
@@ -259,6 +252,9 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
   let events = FjallEventStore::open(&replay_store)
     .and_then(|store| store.load_events(&spec.session_id))
     .map_err(|_| Error::ReplayFailed)?;
+  if events.is_empty() {
+    return Err(Error::ReplayFailed);
+  }
   let fresh = stage.join("replay");
   replay(&spec.session_id, &fresh, &replay_store).await?;
   let mut hashes = BTreeMap::new();
@@ -302,10 +298,11 @@ async fn validate_report(stage: &Path, candidate: &Path) -> Result<bool> {
   let output = timeout(Duration::from_secs(15), cmd.output())
     .await
     .map_err(|_| Error::ReviewUnavailable)??;
-  if !output.status.success() {
-    return Err(Error::InvalidReport);
+  match output.status.code() {
+    Some(0) => Ok(serde_json::from_slice(&output.stdout)?),
+    Some(_) => Err(Error::InvalidReport),
+    None => Err(Error::ReviewUnavailable),
   }
-  Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 async fn apply_report(path: &Path, summary: &mut Summary, stage: &Path) -> Result<()> {

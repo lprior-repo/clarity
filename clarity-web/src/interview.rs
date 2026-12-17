@@ -2737,49 +2737,83 @@ impl CompiledArtifacts<'_> {
         "#ClaritySpec",
       )
     })
-    .map_err(|detail| {
-      failure(
+    .map_err(|error| error.into_failure(cmd, id, "compiled artifact"))
+  }
+}
+
+enum CueVetError {
+  Staging(String),
+  Unavailable(String),
+  Rejected(String),
+}
+
+impl CueVetError {
+  fn into_failure(self, cmd: &'static str, id: &str, artifact: &str) -> CliFailure {
+    match self {
+      Self::Staging(detail) => failure(
+        cmd,
+        id,
+        5,
+        "ArtifactGenerationIncomplete",
+        &format!("Could not stage {artifact} for CUE validation: {detail}"),
+      ),
+      Self::Unavailable(detail) => {
+        let mut error = failure(
+          cmd,
+          id,
+          7,
+          "CueUnavailable",
+          &format!("Cannot run CUE validation: {detail}"),
+        );
+        error.remediation =
+          Some("Install CUE on PATH or use the offline kit, then retry this session.".into());
+        error
+      }
+      Self::Rejected(detail) => failure(
         cmd,
         id,
         5,
         "SchemaValidationFailed",
-        &format!("compiled artifact failed CUE validation: {detail}"),
-      )
-    })
+        &format!("{artifact} failed CUE validation: {detail}"),
+      ),
+    }
   }
 }
 
-/// Run `cue vet` of one compiled artifact against a schema definition (§8A.3
-/// fail-closed). Returns `Ok(())` when the artifact validates, `Err(stderr)`
-/// otherwise. `cue` must be on PATH; a missing binary is surfaced as a failure
-/// rather than silently passed.
-fn cue_vet(artifact: &Value, schema_bytes: &[u8], definition: &str) -> Result<(), String> {
-  let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+fn cue_vet(artifact: &Value, schema_bytes: &[u8], definition: &str) -> Result<(), CueVetError> {
+  let dir = tempfile::tempdir().map_err(|e| CueVetError::Staging(format!("tempdir: {e}")))?;
   let art_path = dir.path().join("artifact.json");
   let schema_path = dir.path().join("schema.cue");
   std::fs::write(
     &art_path,
-    serde_json::to_vec_pretty(artifact).map_err(|e| e.to_string())?,
+    serde_json::to_vec_pretty(artifact).map_err(|e| CueVetError::Staging(e.to_string()))?,
   )
-  .map_err(|e| format!("write artifact: {e}"))?;
-  std::fs::write(&schema_path, schema_bytes).map_err(|e| format!("write schema: {e}"))?;
+  .map_err(|e| CueVetError::Staging(format!("write artifact: {e}")))?;
+  std::fs::write(&schema_path, schema_bytes)
+    .map_err(|e| CueVetError::Staging(format!("write schema: {e}")))?;
   let out = std::process::Command::new("cue")
     .arg("vet")
     .arg(&schema_path)
     .arg(&art_path)
     .args(["-d", definition, "-c"])
     .output()
-    .map_err(|e| format!("cue vet unavailable: {e}"))?;
-  if out.status.success() {
-    return Ok(());
+    .map_err(|e| CueVetError::Unavailable(e.to_string()))?;
+  match out.status.code() {
+    Some(0) => Ok(()),
+    Some(_) => {
+      let detail = String::from_utf8_lossy(&out.stderr);
+      let detail = detail.trim();
+      Err(CueVetError::Rejected(if detail.is_empty() {
+        "cue vet rejected the artifact".to_owned()
+      } else {
+        detail.to_owned()
+      }))
+    }
+    None => Err(CueVetError::Unavailable(format!(
+      "cue vet ended with {}",
+      out.status
+    ))),
   }
-  let detail = String::from_utf8_lossy(&out.stderr);
-  let detail = detail.trim();
-  Err(if detail.is_empty() {
-    "cue vet rejected the artifact".to_string()
-  } else {
-    detail.to_string()
-  })
 }
 
 enum SchemaRoot {

@@ -64,15 +64,15 @@ fn publish(
   Ok(())
 }
 
+fn cue_unavailable() -> Failure {
+  eprintln!("Cannot run CUE validation. Install CUE on PATH or use the offline kit, then retry.");
+  Failure::Child(7)
+}
+
 pub fn check_cue(cli: &Runner) -> Result<(), Failure> {
   match cli.execute(Command::new("cue").arg("version"), None) {
     Ok(result) if result.status.success() => Ok(()),
-    Ok(_) | Err(_) => {
-      eprintln!(
-        "Cannot run 'cue version'. Install CUE on PATH, use the offline kit, or omit --output to print the draft."
-      );
-      Err(Failure::Child(7))
-    }
+    _ => Err(cue_unavailable()),
   }
 }
 
@@ -100,10 +100,14 @@ fn save_files(
         .arg(path)
         .args(["-d", definition, "-c"]),
       None,
-    )?;
-    if !result.status.success() {
-      eprintln!("CUE validation failed for {name}.");
-      return Err(Failure::Child(1));
+    );
+    match result.ok().and_then(|out| out.status.code()) {
+      Some(0) => {}
+      Some(_) => {
+        eprintln!("CUE validation failed for {name}.");
+        return Err(Failure::Child(5));
+      }
+      None => return Err(cue_unavailable()),
     }
   }
   write(&stage.join("assessment.json"), report)?;
