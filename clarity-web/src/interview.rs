@@ -26,6 +26,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 type Output = Result<CliOutput, CliFailure>;
+const PLAINTEXT_STORAGE_WARNING: &str = "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).";
 // §11 Double Diamond phase tagging. MASTER_DOC §11 groups VORP, scenario and
 // hole-punching evidence under Discover, but the question bank order places
 // them after the Solution Description, so the phase sequence stays monotonic
@@ -501,9 +502,7 @@ pub fn summary(
   let lock = json!({"held":false,"expires_at":null});
   let projection = session_projection::inspect(store, id, events);
   let mut projection_status = json!(&projection);
-  let mut warnings = vec![
-    "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).".to_string(),
-  ];
+  let mut warnings = vec![PLAINTEXT_STORAGE_WARNING.into()];
   let projection_label = match projection.status {
     session_projection::Status::Written => "current",
     session_projection::Status::OutOfSync => "out of sync",
@@ -1986,22 +1985,11 @@ pub fn gates(id: &str, draft: bool) -> Output {
       artifacts: None,
     },
   )?;
-  let mut out = latest_summary(CMD, id)?;
-  out.state = Some(gates_state.as_str());
   let scores = Assessment::from_events(&events);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
   let gates = draft_gates(&events, &scores, &evidence);
-  let failed: Vec<String> = gates
-    .iter()
-    .filter(|g| !g.passed)
-    .map(|g| g.gate_id.to_string())
-    .collect();
-  let evidence_ids: Vec<String> = gates
-    .iter()
-    .flat_map(|g| g.evidence_event_ids.iter().copied())
-    .map(str::to_string)
-    .collect();
   if !draft {
+    let out = latest_summary(CMD, id)?;
     let mut pending = failure(
       CMD,
       id,
@@ -2010,25 +1998,54 @@ pub fn gates(id: &str, draft: bool) -> Output {
       "Interview coverage is complete. Full scoring and independent review are still pending.",
     );
     pending.last_seq = out.last_seq;
-    pending.state = out.state;
+    pending.state = Some(gates_state.as_str());
     pending.remediation = Some(format!(
       "Run clarity gates run {id} --draft to inspect the draft gate checks."
     ));
-    pending.evidence_event_ids = evidence_ids;
+    pending.evidence_event_ids = gates
+      .iter()
+      .flat_map(|g| g.evidence_event_ids.iter().copied())
+      .map(str::to_string)
+      .collect();
     pending.warnings = out.warnings;
     return Err(pending);
   }
-  out.data = json!({
-    "assessment": &scores,
-    "gates": gates,
-    "failed_gates": failed,
-    "release_ready": false,
-  });
-  out.human = render_gate_table(&gates);
-  out
-    .warnings
-    .push("Further scoring and independent review pending.".into());
-  Ok(out)
+  draft_gate_report(CMD, id, gates_state.as_str(), &scores, &gates)
+}
+
+fn draft_gate_report(
+  cmd: &'static str,
+  id: &str,
+  state: &'static str,
+  assessment: &Assessment,
+  gates: &[DraftGate<'_>],
+) -> Output {
+  let committed = load(&open_store(cmd, Some(id.into()))?, cmd, id)?;
+  let head = InterviewPrompt::from_events(&committed)
+    .head
+    .ok_or_else(|| failure(cmd, id, 7, "SessionNotFound", "Missing session"))?;
+  let failed: Vec<_> = gates
+    .iter()
+    .filter(|g| !g.passed)
+    .map(|g| g.gate_id)
+    .collect();
+  Ok(CliOutput {
+    command: cmd,
+    session_id: Some(id.into()),
+    state: Some(state),
+    last_seq: head.seq,
+    data: json!({
+      "assessment": assessment,
+      "gates": gates,
+      "failed_gates": failed,
+      "release_ready": false,
+    }),
+    warnings: vec![
+      PLAINTEXT_STORAGE_WARNING.into(),
+      "Further scoring and independent review pending.".into(),
+    ],
+    human: render_gate_table(gates),
+  })
 }
 
 /// Derive the current session state from the committed prefix via the reducer's

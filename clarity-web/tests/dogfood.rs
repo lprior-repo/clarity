@@ -139,6 +139,17 @@ impl Workspace<'_> {
     Ok(String::from_utf8(out.stdout)?)
   }
 
+  async fn review(&self, bundle: &Path, code: i32) -> Result<Value> {
+    let args = [bundle.to_str().context("draft path")?];
+    let out = self
+      .process(env!("CARGO_BIN_EXE_clarity-review"), &args, "")
+      .await?;
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    let review: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(review["release_ready"], false);
+    Ok(review)
+  }
+
   async fn answer(&self, sid: &str, seq: u64, text: &str, code: i32) -> Result<Value> {
     self
       .run(
@@ -1157,6 +1168,7 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
   assert_eq!(report["state"], "RepairQuestioning");
   assert_eq!(report["last_seq"], rqr_seq);
   assert_eq!(gate(&report, "pme")?["passed"], false);
+  let original_review = db.review(&dir, 4).await?;
   let listed = db.ok(&["sessions", "list"]).await?;
   assert_eq!(listed["data"]["sessions"][0]["session_id"], sid);
   assert_eq!(listed["data"]["sessions"][0]["state"], "RepairQuestioning");
@@ -1217,7 +1229,42 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
   );
 
   let complete = compile_repair_and_check_projection(&db, &sid, &post_answer).await?;
-  assert_vorp_repair_evidence(tmp.path(), &sid, &complete)
+  assert_vorp_repair_evidence(tmp.path(), &sid, &complete)?;
+  verify_repaired_draft(&db, &sid, &dir, &original_review).await
+}
+
+async fn verify_repaired_draft(
+  db: &Workspace<'_>,
+  sid: &str,
+  original: &Path,
+  original_review: &Value,
+) -> Result<()> {
+  let repaired = db.0.join("repaired draft");
+  let output = repaired.to_str().context("repaired draft path")?;
+  db.plan(&["--resume", sid, "--draft-only", "--output", output], "")
+    .await?;
+  let review = db.review(&repaired, 4).await?;
+  assert_eq!(review["session_id"], sid);
+  for key in ["bundle_hash", "event_prefix_hash"] {
+    assert_ne!(review[key], original_review[key]);
+  }
+  let status = db.ok(&["interview", "status", sid]).await?;
+  let projection = Path::new(field(&status, "/data/projection_status/path")?);
+  tokio::fs::remove_file(projection).await?;
+  let missing = db.ok(&["interview", "status", sid]).await?;
+  assert_eq!(
+    missing["data"]["projection_status"]["status"],
+    "out_of_sync"
+  );
+  assert!(
+    field(&missing, "/data/projection_status/rebuild_command")?.ends_with("--rebuild-projection")
+  );
+  assert_eq!(db.review(&repaired, 4).await?, review);
+  assert_eq!(
+    db.review(original, 5).await?,
+    json!({"error":"ArtifactMismatch","release_ready":false})
+  );
+  Ok(())
 }
 
 async fn compile_repair_and_check_projection(

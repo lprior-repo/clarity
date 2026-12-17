@@ -278,6 +278,13 @@ async fn bundle_must_match_the_committed_interview() -> Result<()> {
   assert_eq!(at(&changed, "/error")?, "ArtifactMismatch");
   fs::write(spec, original)?;
   assert_eq!(session.review(&[], 4).await?, session.initial);
+  let assessment = session.bundle.join("assessment.json");
+  fs::OpenOptions::new()
+    .append(true)
+    .open(assessment)?
+    .write_all(b"\n")?;
+  let changed = session.review(&[], 5).await?;
+  assert_eq!(at(&changed, "/error")?, "ArtifactMismatch");
   Ok(())
 }
 
