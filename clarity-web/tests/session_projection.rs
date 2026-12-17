@@ -17,6 +17,7 @@ use tokio::{
 
 const CLI: &str = env!("CARGO_BIN_EXE_clarity-web");
 const ANSWER: &str = "Ship the project planner without copying private answer text.";
+const REPLACEMENT: &str = "Ship the revised planner with a separate interview history.";
 
 struct Session {
   root: tempfile::TempDir,
@@ -109,19 +110,40 @@ impl Session {
 
   async fn pending_answer(&self, fragment: &str) -> Result<(Child, PipeWriter)> {
     let seq = self.start["last_seq"].as_u64().context("prompt sequence")?;
+    self
+      .pending_input("answer", &["--expected-seq", &seq.to_string()], fragment)
+      .await
+  }
+
+  async fn pending_revision(
+    &self,
+    previous: &Value,
+    question: &str,
+    fragment: &str,
+  ) -> Result<(Child, PipeWriter)> {
+    let seq = previous["last_seq"].as_u64().context("source sequence")?;
+    self
+      .pending_input(
+        "revise",
+        &["--expected-seq", &seq.to_string(), "--question", question],
+        fragment,
+      )
+      .await
+  }
+
+  async fn pending_input(
+    &self,
+    action: &str,
+    flags: &[&str],
+    fragment: &str,
+  ) -> Result<(Child, PipeWriter)> {
     let (reader, mut writer) = std::io::pipe()?;
     writer.write_all(fragment.as_bytes())?;
     let probe = reader.try_clone()?;
     let child = Command::new(CLI)
       .env("CLARITY_FJALL_ROOT", self.root.path())
-      .args([
-        "--json",
-        "interview",
-        "answer",
-        &self.id,
-        "--expected-seq",
-        &seq.to_string(),
-      ])
+      .args(["--json", "interview", action, &self.id])
+      .args(flags)
       .kill_on_drop(true)
       .stdin(Stdio::from(reader))
       .stdout(Stdio::piped())
@@ -134,8 +156,12 @@ impl Session {
       Ok::<_, rustix::io::Errno>(())
     })
     .await
-    .context("answer did not read the partial line")??;
+    .context("CLI did not read the partial line")??;
     Ok((child, writer))
+  }
+
+  async fn sessions(&self) -> Result<Value> {
+    cli(self.root.path(), &["sessions", "list"], "", 0).await
   }
 
   fn log(&self) -> Result<Vec<EventEnvelope>> {
@@ -143,10 +169,7 @@ impl Session {
   }
 }
 
-async fn finish_pending_answer(
-  (child, mut input): (Child, PipeWriter),
-  code: i32,
-) -> Result<Value> {
+async fn finish_pending_input((child, mut input): (Child, PipeWriter), code: i32) -> Result<Value> {
   input.write_all(b"\n")?;
   drop(input);
   cli_result(child, code).await
@@ -272,7 +295,7 @@ async fn pending_answer_can_commit_after_projection_rebuild() -> Result<()> {
   assert_eq!(rebuilt["data"]["question"], s.start["data"]["question"]);
   let rebuilt_log = s.log()?;
 
-  let saved = finish_pending_answer(pending, 0).await?;
+  let saved = finish_pending_input(pending, 0).await?;
   assert_eq!(saved["data"]["question_counts"]["answered"], 1);
   let log = s.log()?;
   assert!(log.starts_with(&rebuilt_log));
@@ -296,7 +319,7 @@ async fn pending_answer_rejects_a_changed_prompt_at_the_winning_checkpoint() -> 
   assert_ne!(winner["data"]["question"], s.start["data"]["question"]);
   let committed = s.log()?;
 
-  let rejected = finish_pending_answer(pending, 3).await?;
+  let rejected = finish_pending_input(pending, 3).await?;
   assert_eq!(rejected["error"]["error_code"], "StaleQuestion");
   for field in ["session_id", "state", "last_seq"] {
     assert_eq!(rejected[field], winner[field], "{field}");
@@ -306,6 +329,101 @@ async fn pending_answer_rejects_a_changed_prompt_at_the_winning_checkpoint() -> 
     committed,
     "no event may be appended for stale input"
   );
+  Ok(())
+}
+
+#[tokio::test]
+async fn pending_revision_accepts_a_rebuilt_projection_and_preserves_source_answers() -> Result<()>
+{
+  let s = Session::start().await?;
+  let first = s.answer(&s.start).await?;
+  let source = s.answer(&first).await?;
+  let pending = s.pending_revision(&source, "1", REPLACEMENT).await?;
+  let status = s.interview("status", &[], 0).await?;
+  assert_eq!(status["last_seq"], source["last_seq"]);
+  assert_eq!(status["data"]["question"], source["data"]["question"]);
+  fs::remove_file(&s.projection)?;
+  let rebuilt = s.interview("resume", &["--rebuild-projection"], 0).await?;
+  assert_eq!(rebuilt["last_seq"], source["last_seq"]);
+  assert_eq!(rebuilt["data"]["projection_status"]["status"], "written");
+  let source_log = s.log()?;
+
+  let revised = finish_pending_input(pending, 0).await?;
+  let revised_id = revised["session_id"].as_str().context("revision id")?;
+  assert_ne!(revised_id, s.id);
+  assert_eq!(revised["data"]["revision_of"], s.id);
+  assert_eq!(revised["data"]["question"], source["data"]["question"]);
+  assert_eq!(s.log()?, source_log);
+  let log = FjallEventStore::open(s.root.path())?.load_events(revised_id)?;
+  let start = log
+    .iter()
+    .find(|event| event.event_type == "InterviewStarted")
+    .context("revision start")?;
+  assert_eq!(start.payload["source_seq"], source["last_seq"]);
+  let revised_answers: Vec<_> = log
+    .iter()
+    .filter(|event| event.event_type == "UserAnswerRecorded")
+    .map(|event| event.payload["answer"].as_str())
+    .collect();
+  assert_eq!(revised_answers, [Some(REPLACEMENT), Some(ANSWER)]);
+  Ok(())
+}
+
+#[tokio::test]
+async fn pending_revision_rejects_a_competing_answer_without_forking() -> Result<()> {
+  let s = Session::start().await?;
+  let source = s.answer(&s.start).await?;
+  let pending = s.pending_revision(&source, "1", REPLACEMENT).await?;
+  let winner = s.answer(&source).await?;
+  let committed = s.log()?;
+  let sessions = s.sessions().await?;
+
+  let rejected = finish_pending_input(pending, 3).await?;
+  assert_eq!(rejected["error"]["error_code"], "StaleQuestion");
+  for field in ["session_id", "state", "last_seq"] {
+    assert_eq!(rejected[field], winner[field], "{field}");
+  }
+  assert_eq!(s.log()?, committed);
+  assert_eq!(s.sessions().await?, sessions);
+  Ok(())
+}
+
+#[tokio::test]
+async fn pending_revision_rejects_an_aborted_source_without_forking() -> Result<()> {
+  let s = Session::start().await?;
+  let source = s.answer(&s.start).await?;
+  let pending = s.pending_revision(&source, "1", REPLACEMENT).await?;
+  s.interview("abort", &[], 0).await?;
+  let checkpoint = s.interview("status", &[], 0).await?;
+  assert_eq!(checkpoint["state"], "Aborted");
+  let committed = s.log()?;
+  let sessions = s.sessions().await?;
+
+  let rejected = finish_pending_input(pending, 3).await?;
+  assert_eq!(rejected["error"]["error_code"], "CommandNotAllowedInState");
+  for field in ["session_id", "state", "last_seq"] {
+    assert_eq!(rejected[field], checkpoint[field], "{field}");
+  }
+  assert_eq!(s.log()?, committed);
+  assert_eq!(s.sessions().await?, sessions);
+  Ok(())
+}
+
+#[tokio::test]
+async fn revision_of_an_unanswered_question_does_not_wait_for_input() -> Result<()> {
+  let s = Session::start().await?;
+  let source = s.answer(&s.start).await?;
+  let committed = s.log()?;
+  let sessions = s.sessions().await?;
+  let (child, input) = s.pending_revision(&source, "2", "").await?;
+  let rejected = cli_result(child, 2).await?;
+  drop(input);
+  assert_eq!(rejected["error"]["error_code"], "InvalidQuestion");
+  for field in ["session_id", "state", "last_seq"] {
+    assert_eq!(rejected[field], source[field], "{field}");
+  }
+  assert_eq!(s.log()?, committed);
+  assert_eq!(s.sessions().await?, sessions);
   Ok(())
 }
 

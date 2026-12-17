@@ -69,7 +69,7 @@ scripts/clarity-plan --resume SESSION_ID --revise --output "$HOME/revised-plan"
 
 The revision gets a new session ID. All other answers carry over, so check that later answers still make sense. A partial interview continues at the next unanswered question. The original database entries and saved files remain intact. Prior reviews apply only to the original session. Revisions cannot erase sensitive data from the source.
 
-For automation, read the source sequence from `interview status SESSION_ID --json`, then supply the replacement on standard input to `interview revise SESSION_ID --question N --expected-seq SEQ`. The operation checks the source sequence and writes the revised history in one synchronous batch. Aborted sessions reject revisions with `CommandNotAllowedInState` and exit code 3.
+For automation, read the source sequence from `interview status SESSION_ID --json`, then supply the replacement on standard input to `interview revise SESSION_ID --question N --expected-seq SEQ`. Other terminals can still check status or rebuild the transcript while you type. If another answer advances the source session, revision returns `StaleQuestion` (exit 3) without creating a new session. Aborted sessions reject revisions with `CommandNotAllowedInState` (exit 3).
 
 ## Score the proposal
 

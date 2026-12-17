@@ -244,7 +244,7 @@ fn validate_interview_suffix(
         // state; a second abort is rejected by the reducer's terminal check.
         if !matches!(
           cmd,
-          "interview status" | "interview export" | "interview abort" | "interview resume"
+          "interview status" | "interview export" | "interview abort" | "interview resume" | REVISE
         ) {
           return Err(failure(
             cmd,
@@ -462,18 +462,15 @@ impl<'a> InterviewPrompt<'a> {
     id: &str,
     expected_seq: u64,
   ) -> Result<&Question<'a>, CliFailure> {
-    if self.head.is_none_or(|event| event.seq != expected_seq) {
-      let mut error = failure(
+    self.check_sequence(expected_seq, || {
+      failure(
         cmd,
         id,
         3,
         "StaleQuestion",
         "Question changed. Resume the session to see the current prompt.",
-      );
-      error.state = Some(self.state.as_str());
-      error.last_seq = self.head.map_or(0, |event| event.seq);
-      return Err(error);
-    }
+      )
+    })?;
     self.question.as_ref().ok_or_else(|| {
       failure(
         cmd,
@@ -481,6 +478,44 @@ impl<'a> InterviewPrompt<'a> {
         3,
         "CommandNotAllowedInState",
         "No question is pending. Check interview status for the next action.",
+      )
+    })
+  }
+
+  fn check_sequence(
+    &self,
+    expected_seq: u64,
+    stale: impl FnOnce() -> CliFailure,
+  ) -> Result<&'a EventEnvelope, CliFailure> {
+    self
+      .head
+      .filter(|event| event.seq == expected_seq)
+      .ok_or_else(|| self.with_checkpoint(stale()))
+  }
+
+  fn with_checkpoint(&self, mut error: CliFailure) -> CliFailure {
+    error.state = Some(self.state.as_str());
+    error.last_seq = self.head.map_or(0, |event| event.seq);
+    error
+  }
+
+  fn revision_source(&self, id: &str, expected_seq: u64) -> Result<&'a EventEnvelope, CliFailure> {
+    if self.state == clarity_web::reducer::SessionState::Aborted {
+      return Err(self.with_checkpoint(failure(
+        REVISE,
+        id,
+        3,
+        "CommandNotAllowedInState",
+        "Session was aborted",
+      )));
+    }
+    self.check_sequence(expected_seq, || {
+      failure(
+        REVISE,
+        id,
+        3,
+        "StaleQuestion",
+        "The source session changed. Resume it before revising.",
       )
     })
   }
@@ -618,17 +653,13 @@ fn read_answer(
   view: &InterviewPrompt<'_>,
   interrupt: &CancellationToken,
 ) -> Result<String, CliFailure> {
-  let checkpoint = |mut error: CliFailure| {
-    error.state = Some(view.state.as_str());
-    error.last_seq = view.head.map_or(0, |event| event.seq);
-    error
+  let rejected = |exit_code, code, message: &str| {
+    view.with_checkpoint(failure(cmd, id, exit_code, code, message))
   };
-  let rejected =
-    |exit_code, code, message: &str| checkpoint(failure(cmd, id, exit_code, code, message));
   let text = tokio::runtime::Handle::current()
     .block_on(read_stdin_line(interrupt))
     .map_err(|error| rejected(error.exit_code(), error.code(), &error.to_string()))?
-    .ok_or_else(|| checkpoint(interrupted_failure(cmd, Some(id.into()))))?;
+    .ok_or_else(|| view.with_checkpoint(interrupted_failure(cmd, Some(id.into()))))?;
   let trimmed = text.trim();
   if trimmed.is_empty() {
     return Err(rejected(2, "InvalidAnswer", "Enter one nonempty line"));
@@ -858,86 +889,87 @@ pub fn abort(id: &str) -> Output {
   Ok(out)
 }
 
-/// Copy the answered prefix into a separate session. The source remains replayable.
+const REVISE: &str = "interview revise";
+
 pub fn revise(
   id: &str,
   question: usize,
   expected_seq: u64,
   interrupt: &CancellationToken,
 ) -> Output {
-  const CMD: &str = "interview revise";
-  // §6A.5: load the source session before reading stdin so stdin failures carry state.
-  let store = open_store(CMD, Some(id.into()))?;
-  // A revision starts with the effective answers in their original bank order,
-  // not the old review state or consumed repair budget.
-  let journal = load(&store, CMD, id)?;
+  let (index, text) = {
+    let journal = load(&open_store(REVISE, Some(id.into()))?, REVISE, id)?;
+    let view = InterviewPrompt::from_events(&journal);
+    view.revision_source(id, expected_seq)?;
+    let index = question
+      .checked_sub(1)
+      .filter(|&index| normal_answers(&journal).nth(index).is_some())
+      .ok_or_else(|| {
+        view.with_checkpoint(failure(
+          REVISE,
+          id,
+          2,
+          "InvalidQuestion",
+          "Choose an already answered question.",
+        ))
+      })?;
+    (index, read_answer(REVISE, id, &view, interrupt)?)
+  };
+  let store = open_store(REVISE, Some(id.into()))?;
+  let journal = load(&store, REVISE, id)?;
   let view = InterviewPrompt::from_events(&journal);
-  if view.head.is_none_or(|head| head.seq != expected_seq) {
-    return Err(failure(
-      CMD,
-      id,
-      3,
-      "StaleQuestion",
-      "The source session changed. Resume it before revising.",
-    ));
-  }
-  let text = read_answer(CMD, id, &view, interrupt)?;
-  let source = repair::effective_interview(&journal);
-  let index = question
-    .checked_sub(1)
-    .filter(|_| question < source.len())
-    .ok_or_else(|| {
-      failure(
-        CMD,
-        id,
-        2,
-        "InvalidQuestion",
-        "Choose an already answered question.",
-      )
-    })?;
-  validate_answer(CMD, id, index, &text)?;
+  let source = view.revision_source(id, expected_seq)?;
+  validate_answer(REVISE, id, index, &text).map_err(|error| view.with_checkpoint(error))?;
   let new_id = SessionId::new(format!("clarity-{}", Uuid::new_v4()))
-    .map_err(|error| failure(CMD, id, 2, "InvalidSessionId", &error.to_string()))?
+    .map_err(|error| failure(REVISE, id, 2, "InvalidSessionId", &error.to_string()))?
     .to_string();
-  let events: Vec<_> = source
-    .iter()
+  let events = revision_events(&new_id, &journal, source, index, &text);
+  let mut guard = store
+    .append_acquiring_lock_sync_all(&events, &[])
+    .map_err(|e| super::write_failure(REVISE, &new_id, &e))?;
+  refresh_projection(&store, &new_id, Some(&mut guard));
+  drop(guard);
+  let committed = load(&store, REVISE, &new_id)?;
+  summary_with_live_lock(&store, REVISE, &new_id, &committed)
+}
+
+fn revision_events(
+  new_id: &str,
+  journal: &[EventEnvelope],
+  source: &EventEnvelope,
+  index: usize,
+  text: &str,
+) -> Vec<EventEnvelope> {
+  repair::effective_interview(journal)
+    .into_iter()
     .enumerate()
     .map(|(position, original)| {
-      // The revised session is fresh: renumber contiguously from 1 so the
-      // store's "first event must be seq 1" head check passes, independent of
-      // the source session's lock/start offset.
       let mut event = session_event(
-        &new_id,
+        new_id,
         position as u64 + 1,
         &original.event_type,
-        CMD,
+        REVISE,
         "Interviewing",
       );
-      event.actor.clone_from(&original.actor);
+      event.actor = original.actor;
       event.payload = if position == 0 {
         json!({
-          "kind":"session", "command":CMD, "source_state":"New",
+          "kind":"session", "command":REVISE, "source_state":"New",
           "destination_state":"Interviewing", "profile":original.payload.get("profile"),
-          "revision_of":id, "source_seq":expected_seq,
-          // §18A.1: events.cue declares `changed_question?: string`, so stamp the
-          // question slug rather than the raw 1-based index (a number fails the
-          // Fjall envelope validator's string check).
+          "revision_of":source.session_id, "source_seq":source.seq,
           "changed_question":question_slug(index)
         })
       } else {
-        // Carry the original payload forward so its `kind` and closed answer
-        // fields survive; only the revised question's answer and hash change.
-        let mut payload = original.payload.clone();
+        let mut payload = original.payload;
         if let Some(object) = payload.as_object_mut() {
           object.insert("source_event_id".into(), json!(original.event_id));
           object.insert("question_kind".into(), json!("normal"));
           object.insert("destination_state".into(), json!("Interviewing"));
-          if position == question {
-            let normalized = text.trim().to_lowercase();
-            object.insert("answer".into(), json!(text.trim()));
+          if position.checked_sub(1) == Some(index) {
+            object.insert("answer".into(), json!(text));
             object.insert(
               "normalized_answer_hash".into(),
-              json!(canonical_sha256(normalized.as_bytes())),
+              json!(canonical_sha256(text.to_lowercase().as_bytes())),
             );
           }
         }
@@ -945,16 +977,7 @@ pub fn revise(
       };
       event
     })
-    .collect();
-  // §21: the copied prefix acquires the new session's lock in the same batch as
-  // its events. The guard borrows `store`, so it must drop before the handle.
-  let mut guard = store
-    .append_acquiring_lock_sync_all(&events, &[])
-    .map_err(|e| super::write_failure(CMD, &new_id, &e))?;
-  refresh_projection(&store, &new_id, Some(&mut guard));
-  drop(guard);
-  let committed = load(&store, CMD, &new_id)?;
-  summary_with_live_lock(&store, CMD, &new_id, &committed)
+    .collect()
 }
 
 /// List sessions one page at a time, ordered by recency, with an opaque cursor.
@@ -2307,11 +2330,8 @@ fn run_artifact_command<T>(
   result
 }
 
-fn bind_failure(mut failure: CliFailure, full: &[EventEnvelope]) -> CliFailure {
-  let view = InterviewPrompt::from_events(full);
-  failure.state = Some(view.state.as_str());
-  failure.last_seq = view.head.map_or(0, |event| event.seq);
-  failure
+fn bind_failure(failure: CliFailure, full: &[EventEnvelope]) -> CliFailure {
+  InterviewPrompt::from_events(full).with_checkpoint(failure)
 }
 
 fn reducer_commit_error(
