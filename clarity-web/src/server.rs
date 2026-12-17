@@ -768,16 +768,12 @@ fn prepare_ai_operation(
   }
 }
 
-/// §13 repair recovery: the extraction response parsed as the wrong JSON
-/// shape. Repair it within the same effect, emit the repair terminal, and
-/// re-parse the repaired document into extraction fields.
 #[allow(clippy::too_many_arguments)]
 async fn repair_ai_extraction(
   writer: &mut AiEventWriter<'_>,
   provider: &OpenCodeProvider,
   op: &AiOperation,
-  effect_id: &str,
-  request_event_id: &str,
+  source: AiAttempt<'_>,
   raw: &str,
   detail: &str,
 ) -> Result<serde_json::Value, anyhow::Error> {
@@ -797,6 +793,7 @@ async fn repair_ai_extraction(
     anyhow::Error::new(error).context("repair request refused: secret detected (§22A.2)")
   })?;
 
+  let attempt_no = source.number + 1;
   let repair_request_id = emit_ai_call_requested(
     writer,
     "repair_json",
@@ -805,10 +802,10 @@ async fn repair_ai_extraction(
     repair_prepared.timeout_ms,
     provider.provider_name(),
     provider.model().map(String::as_str),
-    effect_id,
-    1,
-    1,
-    &[request_event_id],
+    source.effect_id,
+    attempt_no,
+    AI_CALL_MAX_ATTEMPTS,
+    &[source.request_event_id],
   )?;
   let repaired = provider
     .repair_json(&repair_prepared)
@@ -823,9 +820,9 @@ async fn repair_ai_extraction(
       Ok((fields, repair.repaired_hash))
     });
   let attempt = AiAttempt {
-    effect_id,
+    effect_id: source.effect_id,
     request_event_id: &repair_request_id,
-    number: 1,
+    number: attempt_no,
   };
   match repaired {
     Ok((value, response_hash)) => {
@@ -846,7 +843,7 @@ async fn repair_ai_extraction(
       )?;
       Err(
         ClarityError::AiRepairFailed {
-          effect_id: effect_id.to_string(),
+          effect_id: source.effect_id.to_string(),
           repair_attempts: 1,
           last_error: error.to_string(),
         }
@@ -949,9 +946,10 @@ async fn run_ai_call(
         // §13 repair recovery: wrong-shaped extraction JSON is repaired
         // within the same effect instead of retried against the same prompt.
         if let (
+          true,
           ExtractionError::InvalidJsonResponse { raw, detail },
           AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. },
-        ) = (&error, &op)
+        ) = (attempt_no < AI_CALL_MAX_ATTEMPTS, &error, &op)
         {
           emit_ai_terminal(
             &mut writer,
@@ -959,16 +957,7 @@ async fn run_ai_call(
             attempt,
             AiVerdict::Failed(&error),
           )?;
-          return repair_ai_extraction(
-            &mut writer,
-            provider,
-            &op,
-            &effect_id,
-            &last_request_event_id,
-            raw,
-            detail,
-          )
-          .await;
+          return repair_ai_extraction(&mut writer, provider, &op, attempt, raw, detail).await;
         }
         let retryable = is_retryable_extraction_error(&error);
         last_error = Some(error);
@@ -2739,6 +2728,7 @@ mod integration_tests {
   async fn serve_loopback_reply(
     listener: &tokio::net::TcpListener,
     path: &str,
+    status: reqwest::StatusCode,
     body: &serde_json::Value,
     on_request: impl FnOnce() -> anyhow::Result<()>,
   ) -> anyhow::Result<()> {
@@ -2769,9 +2759,26 @@ mod integration_tests {
     reader.read_exact(&mut vec![0; bytes]).await?;
     on_request()?;
     let text = body.to_string();
-    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+    let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
     reader.get_mut().write_all(response.as_bytes()).await?;
     Ok(())
+  }
+
+  async fn serve_ai_attempt(
+    listener: &tokio::net::TcpListener,
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    on_request: impl Fn() -> anyhow::Result<()>,
+  ) -> anyhow::Result<()> {
+    serve_loopback_reply(
+      listener,
+      "/session",
+      reqwest::StatusCode::OK,
+      &json!({"id":"test"}),
+      &on_request,
+    )
+    .await?;
+    serve_loopback_reply(listener, "/session/test/message", status, body, on_request).await
   }
 
   #[tokio::test]
@@ -2800,19 +2807,18 @@ mod integration_tests {
       let repair =
         json!({"type":"text", "text":json!({"repaired_ok":true,"repaired":repaired}).to_string()});
       let peer = async {
-        for (path, body, operation) in [
-          ("/session", json!({"id":"test"}), "extract_fields"),
-          ("/session/test/message", initial, "extract_fields"),
-          ("/session", json!({"id":"test"}), "repair_json"),
-          ("/session/test/message", repair, "repair_json"),
-        ] {
-          serve_loopback_reply(&listener, path, &body, || {
+        for (body, operation, attempt_no) in
+          [(initial, "extract_fields", 1), (repair, "repair_json", 2)]
+        {
+          serve_ai_attempt(&listener, reqwest::StatusCode::OK, &body, || {
             let events = store.load_events(emit.session_id())?;
             let request = events
               .last()
               .context("outbound request needs a committed event")?;
             assert_eq!(request.event_type, "AiCallRequested");
             assert_eq!(request.payload["operation"], operation);
+            assert_eq!(request.payload["attempt_no"], attempt_no);
+            assert_eq!(request.payload["max_attempts"], 3);
             assert!(store.read_session_lock(emit.session_id())?.is_some());
             Ok(())
           })
@@ -2863,7 +2869,91 @@ mod integration_tests {
         events[0].payload["effect_id"]
       );
       assert_eq!(events[3].payload["request_event_id"], events[2].event_id);
+      assert_eq!(events[3].payload["attempt_no"], 2);
       assert!(store.read_session_lock(emit.session_id())?.is_none());
+    }
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn json_repair_can_use_the_last_attempt_but_never_exceeds_the_budget() -> anyhow::Result<()>
+  {
+    use reqwest::StatusCode;
+    use tokio::net::TcpListener;
+
+    for transient_failures in [1, 2] {
+      let dir = tempfile::tempdir()?;
+      let store = Arc::new(FjallEventStore::open(dir.path())?);
+      let emit = AiCallEmitContext::new(Arc::clone(&store), "session-repair-budget");
+      let listener = TcpListener::bind("127.0.0.1:0").await?;
+      let provider = OpenCodeProvider::new(
+        format!("http://{}", listener.local_addr()?),
+        "budget-fixture".into(),
+      )?;
+      let can_repair = transient_failures == 1;
+      let peer = async move {
+        for _ in 0..transient_failures {
+          serve_ai_attempt(&listener, StatusCode::TOO_MANY_REQUESTS, &json!({}), || {
+            Ok(())
+          })
+          .await?;
+        }
+        let invalid = json!({"type":"text", "text":"{}"});
+        serve_ai_attempt(&listener, StatusCode::OK, &invalid, || Ok(())).await?;
+        if can_repair {
+          let repaired = json!({"repaired_ok":true,"repaired":{"fields":[],"confidence":0.91}});
+          let response = json!({"type":"text","text":repaired.to_string()});
+          serve_ai_attempt(&listener, StatusCode::OK, &response, || Ok(())).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+      };
+      let operation = AiOperation::ExtractFields {
+        text: "test extraction".into(),
+        context: ExtractionContext::default(),
+        schema: None,
+      };
+      let (result, served) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(run_ai_call(&emit, &provider, operation), peer)
+      })
+      .await?;
+      served?;
+
+      let events = store.load_events(emit.session_id())?;
+      let requests: Vec<_> = events
+        .iter()
+        .filter(|ev| ev.event_type == "AiCallRequested")
+        .collect();
+      let [first, second, last] = requests.as_slice() else {
+        anyhow::bail!("expected exactly three provider requests");
+      };
+      for (request, number) in requests.iter().zip(1..=3) {
+        assert_eq!(request.payload["attempt_no"], number);
+        assert_eq!(request.payload["max_attempts"], 3);
+        assert_eq!(request.payload["effect_id"], first.payload["effect_id"]);
+      }
+      assert_eq!(first.payload["operation"], "extract_fields");
+      assert_eq!(second.payload["operation"], "extract_fields");
+      let terminal = events.last().context("terminal verdict")?;
+      assert_eq!(terminal.payload["request_event_id"], last.event_id);
+      assert_eq!(terminal.payload["attempt_no"], 3);
+      if can_repair {
+        assert_eq!(result?["confidence"], 0.91);
+        assert_eq!(last.payload["operation"], "repair_json");
+        assert_eq!(last.payload["input_event_ids"], json!([second.event_id]));
+        assert_eq!(terminal.event_type, "AiJsonRepairSucceeded");
+      } else {
+        let error = result.expect_err("invalid JSON on the last attempt must fail");
+        assert!(matches!(
+          error.downcast_ref::<ClarityError>(),
+          Some(ClarityError::AiCallFailed { attempts: 3, .. })
+        ));
+        assert_eq!(last.payload["operation"], "extract_fields");
+        assert_eq!(terminal.event_type, "AiCallFailed");
+        assert_eq!(
+          terminal.payload["failure_category"],
+          "invalid_json_response"
+        );
+      }
     }
     Ok(())
   }

@@ -96,6 +96,8 @@ If export returns `ExportOutcomeUnknown` or the process stops before reporting s
 
 After an interrupted AI operation, `interview status SESSION_ID` warns if the provider outcome is still unconfirmed. With `--json`, `data.pending_ai_effects` gives the latest pending request per effect, its attempt number, and the ambiguity event ID when one was recorded. A verdict for an earlier attempt does not clear a newer one. Checking status does not call the provider or retry the request.
 
+OpenCode-backed operations have at most three attempts, including JSON repair. An invalid response on the last attempt returns a provider error instead of sending another request.
+
 ## Review the implementation task
 
 Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change and acceptance criteria. Add `--json` for the full draft, schema hash, content hash and local ID. The command validates the bead with CUE. Use `scripts/clarity-plan --resume SESSION_ID --output NEW_DIRECTORY` to save it with the rest of the draft.
