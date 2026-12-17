@@ -1,6 +1,5 @@
 "use client"
 
-import { useMemo } from "react"
 import type { Answer } from "@/components/planning-coach"
 import { PROMPT_STEPS, getStepsForPhase } from "@/lib/prompts"
 
@@ -22,24 +21,22 @@ export function StateMachine({
 }) {
   const completedIds = answers.map((a) => a.stepId)
 
-  const phaseStates = useMemo(() => {
-    return PHASES.map((phase) => {
-      const steps = getStepsForPhase(phase)
-      const done = steps.filter((s) => completedIds.includes(s.id))
-      const currentStep = steps.find((s) => !completedIds.includes(s.id))
-      const isComplete = steps.length > 0 && currentStep === undefined
-      const isActive = activePhase === phase
-      return {
-        phase,
-        steps,
-        total: steps.length,
-        done: done.length,
-        isComplete,
-        isActive,
-        currentStep: isActive ? currentStep : null,
-      }
-    })
-  }, [answers, activePhase, completedIds])
+  const phaseStates = PHASES.map((phase) => {
+    const steps = getStepsForPhase(phase)
+    const done = steps.filter((s) => completedIds.includes(s.id))
+    const currentStep = steps.find((s) => !completedIds.includes(s.id))
+    const isComplete = steps.length > 0 && currentStep === undefined
+    const isActive = activePhase === phase
+    return {
+      phase,
+      steps,
+      total: steps.length,
+      done: done.length,
+      isComplete,
+      isActive,
+      currentStep: isActive ? currentStep : null,
+    }
+  })
 
   // Current global step index
   const allSteps = PROMPT_STEPS.filter((s) => s.required)
@@ -48,7 +45,7 @@ export function StateMachine({
   const completedSteps = allSteps.filter((s) => completedIds.includes(s.id)).length
 
   return (
-    <div className="flex h-full flex-col gap-6 p-4">
+    <div className="flex h-full flex-col gap-6 overflow-y-auto p-4">
       {/* Overall progress */}
       <div className="space-y-2">
         <div className="flex items-center justify-between">

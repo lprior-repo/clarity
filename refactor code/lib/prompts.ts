@@ -98,7 +98,7 @@ export const PROMPT_STEPS: PromptStep[] = [
     hint: "Think in small, testable units. 'auth: implement login endpoint', 'auth: add token refresh middleware', 'ui: build login form'. Mark dependencies with 'blocks:' if needed.",
     required: true,
     followUp:
-      "Good decomposition. You can click any task in the sidebar to add acceptance criteria, edge cases, and test specs before handing off.",
+      "Good decomposition. Select a task in the Plan panel to add acceptance criteria, edge cases, and test specs before handing off.",
   },
 
   // ── Deliver ───────────────────────────
@@ -107,7 +107,7 @@ export const PROMPT_STEPS: PromptStep[] = [
     phase: "deliver",
     title: "Final Review",
     question:
-      "Look at your plan in the sidebar. Any tasks missing acceptance criteria? Any unclear dependencies? Any edge cases you haven't considered?",
+      "Look at the Plan panel. Any tasks missing acceptance criteria? Any unclear dependencies? Any edge cases you haven't considered?",
     hint: "This is your last checkpoint. The quality of your task specs directly determines agent output quality.",
     required: false,
   },

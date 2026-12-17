@@ -100,7 +100,9 @@ The `clarity-web` crate carries the whole planning domain:
 
 ### Web UI
 
-The web UI is a React 19 / Next.js app under [`refactor code/`](./refactor%20code). It renders the planning flow with `PlanningCoach`, `ArtifactPanel`, `GraphVisualizer` and `StateMachine` components over the four Double Diamond phases: discover, define, develop, deliver. Run it with `npm run dev` from that directory; it is a prototype and does not replace the CLI.
+The web UI is a React 19 / Next.js app under [`refactor code/`](./refactor%20code). It renders the four Double Diamond phases: Discover, Define, Develop, and Deliver. From that directory, run `pnpm install --frozen-lockfile`, then `pnpm dev`. Run `pnpm lint` on Node.js 22.12 or newer to check the prototype sources.
+
+On a narrow screen, switch between the Coach and Plan views. In Plan, select a task to add acceptance criteria, edge cases, and test specs. Answers and task details are kept in memory and cleared on reload. The prototype does not replace the CLI.
 
 ### CUE schemas
 

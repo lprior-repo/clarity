@@ -9,9 +9,17 @@ interface ArtifactPanelProps {
   activePhase: string
 }
 
+const TASK_DETAIL_FIELDS = [
+  { key: "criteria", label: "Acceptance Criteria" },
+  { key: "edgeCases", label: "Edge Cases" },
+  { key: "testSpecs", label: "Test Specs" },
+] as const
+
+type TaskDetailField = (typeof TASK_DETAIL_FIELDS)[number]["key"]
+type TaskNotes = Partial<Record<TaskDetailField, string>>
+
 function getVal(answers: Answer[], id: string) {
-  const v = answers.find((a) => a.stepId === id)?.value
-  return v && v !== "(skipped)" ? v : null
+  return answers.find((a) => a.stepId === id)?.value ?? null
 }
 
 function parseLines(text: string | null) {
@@ -90,12 +98,14 @@ function TaskRow({
   onSelect: () => void
 }) {
   const parts = text.split(":")
-  const module = parts.length > 1 ? parts[0].trim() : null
+  const taskModule = parts.length > 1 ? parts[0].trim() : null
   const title = parts.length > 1 ? parts.slice(1).join(":").trim() : text
 
   return (
     <button
       type="button"
+      aria-expanded={selected}
+      aria-controls={selected ? `task-detail-${index}` : undefined}
       onClick={onSelect}
       className={`animate-fade-up flex w-full items-start gap-2.5 rounded-md px-2 py-2 text-left transition-all ${
         selected
@@ -114,9 +124,9 @@ function TaskRow({
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
-          {module && (
+          {taskModule && (
             <span className="rounded bg-chart-5/15 px-1.5 py-0.5 font-mono text-xs text-chart-5">
-              {module}
+              {taskModule}
             </span>
           )}
         </div>
@@ -142,71 +152,36 @@ function TaskRow({
 }
 
 function TaskDetail({
-  task,
   index,
-  onClose,
+  notes,
+  onChange,
 }: {
-  task: string
   index: number
-  onClose: () => void
+  notes?: TaskNotes
+  onChange: (field: TaskDetailField, value: string) => void
 }) {
-  const parts = task.split(":")
-  const module = parts.length > 1 ? parts[0].trim() : null
-  const title = parts.length > 1 ? parts.slice(1).join(":").trim() : task
-
   return (
-    <div className="animate-fade-up rounded-lg border border-primary/20 bg-primary/5">
-      <div className="flex items-center justify-between border-b border-primary/10 px-3 py-2">
-        <div className="flex items-center gap-2">
-          <span className="flex h-5 w-5 items-center justify-center rounded bg-primary font-mono text-xs text-primary-foreground">
-            {index + 1}
-          </span>
-          {module && (
-            <span className="rounded bg-chart-5/15 px-1.5 py-0.5 font-mono text-xs text-chart-5">
-              {module}
-            </span>
-          )}
-          <span className="text-sm font-medium text-foreground">{title}</span>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded p-0.5 text-muted-foreground hover:text-foreground"
-        >
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-            <path
-              d="M4 4L10 10M10 4L4 10"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-            />
-          </svg>
-        </button>
-      </div>
-      <div className="space-y-3 px-3 py-3">
-        <div>
+    <div id={`task-detail-${index}`} className="mb-2 space-y-3 rounded-lg border border-primary/20 bg-primary/5 px-3 py-3">
+      {TASK_DETAIL_FIELDS.map(({ key, label }) => (
+        <label key={key} className="block">
           <span className="mb-1 block text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            Acceptance Criteria
+            {label}
           </span>
-          <div className="rounded border border-dashed border-border/50 px-3 py-3 text-center text-xs text-muted-foreground/40">
-            Add criteria in the Develop phase
-          </div>
-        </div>
-        <div>
-          <span className="mb-1 block text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            Edge Cases
-          </span>
-          <div className="rounded border border-dashed border-border/50 px-3 py-3 text-center text-xs text-muted-foreground/40">
-            The coach will prompt you for these
-          </div>
-        </div>
-      </div>
+          <textarea
+            rows={2}
+            value={notes?.[key] ?? ""}
+            onChange={event => onChange(key, event.target.value)}
+            className="block w-full resize-y rounded border border-border bg-card px-2 py-1.5 text-base text-foreground focus-visible:border-primary focus-visible:outline-none sm:text-sm"
+          />
+        </label>
+      ))}
     </div>
   )
 }
 
 export function ArtifactPanel({ answers, activePhase }: ArtifactPanelProps) {
   const [selectedTask, setSelectedTask] = useState<number | null>(null)
+  const [taskNotes, setTaskNotes] = useState<Partial<Record<number, TaskNotes>>>({})
 
   const problem = getVal(answers, "problem")
   const antithesis = getVal(answers, "antithesis")
@@ -219,12 +194,12 @@ export function ArtifactPanel({ answers, activePhase }: ArtifactPanelProps) {
 
   const required = PROMPT_STEPS.filter((s) => s.required)
   const done = required.filter((s) =>
-    answers.some((a) => a.stepId === s.id && a.value !== "(skipped)"),
+    answers.some((a) => a.stepId === s.id && a.value !== null),
   )
   const progress =
     required.length > 0 ? Math.round((done.length / required.length) * 100) : 0
 
-  const hasAnything = answers.length > 0
+  const hasAnything = !!(problem || antithesis || solution || persona || scenario || useCases.length || constraints || tasks.length)
 
   return (
     <div className="flex h-full flex-col">
@@ -242,7 +217,7 @@ export function ArtifactPanel({ answers, activePhase }: ArtifactPanelProps) {
       </div>
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto px-4 py-2">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2 [overflow-wrap:anywhere]">
         {!hasAnything ? (
           <div className="flex h-full items-center justify-center">
             <p className="max-w-xs text-center text-sm leading-relaxed text-muted-foreground/40">
@@ -309,26 +284,26 @@ export function ArtifactPanel({ answers, activePhase }: ArtifactPanelProps) {
             {tasks.length > 0 && (
               <>
                 <SectionHeader label="Tasks" count={tasks.length} />
-                {selectedTask !== null && tasks[selectedTask] && (
-                  <div className="mb-2">
-                    <TaskDetail
-                      task={tasks[selectedTask]}
-                      index={selectedTask}
-                      onClose={() => setSelectedTask(null)}
-                    />
-                  </div>
-                )}
                 <div className="space-y-0.5">
                   {tasks.map((t, i) => (
-                    <TaskRow
-                      key={i}
-                      text={t}
-                      index={i}
-                      selected={selectedTask === i}
-                      onSelect={() =>
-                        setSelectedTask(selectedTask === i ? null : i)
-                      }
-                    />
+                    <div key={i}>
+                      <TaskRow
+                        text={t}
+                        index={i}
+                        selected={selectedTask === i}
+                        onSelect={() => setSelectedTask(prev => prev === i ? null : i)}
+                      />
+                      {selectedTask === i && (
+                        <TaskDetail
+                          index={i}
+                          notes={taskNotes[i]}
+                          onChange={(field, value) => setTaskNotes(prev => ({
+                            ...prev,
+                            [i]: { ...prev[i], [field]: value },
+                          }))}
+                        />
+                      )}
+                    </div>
                   ))}
                 </div>
               </>

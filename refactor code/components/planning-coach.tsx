@@ -2,12 +2,12 @@
 
 // Minimal-React: all animation via rAF + CSS custom properties
 // Architecture mirrors Dioxus signal-driven components for portability
-import { useState, useRef, useEffect, useCallback, useMemo } from "react"
+import { useState, useRef, useEffect, useMemo } from "react"
 import { PROMPT_STEPS, getStepsForPhase } from "@/lib/prompts"
 
 export interface Answer {
   stepId: string
-  value: string
+  value: string | null
   timestamp: number
 }
 
@@ -116,27 +116,20 @@ interface StreamState {
   visible: string[]    // fully-or-partially revealed text per frame
 }
 
-function InlineTerminalStream({ cmds, stepId }: { cmds: TermCmd[]; stepId: string }) {
+function InlineTerminalStream({ cmds }: { cmds: TermCmd[] }) {
   const frames = useMemo(() => buildFrames(cmds), [cmds])
 
-  const [state, setState] = useState<StreamState>({
+  const [state, setState] = useState<StreamState>(() => ({
     frameIdx: 0, charIdx: 0, pausing: 0,
-    visible: new Array(frames.length).fill(""),
-  })
+    visible: Array.from({ length: frames.length }, () => ""),
+  }))
 
   const rafRef  = useRef<number>(0)
   const lastRef = useRef<number>(0)
-  const stateRef = useRef(state)
-  stateRef.current = state
-
-  // Reset fully when stepId changes
-  useEffect(() => {
-    cancelAnimationFrame(rafRef.current)
-    setState({ frameIdx: 0, charIdx: 0, pausing: 0, visible: new Array(frames.length).fill("") })
-    lastRef.current = 0
-  }, [stepId, frames.length])
+  const allDone = state.frameIdx >= frames.length
 
   useEffect(() => {
+    if (allDone) return
     const TICK = 18              // ms between rAF ticks we honour (≈55fps)
     const CMD_CHARS  = 4         // chars per tick while typing a command
     const OUT_CHARS  = 8         // chars per tick for output (feels like a flush)
@@ -175,10 +168,7 @@ function InlineTerminalStream({ cmds, stepId }: { cmds: TermCmd[]; stepId: strin
 
     rafRef.current = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafRef.current)
-  }, [frames])
-
-  const allDone = state.frameIdx >= frames.length
-  const activeFrame = frames[state.frameIdx]
+  }, [allDone, frames])
 
   return (
     <div className="relative my-3 overflow-hidden rounded-lg border border-white/[0.08] bg-[hsl(0,0%,2%)] shadow-xl">
@@ -257,11 +247,11 @@ function InlineTerminalStream({ cmds, stepId }: { cmds: TermCmd[]; stepId: strin
               {/* Prompt char */}
               {frame.kind === "cmd"
                 ? <span className="shrink-0 select-none text-emerald-500/80">$</span>
-                : <span className="shrink-0 select-none pl-[4.5rem] text-white/15">{"→"}</span>
+                : <span className="shrink-0 select-none text-white/15 sm:pl-[4.5rem]">{"→"}</span>
               }
 
               {/* Text + cursor */}
-              <span className={frame.kind === "cmd" ? "text-white/90" : "text-white/35"}>
+              <span className={`min-w-0 [overflow-wrap:anywhere] ${frame.kind === "cmd" ? "text-white/90" : "text-white/35"}`}>
                 {text}
                 {isActive && state.pausing === 0 && (
                   <span className="ml-px inline-block h-[0.85em] w-[6px] translate-y-[1px] bg-white/75 align-text-bottom animate-terminal-blink" />
@@ -312,7 +302,7 @@ function CoachBubble({ label, children }: { label?: string; children: React.Reac
 function UserBubble({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex animate-fade-up justify-end">
-      <div className="max-w-lg rounded-lg bg-secondary px-4 py-2.5 text-sm leading-relaxed text-foreground ring-1 ring-white/[0.06]">
+      <div className="max-w-lg whitespace-pre-wrap rounded-lg bg-secondary px-4 py-2.5 text-sm leading-relaxed text-foreground ring-1 ring-white/[0.06] [overflow-wrap:anywhere]">
         {children}
       </div>
     </div>
@@ -327,6 +317,7 @@ function HUDStrip({ answers }: { answers: Answer[] }) {
     const agents = new Map<Agent, number>()
     let total = 0
     for (const answer of answers) {
+      if (answer.value === null) continue
       for (const { agent } of cmdsForStep(answer.stepId, answer.value)) {
         agents.set(agent, (agents.get(agent) ?? 0) + 1)
         total += 1
@@ -338,7 +329,7 @@ function HUDStrip({ answers }: { answers: Answer[] }) {
   if (total === 0) return null
 
   return (
-    <div className="flex shrink-0 items-center gap-3 border-b border-white/[0.04] bg-[hsl(0,0%,3%)] px-6 py-1">
+    <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-white/[0.04] bg-[hsl(0,0%,3%)] px-3 py-1 sm:px-6">
       <span className="font-mono text-[10px] text-white/20">SIMULATED CALLS</span>
       <span className="font-mono text-[10px] font-bold text-primary">{total}</span>
       {Array.from(agents, ([agent, n]) => (
@@ -362,16 +353,17 @@ export function PlanningCoach({
 }: {
   activePhase: string
   answers: Answer[]
-  onAnswer: (stepId: string, value: string) => void
+  onAnswer: (stepId: string, value: string | null) => void
   onPhaseChange: (phase: string) => void
 }) {
-  const [draft, setDraft] = useState("")
+  const [drafts, setDrafts] = useState<Partial<Record<string, string>>>({})
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
   const completedIds = answers.map(a => a.stepId)
-  const phaseSteps = getStepsForPhase(activePhase)
+  const phaseSteps = useMemo(() => getStepsForPhase(activePhase), [activePhase])
   const currentStep = phaseSteps.find(s => !completedIds.includes(s.id))
+  const draft = currentStep ? drafts[currentStep.id] ?? "" : ""
 
   // Build thread: coach Q → user A → terminal → followUp → next Q ...
   const thread = useMemo(() => {
@@ -385,8 +377,8 @@ export function PlanningCoach({
       const answer = answers.find(a => a.stepId === step.id)
       t.push({ type: "coach", content: step.question, label: step.title })
       if (answer) {
-        t.push({ type: "user", content: answer.value })
-        const cmds = cmdsForStep(step.id, answer.value)
+        t.push({ type: "user", content: answer.value ?? "(skipped)" })
+        const cmds = answer.value === null ? [] : cmdsForStep(step.id, answer.value)
         if (cmds.length) t.push({ type: "terminal", cmds, stepId: step.id })
         if (step.followUp) t.push({ type: "coach", content: step.followUp })
       } else break
@@ -399,19 +391,28 @@ export function PlanningCoach({
     const el = scrollRef.current
     if (!el) return
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" })
-  }, [thread.length])
+  }, [activePhase, thread.length])
 
-  useEffect(() => { inputRef.current?.focus() }, [currentStep?.id])
+  useEffect(() => {
+    if (window.matchMedia("(pointer: fine)").matches) inputRef.current?.focus({ preventScroll: true })
+  }, [currentStep?.id])
 
-  const handleSubmit = useCallback(() => {
-    if (!draft.trim() || !currentStep) return
-    onAnswer(currentStep.id, draft.trim())
-    setDraft("")
-  }, [draft, currentStep, onAnswer])
+  function finishPrompt(stepId: string, value: string | null) {
+    onAnswer(stepId, value)
+    setDrafts(prev => ({ ...prev, [stepId]: "" }))
+  }
 
-  const handleKey = useCallback((e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); handleSubmit() }
-  }, [handleSubmit])
+  function handleSubmit() {
+    const value = draft.trim()
+    if (value && currentStep) finishPrompt(currentStep.id, value)
+  }
+
+  function handleKey(e: React.KeyboardEvent) {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      handleSubmit()
+    }
+  }
 
   const phaseComplete = phaseSteps.length > 0 && currentStep === undefined
   const PHASES = ["discover", "define", "develop", "deliver"]
@@ -423,7 +424,7 @@ export function PlanningCoach({
       <HUDStrip answers={answers} />
 
       {/* Conversation scroll area */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-6 py-6 scroll-smooth">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 scroll-smooth sm:px-6 sm:py-6">
         <div className="mx-auto max-w-xl space-y-4">
           {thread.map((entry, i) => {
             if (entry.type === "terminal") {
@@ -431,7 +432,6 @@ export function PlanningCoach({
                 <InlineTerminalStream
                   key={`term-${entry.stepId}`}
                   cmds={entry.cmds}
-                  stepId={entry.stepId}
                 />
               )
             }
@@ -462,7 +462,7 @@ export function PlanningCoach({
                 {nextPhase
                   ? "This phase is locked in. Ready to move forward?"
                   : ready
-                    ? "All required prompts are complete. Review tasks in the sidebar before handoff."
+                    ? "All required prompts are complete. Review tasks in the Plan panel before handoff."
                     : "Finish the required prompts in Discover, Define, and Develop before handoff."}
               </CoachBubble>
               {nextPhase && (
@@ -483,24 +483,28 @@ export function PlanningCoach({
 
       {/* Input bar */}
       {currentStep && !phaseComplete && (
-        <div className="shrink-0 border-t border-white/[0.06] px-6 py-4">
+        <div className="shrink-0 border-t border-white/[0.06] px-3 py-2 sm:px-6 sm:py-4">
           <div className="mx-auto max-w-xl">
             <div className="overflow-hidden rounded-lg border border-white/[0.08] bg-card ring-0 transition-all focus-within:border-primary/40 focus-within:ring-1 focus-within:ring-primary/20">
               <textarea
                 ref={inputRef}
                 value={draft}
-                onChange={e => setDraft(e.target.value)}
+                onChange={e => {
+                  const value = e.target.value
+                  setDrafts(prev => ({ ...prev, [currentStep.id]: value }))
+                }}
                 onKeyDown={handleKey}
+                aria-label={currentStep.title}
                 placeholder={`${currentStep.title}...`}
                 rows={3}
-                className="w-full resize-none bg-transparent px-4 py-3 text-sm text-foreground placeholder:text-white/20 focus:outline-none"
+                className="w-full resize-none bg-transparent px-4 py-3 text-base text-foreground placeholder:text-white/20 focus:outline-none sm:text-sm"
               />
               <div className="flex items-center justify-between px-4 py-2 border-t border-white/[0.05]">
                 <div className="flex items-center gap-3">
                   {!currentStep.required && (
                     <button
                       type="button"
-                      onClick={() => { onAnswer(currentStep.id, "(skipped)"); setDraft("") }}
+                      onClick={() => finishPrompt(currentStep.id, null)}
                       className="text-xs text-muted-foreground/50 hover:text-foreground"
                     >
                       Skip
