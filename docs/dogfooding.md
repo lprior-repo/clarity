@@ -127,7 +127,7 @@ scripts/clarity-review "$HOME/my-first-plan" --prepare "$HOME/review-checklists"
 scripts/clarity-review "$HOME/my-first-plan" --report ./wardley-report.json
 ```
 
-The checker rebuilds the plan from the live session and compares all four saved files byte for byte. Reformatting JSON also changes the bytes. If they differ, keep the originals and resume the session into a new directory. A bundle hash binds the exact files and reviewer schema. A separate event prefix hash identifies the source history.
+The checker rebuilds the plan from the live session and compares all four saved files byte for byte. Reformatting JSON also changes the bytes. If they differ, keep the originals and resume the session into a new directory. The bundle hash binds the exact files and reviewer schema. The event prefix hash identifies the committed history through the draft’s artifact validation. Later activity, such as rebuilding a transcript, does not change the checklist for that draft. If an older report is marked `stale`, prepare a fresh checklist and recheck its citations before resubmitting.
 
 Each checklist contains one role's scope, allowed event IDs, missing evidence and the two hashes. The checklists omit answer text and verdicts. Reviewers need to examine the relevant evidence separately. An event ID alone cannot establish that a claim is correct.
 

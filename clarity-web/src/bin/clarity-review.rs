@@ -147,7 +147,6 @@ async fn replay(session_id: &str, output: &Path, store_root: &Path) -> Result<()
   .await
 }
 
-/// Resolve the source Fjall root exactly as the evidence loader does.
 fn fjall_root() -> Result<PathBuf> {
   env::var_os("CLARITY_FJALL_ROOT").map_or_else(
     || {
@@ -159,9 +158,6 @@ fn fjall_root() -> Result<PathBuf> {
   )
 }
 
-/// Recursively copy `src` into `dst` so a replay can resume against an isolated
-/// snapshot of the session log without appending continuation events back to the
-/// source store the evidence loader reads.
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
   fs::create_dir_all(dst).map_err(|_| Error::ReplayFailed)?;
   for entry in fs::read_dir(src).map_err(|_| Error::ReplayFailed)? {
@@ -183,16 +179,32 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
   }
   Ok(())
 }
+
+fn draft_prefix<'a>(events: &'a [EventEnvelope], source: &str) -> Result<&'a [EventEnvelope]> {
+  let (mut kirk, mut spec, mut bead) = (false, false, false);
+  let end = events
+    .iter()
+    .position(|event| {
+      let found = match event.event_type.as_str() {
+        "KirkCompiled" => &mut kirk,
+        "CueSpecValidated" => &mut spec,
+        "EnhancedBeadsValidated" => &mut bead,
+        _ => return false,
+      };
+      if event.payload["validated"].as_bool() == Some(true)
+        && event.payload["source_event_prefix_hash"].as_str() == Some(source)
+      {
+        *found = true;
+      }
+      kirk && spec && bead
+    })
+    .ok_or(Error::ArtifactMismatch)?;
+  events.get(..=end).ok_or(Error::ArtifactMismatch)
+}
+
 /// §14A.6 evidence selection: each role category cites canonical event types
 /// from the committed session log; categories with no committed evidence stay
 /// unavailable instead of borrowing KIRK section positions.
-fn session_events(session_id: &str) -> Result<Vec<EventEnvelope>> {
-  let store = FjallEventStore::open(fjall_root()?).map_err(|_| Error::ReviewUnavailable)?;
-  store
-    .load_events(session_id)
-    .map_err(|_| Error::ReviewUnavailable)
-}
-
 fn slot(role: &Role, events: &[EventEnvelope]) -> Slot {
   let mut unavailable = Vec::new();
   let evidence = role
@@ -242,12 +254,11 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
   {
     return Err(Error::ArtifactMismatch);
   }
-  // §14A.6 determinism: resume appends continuation events to whatever store it
-  // is pointed at. Replay against an isolated snapshot of the source log so the
-  // evidence loader below always reads the same compile-time state, making
-  // successive reviews of one bundle byte-identical.
   let replay_store = stage.join("replay-store");
   copy_tree(&fjall_root()?, &replay_store)?;
+  let events = FjallEventStore::open(&replay_store)
+    .and_then(|store| store.load_events(&spec.session_id))
+    .map_err(|_| Error::ReplayFailed)?;
   let fresh = stage.join("replay");
   replay(&spec.session_id, &fresh, &replay_store).await?;
   let mut hashes = BTreeMap::new();
@@ -258,14 +269,18 @@ async fn verify(folder: &Path, stage: &Path) -> Result<Summary> {
     hashes.insert(name, digest(bytes));
   }
   hashes.insert(SCHEMA_FILE, digest(SCHEMA));
-  let events = session_events(&spec.session_id)?;
+  let prefix = draft_prefix(&events, &spec.metadata.source_event_prefix_hash)?;
+  let event_prefix_hash = prefix
+    .last()
+    .and_then(|event| event.event_hash.clone())
+    .ok_or(Error::ArtifactMismatch)?;
   let reviewers = ROLES
     .iter()
-    .map(|role| (role.name, slot(role, &events)))
+    .map(|role| (role.name, slot(role, prefix)))
     .collect();
   Ok(Summary {
     session_id: spec.session_id,
-    event_prefix_hash: spec.metadata.source_event_prefix_hash,
+    event_prefix_hash,
     bundle_hash: digest(&serde_json::to_vec(&hashes)?),
     hashes,
     release_ready: false,

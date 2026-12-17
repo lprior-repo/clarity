@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use clarity_web::storage::FjallEventStore;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{process::Command, time::timeout};
@@ -53,6 +54,7 @@ async fn run(cmd: &mut Command, code: i32) -> Result<Vec<u8>> {
 
 struct Interview {
   root: TempDir,
+  db: PathBuf,
   bundle: PathBuf,
   source: PathBuf,
   initial: Value,
@@ -61,6 +63,7 @@ struct Interview {
 impl Interview {
   async fn create() -> Result<Self> {
     let root = tempfile::tempdir()?;
+    let db = root.path().join("db");
     let bundle = root.path().join("saved plan");
     let source = root.path().join("review.json");
     let mut answers = tempfile::tempfile()?;
@@ -85,7 +88,7 @@ impl Interview {
     answers.rewind()?;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_clarity-plan"));
     cmd
-      .env("CLARITY_FJALL_ROOT", root.path().join("db"))
+      .env("CLARITY_FJALL_ROOT", &db)
       .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
       .arg("--output")
       .arg(&bundle)
@@ -93,6 +96,7 @@ impl Interview {
     run(&mut cmd, 0).await?;
     let mut session = Self {
       root,
+      db,
       bundle,
       source,
       initial: Value::Null,
@@ -104,7 +108,7 @@ impl Interview {
   async fn review(&self, args: &[&str], code: i32) -> Result<Value> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_clarity-review"));
     cmd
-      .env("CLARITY_FJALL_ROOT", self.root.path().join("db"))
+      .env("CLARITY_FJALL_ROOT", &self.db)
       .env("CLARITY_BIN", env!("CARGO_BIN_EXE_clarity-web"))
       .arg(&self.bundle);
     for arg in args {
@@ -218,6 +222,49 @@ async fn reviewer_packets_are_scoped_and_repeatable() -> Result<()> {
   }
   let existing = session.review(&["--prepare"], 5).await?;
   assert_eq!(at(&existing, "/error")?, "OutputExists");
+  Ok(())
+}
+
+#[tokio::test]
+async fn review_evidence_survives_relocation_and_projection_rebuild() -> Result<()> {
+  let mut session = Interview::create().await?;
+  let id = at(&session.initial, "/session_id")?
+    .as_str()
+    .context("session id")?;
+  let before = FjallEventStore::open(&session.db)?.load_events(id)?;
+  let validation = before
+    .iter()
+    .find(|event| event.event_type == "EnhancedBeadsValidated")
+    .context("draft task validation")?;
+  assert_eq!(
+    at(&session.initial, "/event_prefix_hash")?,
+    &json!(validation.event_hash)
+  );
+  let eligible = at(&session.initial, "/reviewers/test/evidence/property-tests")?;
+  assert!(eligible
+    .as_array()
+    .context("property test evidence")?
+    .contains(&json!(validation.event_id)));
+
+  let restored = session.root.path().join("restored db");
+  fs::rename(&session.db, &restored)?;
+  session.db = restored;
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_clarity-web"));
+  cmd.env("CLARITY_FJALL_ROOT", &session.db).args([
+    "--json",
+    "interview",
+    "resume",
+    id,
+    "--rebuild-projection",
+  ]);
+  let rebuilt: Value = serde_json::from_slice(&run(&mut cmd, 0).await?)?;
+  assert_eq!(at(&rebuilt, "/data/projection_status/status")?, "written");
+  let after = FjallEventStore::open(&session.db)?.load_events(id)?;
+  assert!(after
+    .iter()
+    .skip(before.len())
+    .any(|event| event.event_type == "JsonlProjectionWritten"));
+  assert_eq!(session.review(&[], 4).await?, session.initial);
   Ok(())
 }
 
