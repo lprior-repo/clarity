@@ -218,6 +218,8 @@ package schema
 	changed_question?: string
 	repair_budget?: int & >=0
 	failed_gates?: [...string]
+	repair_questions?: [...string]
+	repair_question_id?: string
 }
 
 #AnswerPayload: close({
@@ -301,7 +303,13 @@ package schema
 #LockPayload: {
 	kind: "lock"
 	owner_token_hash: string
+	// Optional on historical records emitted before the lock audit was extended.
+	acquired_at?: string
+	refreshed_at?: string
+	released_at?: string
 	expires_at: string
+	hostname_hash?: string & =~"^sha256:[a-f0-9]{64}$"
+	pid_hint?: int & >=0 & <=4294967295
 	compare_and_set_result: "accepted" | "rejected"
 }
 

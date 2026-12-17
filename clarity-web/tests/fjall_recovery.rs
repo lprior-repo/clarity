@@ -48,8 +48,9 @@ fn busy_database_fails_closed_without_affecting_another_root() -> TestResult {
   let owner = FjallEventStore::open(dir.path())?;
   owner.append_event_sync_all(&event(1, "first")?)?;
   for args in [
-    ["interview", "abort", SESSION],
-    ["interview", "status", SESSION],
+    ["interview", "abort", SESSION].as_slice(),
+    ["interview", "status", SESSION].as_slice(),
+    ["interview", "start", "--profile", "rust-cli"].as_slice(),
   ] {
     let blocked = cli(dir.path()).args(args).output()?;
     assert_eq!(
@@ -60,6 +61,16 @@ fn busy_database_fails_closed_without_affecting_another_root() -> TestResult {
     );
     let failure: Value = serde_json::from_slice(&blocked.stderr)?;
     assert_eq!(failure["error"]["error_code"], "DatabaseAlreadyOpen");
+    let message = failure["error"]["message"]
+      .as_str()
+      .ok_or("missing error message")?;
+    assert!(message.contains(
+      dir
+        .path()
+        .canonicalize()?
+        .to_str()
+        .ok_or("non-UTF-8 test root")?
+    ));
   }
   let other = cli(another.path())
     .args(["interview", "start", "--profile", "rust-cli"])
@@ -72,6 +83,142 @@ fn busy_database_fails_closed_without_affecting_another_root() -> TestResult {
     .output()?
     .status
     .success());
+  Ok(())
+}
+
+#[test]
+fn retained_domain_lock_allows_read_only_resume_but_rejects_abort() -> TestResult {
+  let dir = tempfile::tempdir()?;
+  let initial = event(1, "live-lock")?;
+  let held = {
+    let store = FjallEventStore::open(dir.path())?;
+    let guard = store.append_acquiring_lock_sync_all(std::slice::from_ref(&initial), &[])?;
+    let lock = store
+      .read_session_lock(SESSION)?
+      .ok_or("missing durable lock")?;
+    // Simulate a command exiting without guard cleanup, then let the CLI
+    // reopen the database so this exercises §21 rather than Fjall's flock.
+    std::mem::forget(guard);
+    lock
+  };
+  let resume = cli(dir.path())
+    .args(["interview", "resume", SESSION])
+    .output()?;
+  assert_eq!(
+    resume.status.code(),
+    Some(0),
+    "{}",
+    String::from_utf8_lossy(&resume.stderr)
+  );
+  let output: Value = serde_json::from_slice(&resume.stdout)?;
+  assert_eq!(output["last_seq"], initial.seq);
+  assert_eq!(output["data"]["lock_expires_at"], held.expires_at);
+
+  let status = cli(dir.path())
+    .args(["interview", "status", SESSION])
+    .output()?;
+  assert_eq!(status.status.code(), Some(0));
+  let output: Value = serde_json::from_slice(&status.stdout)?;
+  assert_eq!(
+    output["data"]["lock"],
+    json!({"held":true,"expires_at":held.expires_at})
+  );
+
+  let abort = cli(dir.path())
+    .args(["interview", "abort", SESSION])
+    .output()?;
+  assert_eq!(abort.status.code(), Some(6));
+  assert!(abort.stdout.is_empty());
+  let failure: Value = serde_json::from_slice(&abort.stderr)?;
+  assert_eq!(failure["error"]["error_code"], "SessionLockAlreadyHeld");
+  assert_eq!(failure["session_id"], SESSION);
+  assert_eq!(failure["last_seq"], initial.seq);
+  let message = failure["error"]["message"]
+    .as_str()
+    .ok_or("missing lock failure message")?;
+  assert!(message.contains(&held.expires_at));
+  assert!(message.contains(&format!("pid {}", held.owner_pid)));
+  assert!(!String::from_utf8_lossy(&abort.stderr).contains(&held.owner_token.to_string()));
+  let store = FjallEventStore::open(dir.path())?;
+  assert_eq!(store.load_events(SESSION)?, [initial]);
+  assert_eq!(store.read_session_lock(SESSION)?, Some(held));
+  Ok(())
+}
+
+#[test]
+fn successful_start_and_abort_leave_no_lock_after_reopen() -> TestResult {
+  let dir = tempfile::tempdir()?;
+  let start = cli(dir.path())
+    .args(["interview", "start", "--profile", "rust-cli"])
+    .output()?;
+  assert_eq!(start.status.code(), Some(0));
+  let output: Value = serde_json::from_slice(&start.stdout)?;
+  let sid = output["session_id"]
+    .as_str()
+    .ok_or("missing started session id")?;
+  let first = {
+    let store = FjallEventStore::open(dir.path())?;
+    assert_eq!(store.read_session_lock(sid)?, None);
+    store.load_events(sid)?
+  };
+  assert_eq!(first.len(), 2);
+  assert_eq!(first[0].event_type, "SessionLockAcquired");
+  assert_eq!(first[1].event_type, "InterviewStarted");
+  assert_eq!(
+    first[0].payload["expires_at"],
+    output["data"]["lock_expires_at"]
+  );
+  assert_eq!(first[0].payload["compare_and_set_result"], "accepted");
+  let status = cli(dir.path())
+    .args(["interview", "status", sid])
+    .output()?;
+  assert_eq!(status.status.code(), Some(0));
+  let status: Value = serde_json::from_slice(&status.stdout)?;
+  assert_eq!(
+    status["data"]["lock"],
+    json!({"held":false,"expires_at":null})
+  );
+
+  let abort = cli(dir.path()).args(["interview", "abort", sid]).output()?;
+  assert_eq!(
+    abort.status.code(),
+    Some(0),
+    "{}",
+    String::from_utf8_lossy(&abort.stderr)
+  );
+  let output: Value = serde_json::from_slice(&abort.stdout)?;
+  assert_eq!(output["state"], "Aborted");
+  assert_eq!(output["last_seq"], 4);
+  let store = FjallEventStore::open(dir.path())?;
+  let events = store.load_events(sid)?;
+  assert_eq!(events.len(), 4);
+  assert_eq!(&events[..2], first.as_slice());
+  assert_eq!(events[2].event_type, "InterviewAborted");
+  assert_eq!(events[3].event_type, "SessionLockReleased");
+  assert_eq!(events[3].payload["compare_and_set_result"], "accepted");
+  let owner_hash = events[3].payload["owner_token_hash"]
+    .as_str()
+    .ok_or("missing release owner hash")?;
+  assert_eq!(owner_hash.len(), 71);
+  assert!(owner_hash.starts_with("sha256:"));
+  assert_ne!(
+    events[3].payload["owner_token_hash"],
+    first[0].payload["owner_token_hash"]
+  );
+  assert!(events[3].payload["released_at"].as_str().is_some());
+  assert_eq!(store.read_session_lock(sid)?, None);
+  drop(store);
+  let status = cli(dir.path())
+    .args(["interview", "status", sid])
+    .output()?;
+  assert_eq!(status.status.code(), Some(0));
+  let status: Value = serde_json::from_slice(&status.stdout)?;
+  assert_eq!(status["state"], "Aborted");
+  let list = cli(dir.path()).args(["sessions", "list"]).output()?;
+  assert_eq!(list.status.code(), Some(0));
+  let list: Value = serde_json::from_slice(&list.stdout)?;
+  assert_eq!(list["data"]["sessions"][0]["state"], "Aborted");
+  assert_eq!(FjallEventStore::open(dir.path())?.load_events(sid)?, events);
   Ok(())
 }
 

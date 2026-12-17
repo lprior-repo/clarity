@@ -45,6 +45,10 @@ Session listings show the 100 most recently updated sessions by default. Use `se
 
 If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. A mismatched sequence returns `StaleQuestion` with exit code 3. Scripts using the binary directly must pass `--expected-seq` with the `last_seq` from `--json interview resume`.
 
+After the 17 normal prompts, compilation may request a repair for a failed gate. Resume and answer the repair prompt, then compile again to recheck the new evidence. A repair replaces that answer in the next draft without erasing the original from local history. The live repair count is separate from the normal question count. If gates still fail after 30 repair answers, compilation returns exit 12; export the evidence or revise the session to start over with a fresh repair budget.
+
+To save a private draft from the current answers without responding to a pending repair, use `scripts/clarity-plan --resume SESSION_ID --draft-only --output NEW_DIRECTORY`. Saving a draft does not approve it for release.
+
 If another command has the same database open, the CLI returns `DatabaseAlreadyOpen` with exit code 6. Wait for the command to finish and resume the session. After an interruption, check `interview status SESSION_ID` before retrying. The answer may already have been saved even if the terminal did not display the next question. Never remove the database lock file to force a retry.
 
 The final three prompts ask for testable requirements. For example, a CLI that saves plans might use these statements.

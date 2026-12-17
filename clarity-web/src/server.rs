@@ -21,6 +21,7 @@
 //! - Comprehensive error handling and logging
 //! - Field extraction, field suggestion, and quality scoring
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -407,10 +408,30 @@ impl AiCallEmitContext {
   }
 }
 
-/// Maximum attempts to commit one AI event under sequence contention. The
-/// provider request is refused if the event cannot be committed: no request
-/// may leave the process without its audit event (§22A.2).
-const AI_CALL_EMIT_MAX_ATTEMPTS: u32 = 3;
+struct AiEventWriter<'a> {
+  emit: &'a AiCallEmitContext,
+  guard: Option<crate::storage::SessionLockGuard<'a>>,
+}
+
+impl<'a> AiEventWriter<'a> {
+  const fn new(emit: &'a AiCallEmitContext) -> Self {
+    Self { emit, guard: None }
+  }
+
+  fn append(&mut self, envelope: &EventEnvelope) -> Result<(), FjallStoreError> {
+    let events = std::slice::from_ref(envelope);
+    if let Some(guard) = self.guard.as_mut() {
+      return guard.append_refreshing(events, &[]);
+    }
+    self.guard = Some(
+      self
+        .emit
+        .store
+        .append_acquiring_lock_sync_all(events, &[])?,
+    );
+    Ok(())
+  }
+}
 
 /// §13: maximum provider attempts per logical AI call. Exponential backoff
 /// between attempts, capped; every attempt carries its own `AiCallRequested`
@@ -535,15 +556,14 @@ fn extraction_to_clarity(
   }
 }
 
-/// Commit one sealed AI event with `SyncAll` durability under
-/// sequence-contention retries (§22A.2). Returns the committed event id.
-#[allow(clippy::unused_async)]
-async fn commit_ai_event(
-  emit: &AiCallEmitContext,
+/// Commit one AI event under the command-local lock authority.
+fn commit_ai_event(
+  writer: &mut AiEventWriter<'_>,
   event_type: &str,
   payload: serde_json::Value,
   idempotency_key: String,
 ) -> Result<String, anyhow::Error> {
+  let emit = writer.emit;
   let mut envelope = EventEnvelope {
     session_id: emit.session_id().to_string(),
     seq: 0,
@@ -558,42 +578,13 @@ async fn commit_ai_event(
     event_hash: None,
   };
 
-  for attempt in 1..=AI_CALL_EMIT_MAX_ATTEMPTS {
-    // The store enforces strict contiguity: read the committed head, then
-    // append at head+1 (seq 0 for a fresh session).
-    let head = emit.store.load_events(emit.session_id())?;
-    envelope.seq = head.last().map_or(1, |event| event.seq.saturating_add(1));
-    match emit.store.append_event_sync_all(&envelope) {
-      Ok(()) => {
-        info!(
-          session = %emit.session_id(),
-          seq = envelope.seq,
-          attempt,
-          event_type,
-          "AI event committed"
-        );
-        return Ok(envelope.event_id.clone());
-      }
-      Err(FjallStoreError::SequenceConflict { received }) => {
-        tracing_warn!(
-          session = %emit.session_id(),
-          received,
-          attempt,
-          "AI event sequence conflict; retrying after head reload"
-        );
-      }
-      Err(error) => {
-        return Err(
-          anyhow::Error::new(error)
-            .context(format!("failed to commit {event_type} event (§22A.2)")),
-        );
-      }
-    }
-  }
-
-  Err(anyhow::anyhow!(
-    "{event_type} event could not be committed after {AI_CALL_EMIT_MAX_ATTEMPTS} attempts"
-  ))
+  let head = emit.store.load_events(emit.session_id())?;
+  envelope.seq = head.last().map_or(1, |event| event.seq.saturating_add(1));
+  writer
+    .append(&envelope)
+    .with_context(|| format!("failed to commit {event_type} event (§22A.2)"))?;
+  info!(session = %emit.session_id(), seq = envelope.seq, event_type, "AI event committed");
+  Ok(envelope.event_id)
 }
 
 /// Commit one `AiCallRequested` event (`SyncAll` durability) describing one
@@ -608,12 +599,11 @@ async fn commit_ai_event(
 ///
 /// # Errors
 ///
-/// Returns an error when the event cannot be committed after
-/// [`AI_CALL_EMIT_MAX_ATTEMPTS`] attempts; callers must then refuse the
-/// provider request.
+/// Returns an error when the event cannot be committed with the current lock
+/// authority; callers must then refuse the provider request.
 #[allow(clippy::too_many_arguments)]
-async fn emit_ai_call_requested(
-  emit: &AiCallEmitContext,
+fn emit_ai_call_requested(
+  writer: &mut AiEventWriter<'_>,
   operation: &str,
   prompt_hash: &str,
   schema_hash: &str,
@@ -623,60 +613,77 @@ async fn emit_ai_call_requested(
   effect_id: &str,
   attempt_no: u16,
   max_attempts: u16,
+  input_event_ids: &[&str],
 ) -> Result<String, anyhow::Error> {
-  let payload = serde_json::json!({
+  let mut payload = serde_json::json!({
     "kind": "ai-call-requested",
     "effect_id": effect_id,
     "operation": operation,
     "provider": provider,
-    "model": model,
     "attempt_no": attempt_no,
     "max_attempts": max_attempts,
     "schema_hash": schema_hash,
     "prompt_hash": prompt_hash,
     "redaction_policy_version": redaction::REDACTION_POLICY_VERSION,
     "secret_scan_result": "pass",
-    "input_event_ids": Vec::<String>::new(),
+    "input_event_ids": input_event_ids,
     "timeout_ms": timeout_ms,
   });
-  let idempotency_key = format!("ai:{}:{effect_id}:{attempt_no}", emit.session_id());
-  commit_ai_event(emit, "AiCallRequested", payload, idempotency_key).await
-}
-
-/// §19A.4: commit the operation-specific terminal event for one attempt.
-///
-/// # Errors
-///
-/// Returns an error when the terminal event cannot be committed.
-#[allow(clippy::too_many_arguments)]
-async fn emit_ai_terminal(
-  emit: &AiCallEmitContext,
-  event_type: &str,
-  effect_id: &str,
-  request_event_id: &str,
-  attempt_no: u16,
-  response_hash: Option<&str>,
-  failure_category: Option<&str>,
-  validation_result: &str,
-) -> Result<String, anyhow::Error> {
-  let mut payload = serde_json::json!({
-    "kind": "ai-terminal",
-    "effect_id": effect_id,
-    "request_event_id": request_event_id,
-    "attempt_no": attempt_no,
-    "validation_result": validation_result,
-  });
-  if let Some(hash) = response_hash {
-    payload["response_hash"] = serde_json::json!(hash);
+  if let Some(model) = model {
+    payload["model"] = model.into();
   }
-  if let Some(category) = failure_category {
-    payload["failure_category"] = serde_json::json!(category);
-  }
+  let emit = writer.emit;
   let idempotency_key = format!(
-    "ai-terminal:{}:{effect_id}:{attempt_no}:{event_type}",
+    "ai:{}:{effect_id}:{operation}:{attempt_no}",
     emit.session_id()
   );
-  commit_ai_event(emit, event_type, payload, idempotency_key).await
+  commit_ai_event(writer, "AiCallRequested", payload, idempotency_key)
+}
+
+#[derive(Clone, Copy)]
+struct AiAttempt<'a> {
+  effect_id: &'a str,
+  request_event_id: &'a str,
+  number: u16,
+}
+
+#[derive(Clone, Copy)]
+enum AiVerdict<'a> {
+  Passed(&'a str),
+  Failed(&'a ExtractionError),
+}
+
+/// §19A.4: commit a verdict tied to the request that actually ran.
+fn emit_ai_terminal(
+  writer: &mut AiEventWriter<'_>,
+  event_type: &str,
+  attempt: AiAttempt<'_>,
+  verdict: AiVerdict<'_>,
+) -> Result<(), anyhow::Error> {
+  let mut payload = serde_json::json!({
+    "kind": "ai-terminal",
+    "effect_id": attempt.effect_id,
+    "request_event_id": attempt.request_event_id,
+    "attempt_no": attempt.number,
+  });
+  match verdict {
+    AiVerdict::Passed(hash) => {
+      payload["response_hash"] = hash.into();
+      payload["validation_result"] = "pass".into();
+    }
+    AiVerdict::Failed(error) => {
+      payload["failure_category"] = failure_category_of(error).into();
+      payload["validation_result"] = "fail".into();
+    }
+  }
+  let idempotency_key = format!(
+    "ai-terminal:{}:{}:{}:{event_type}",
+    writer.emit.session_id(),
+    attempt.effect_id,
+    attempt.number,
+  );
+  commit_ai_event(writer, event_type, payload, idempotency_key)?;
+  Ok(())
 }
 
 /// Prepare the operation's request (§22A.2 gate + deterministic hash) and
@@ -744,12 +751,11 @@ fn prepare_ai_operation(
 /// re-parse the repaired document into extraction fields.
 #[allow(clippy::too_many_arguments)]
 async fn repair_ai_extraction(
-  emit: &AiCallEmitContext,
+  writer: &mut AiEventWriter<'_>,
   provider: &OpenCodeProvider,
   op: &AiOperation,
   effect_id: &str,
   request_event_id: &str,
-  attempt_no: u16,
   raw: &str,
   detail: &str,
 ) -> Result<serde_json::Value, anyhow::Error> {
@@ -758,6 +764,7 @@ async fn repair_ai_extraction(
     AiOperation::SuggestField { schema, .. } => Some(schema.as_slice()),
     _ => None,
   };
+
   let repair_prepared = OpenCodeProvider::prepare_with_instruction(
     raw,
     &ExtractionContext::default(),
@@ -768,71 +775,60 @@ async fn repair_ai_extraction(
     anyhow::Error::new(error).context("repair request refused: secret detected (§22A.2)")
   })?;
 
-  match provider.repair_json(&repair_prepared).await {
-    Ok(repair_result) => {
-      let response_hash = serde_json::to_string(&repair_result.repaired)
-        .map(|text| redaction::content_hash(text.as_bytes()))
-        .map_err(|error| anyhow::Error::new(error).context("repaired JSON hash failed"))?;
-      let event_type = if repair_result.success {
-        "AiJsonRepairSucceeded"
-      } else {
-        "AiJsonRepairFailed"
-      };
-      emit_ai_terminal(
-        emit,
-        event_type,
-        effect_id,
-        request_event_id,
-        attempt_no,
-        Some(&response_hash),
-        None,
-        if repair_result.success {
-          "pass"
-        } else {
-          "fail"
-        },
-      )
-      .await?;
-      if !repair_result.success {
-        return Err(
-          anyhow::Error::new(ClarityError::AiRepairFailed {
-            effect_id: effect_id.to_string(),
-            repair_attempts: 1,
-            last_error: detail.to_string(),
-          })
-          .context(format!(
-            "Extraction failed: repaired JSON violates schema: {detail}"
-          )),
-        );
+  let repair_request_id = emit_ai_call_requested(
+    writer,
+    "repair_json",
+    &repair_prepared.prompt_hash,
+    &repair_prepared.schema_hash,
+    repair_prepared.timeout_ms,
+    provider.provider_name(),
+    provider.model().map(String::as_str),
+    effect_id,
+    1,
+    1,
+    &[request_event_id],
+  )?;
+  let repaired = provider
+    .repair_json(&repair_prepared)
+    .await
+    .and_then(|repair| {
+      if !repair.success {
+        return Err(ExtractionError::ParseError(format!(
+          "Repaired JSON violates schema: {detail}"
+        )));
       }
-      let fields = provider
-        .extracted_fields_from_json(&repair_result.repaired, 0)
-        .map_err(map_extraction_error)?;
-      serde_json::to_value(fields).map_err(|error| {
-        anyhow::Error::new(error).context("repaired extraction serialization failed")
-      })
-    }
-    Err(repair_error) => {
+      let fields = result_to_value(provider.extracted_fields_from_json(&repair.repaired, 0))?;
+      Ok((fields, repair.repaired_hash))
+    });
+  let attempt = AiAttempt {
+    effect_id,
+    request_event_id: &repair_request_id,
+    number: 1,
+  };
+  match repaired {
+    Ok((value, response_hash)) => {
       emit_ai_terminal(
-        emit,
+        writer,
+        "AiJsonRepairSucceeded",
+        attempt,
+        AiVerdict::Passed(&response_hash),
+      )?;
+      Ok(value)
+    }
+    Err(error) => {
+      emit_ai_terminal(
+        writer,
         "AiJsonRepairFailed",
-        effect_id,
-        request_event_id,
-        attempt_no,
-        None,
-        Some(failure_category_of(&repair_error)),
-        "fail",
-      )
-      .await?;
+        attempt,
+        AiVerdict::Failed(&error),
+      )?;
       Err(
-        anyhow::Error::new(ClarityError::AiRepairFailed {
+        ClarityError::AiRepairFailed {
           effect_id: effect_id.to_string(),
           repair_attempts: 1,
-          last_error: repair_error.to_string(),
-        })
-        .context(format!(
-          "Extraction failed: repair call failed: {repair_error}"
-        )),
+          last_error: error.to_string(),
+        }
+        .into(),
       )
     }
   }
@@ -866,6 +862,23 @@ async fn dispatch_ai_operation(
   }
 }
 
+fn commit_ai_result(
+  writer: &mut AiEventWriter<'_>,
+  event_type: &str,
+  attempt: AiAttempt<'_>,
+  result: &serde_json::Value,
+) -> Result<(), anyhow::Error> {
+  let response_hash = serde_json::to_string(result)
+    .map(|text| redaction::content_hash(text.as_bytes()))
+    .context("result hashing failed")?;
+  emit_ai_terminal(
+    writer,
+    event_type,
+    attempt,
+    AiVerdict::Passed(&response_hash),
+  )
+}
+
 /// §13: one logical AI effect. Prepares the request once (§22A.2 gate), then
 /// runs the provider through a bounded retry budget: each attempt commits its
 /// own `AiCallRequested` audit event (`SyncAll`) under a shared `effect_id`
@@ -877,6 +890,7 @@ async fn run_ai_call(
   provider: &OpenCodeProvider,
   op: AiOperation,
 ) -> Result<serde_json::Value, anyhow::Error> {
+  let mut writer = AiEventWriter::new(emit);
   let (operation, prepared, success_event_type) = prepare_ai_operation(&op)?;
   let effect_id = uuid::Uuid::now_v7().to_string();
   let mut attempts_made: u16 = 0;
@@ -886,7 +900,7 @@ async fn run_ai_call(
   for attempt_no in 1..=AI_CALL_MAX_ATTEMPTS {
     attempts_made = attempt_no;
     last_request_event_id = emit_ai_call_requested(
-      emit,
+      &mut writer,
       operation,
       &prepared.prompt_hash,
       &prepared.schema_hash,
@@ -896,49 +910,43 @@ async fn run_ai_call(
       &effect_id,
       attempt_no,
       AI_CALL_MAX_ATTEMPTS,
-    )
-    .await?;
+      &[],
+    )?;
 
-    let call_result = dispatch_ai_operation(provider, &op, &prepared).await;
-
-    match call_result {
+    let attempt = AiAttempt {
+      effect_id: &effect_id,
+      request_event_id: &last_request_event_id,
+      number: attempt_no,
+    };
+    match dispatch_ai_operation(provider, &op, &prepared).await {
       Ok(result_value) => {
-        let response_hash = serde_json::to_string(&result_value)
-          .map(|text| redaction::content_hash(text.as_bytes()))
-          .map_err(|error| anyhow::Error::new(error).context("result hashing failed"))?;
-        emit_ai_terminal(
-          emit,
-          success_event_type,
-          &effect_id,
-          &last_request_event_id,
-          attempt_no,
-          Some(&response_hash),
-          None,
-          "pass",
-        )
-        .await?;
+        commit_ai_result(&mut writer, success_event_type, attempt, &result_value)?;
         return Ok(result_value);
       }
       Err(error) => {
         // §13 repair recovery: wrong-shaped extraction JSON is repaired
         // within the same effect instead of retried against the same prompt.
-        if let ExtractionError::InvalidJsonResponse { raw, detail } = &error {
-          if matches!(
-            op,
-            AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. }
-          ) {
-            return repair_ai_extraction(
-              emit,
-              provider,
-              &op,
-              &effect_id,
-              &last_request_event_id,
-              attempt_no,
-              raw,
-              detail,
-            )
-            .await;
-          }
+        if let (
+          ExtractionError::InvalidJsonResponse { raw, detail },
+          AiOperation::ExtractFields { .. } | AiOperation::SuggestField { .. },
+        ) = (&error, &op)
+        {
+          emit_ai_terminal(
+            &mut writer,
+            "AiCallFailed",
+            attempt,
+            AiVerdict::Failed(&error),
+          )?;
+          return repair_ai_extraction(
+            &mut writer,
+            provider,
+            &op,
+            &effect_id,
+            &last_request_event_id,
+            raw,
+            detail,
+          )
+          .await;
         }
         let retryable = is_retryable_extraction_error(&error);
         last_error = Some(error);
@@ -957,17 +965,17 @@ async fn run_ai_call(
       "AI call loop exited without a recorded failure"
     ));
   };
+  let attempt = AiAttempt {
+    effect_id: &effect_id,
+    request_event_id: &last_request_event_id,
+    number: attempts_made,
+  };
   emit_ai_terminal(
-    emit,
+    &mut writer,
     "AiCallFailed",
-    &effect_id,
-    &last_request_event_id,
-    attempts_made,
-    None,
-    Some(failure_category_of(&error)),
-    "fail",
-  )
-  .await?;
+    attempt,
+    AiVerdict::Failed(&error),
+  )?;
 
   let clarity = extraction_to_clarity(
     &error,
@@ -2605,8 +2613,9 @@ mod integration_tests {
       OpenCodeProvider::prepare_request("audit me", &context, None).expect("clean input");
 
     let effect_id = uuid::Uuid::now_v7().to_string();
+    let mut writer = AiEventWriter::new(&emit);
     let event_id = emit_ai_call_requested(
-      &emit,
+      &mut writer,
       "extract_fields",
       &prepared.prompt_hash,
       &prepared.schema_hash,
@@ -2616,8 +2625,8 @@ mod integration_tests {
       &effect_id,
       1,
       3,
+      &[],
     )
-    .await
     .expect("event commits");
 
     let events = store.load_events(emit.session_id()).expect("loads");
@@ -2647,6 +2656,194 @@ mod integration_tests {
     );
     // The store seals the hash chain on commit.
     assert!(event.event_hash.is_some(), "event hash sealed by store");
+  }
+
+  /// A live foreign lock rejects the first request batch, so the offline
+  /// provider endpoint is never dispatched and no request or terminal is added.
+  #[tokio::test]
+  async fn foreign_session_lock_prevents_ai_request_and_provider_dispatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FjallEventStore::open(dir.path()).expect("store opens"));
+    let emit = AiCallEmitContext::new(Arc::clone(&store), "session-foreign-lock");
+    let mut owner = AiEventWriter::new(&emit);
+    let digest = crate::storage::canonical_sha256(b"offline fixture");
+    emit_ai_call_requested(
+      &mut owner,
+      "extract_fields",
+      &digest,
+      &digest,
+      1_000,
+      "offline",
+      None,
+      "existing-effect",
+      1,
+      1,
+      &[],
+    )
+    .expect("owner request commits");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let provider = OpenCodeProvider::new(
+      format!("http://{}", listener.local_addr().expect("endpoint")),
+      "offline-fixture".to_string(),
+    )
+    .expect("offline provider builds");
+    let operation = AiOperation::ExtractFields {
+      text: "must not dispatch".to_string(),
+      context: ExtractionContext {
+        document_type: None,
+        locale: None,
+        schema: None,
+        extra: json!({}),
+      },
+      schema: None,
+    };
+    let error = run_ai_call(&emit, &provider, operation)
+      .await
+      .expect_err("foreign lock must reject the request");
+    assert!(matches!(
+      error.downcast_ref::<FjallStoreError>(),
+      Some(FjallStoreError::SessionLockAlreadyHeld { .. })
+    ));
+    let events = store.load_events(emit.session_id()).expect("loads");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "AiCallRequested");
+    assert_eq!(events[0].payload["effect_id"], "existing-effect");
+    assert!(
+      matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+  }
+
+  async fn serve_loopback_reply(
+    listener: &tokio::net::TcpListener,
+    path: &str,
+    body: &serde_json::Value,
+    on_request: impl FnOnce() -> anyhow::Result<()>,
+  ) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let (socket, _) = listener.accept().await?;
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    assert_eq!(line.trim_end(), format!("POST {path} HTTP/1.1"));
+    let mut bytes = 0;
+    loop {
+      line.clear();
+      anyhow::ensure!(
+        reader.read_line(&mut line).await? != 0,
+        "incomplete HTTP request"
+      );
+      if line == "\r\n" {
+        break;
+      }
+      if let Some((name, value)) = line.split_once(':') {
+        if name.eq_ignore_ascii_case("content-length") {
+          bytes = value.trim().parse()?;
+        }
+      }
+    }
+    anyhow::ensure!(bytes <= 16_384, "unexpectedly large fixture request");
+    reader.read_exact(&mut vec![0; bytes]).await?;
+    on_request()?;
+    let text = body.to_string();
+    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+    reader.get_mut().write_all(response.as_bytes()).await?;
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn repair_request_is_durable_and_typed_before_success() -> anyhow::Result<()> {
+    use tokio::net::TcpListener;
+
+    for (repaired, expected_terminal) in [
+      (
+        json!({"fields": [], "confidence": 0.91}),
+        "AiJsonRepairSucceeded",
+      ),
+      (
+        json!({"fields": "not a list", "confidence": 0.91}),
+        "AiJsonRepairFailed",
+      ),
+    ] {
+      let dir = tempfile::tempdir()?;
+      let store = Arc::new(FjallEventStore::open(dir.path())?);
+      let emit = AiCallEmitContext::new(Arc::clone(&store), "session-json-repair");
+      let listener = TcpListener::bind("127.0.0.1:0").await?;
+      let provider = OpenCodeProvider::new(
+        format!("http://{}", listener.local_addr()?),
+        "repair-fixture".to_string(),
+      )?;
+      let initial = json!({"type":"text", "text":"{}"});
+      let repair =
+        json!({"type":"text", "text":json!({"repaired_ok":true,"repaired":repaired}).to_string()});
+      let peer = async {
+        for (path, body, operation) in [
+          ("/session", json!({"id":"test"}), "extract_fields"),
+          ("/session/test/message", initial, "extract_fields"),
+          ("/session", json!({"id":"test"}), "repair_json"),
+          ("/session/test/message", repair, "repair_json"),
+        ] {
+          serve_loopback_reply(&listener, path, &body, || {
+            let events = store.load_events(emit.session_id())?;
+            let request = events
+              .last()
+              .context("outbound request needs a committed event")?;
+            assert_eq!(request.event_type, "AiCallRequested");
+            assert_eq!(request.payload["operation"], operation);
+            assert!(store.read_session_lock(emit.session_id())?.is_some());
+            Ok(())
+          })
+          .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+      };
+      let operation = AiOperation::ExtractFields {
+        text: "test extraction".into(),
+        context: ExtractionContext::default(),
+        schema: None,
+      };
+      let (result, served) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run_ai_call(&emit, &provider, operation), peer)
+      })
+      .await?;
+      served?;
+      if expected_terminal == "AiJsonRepairSucceeded" {
+        assert_eq!(result?["confidence"], 0.91);
+      } else {
+        assert!(matches!(
+          result.err().as_ref().and_then(anyhow::Error::downcast_ref),
+          Some(ClarityError::AiRepairFailed {
+            repair_attempts: 1,
+            ..
+          })
+        ));
+      }
+      let events = store.load_events(emit.session_id())?;
+      assert_eq!(
+        events
+          .iter()
+          .map(|e| e.event_type.as_str())
+          .collect::<Vec<_>>(),
+        [
+          "AiCallRequested",
+          "AiCallFailed",
+          "AiCallRequested",
+          expected_terminal
+        ]
+      );
+      assert_eq!(
+        events[2].payload["input_event_ids"],
+        json!([events[0].event_id])
+      );
+      assert_eq!(
+        events[2].payload["effect_id"],
+        events[0].payload["effect_id"]
+      );
+      assert_eq!(events[3].payload["request_event_id"], events[2].event_id);
+      assert!(store.read_session_lock(emit.session_id())?.is_none());
+    }
+    Ok(())
   }
 
   /// §13: budget exhaustion commits one `AiCallRequested` per attempt (real

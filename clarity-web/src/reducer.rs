@@ -346,6 +346,8 @@ const REVIEWER_CONF_PASS: f64 = 0.92;
 const REVIEWER_CONF_FAIL: f64 = 0.40;
 /// §14A.3 rule 2: a reviewer pass is valid only at or above this confidence.
 const REVIEWER_CONF_FLOOR: f64 = 0.75;
+/// §14A.4 reviewer-repair budget, separate from the normal question bank.
+pub const REVIEWER_REPAIR_CAP: u32 = 30;
 
 /// One hard-gate outcome with the event ids that prove it (§14A.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -774,16 +776,75 @@ pub fn normal_answer_count(prefix: &[EventEnvelope]) -> u32 {
   u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+/// §8A.0: administrative event types that carry no session-state transition.
+///
+/// [`derive_session_state`] replays state transitions, so only events owning a
+/// transition move the derived head. These administrative bookkeeping events —
+/// committed answers, locks, gate runs, PME/compile/artifact events, exports,
+/// projection writes, AI-call bookkeeping and phase markers — must not regress
+/// a session out of `RepairQuestioning` (or any later state) back to
+/// `Interviewing`. New bookkeeping event types belong in this list; the
+/// reviewer-panel markers and `InterviewStarted` remain the sole sources of
+/// `Reviewing` and `Interviewing`.
+const ADMINISTRATIVE_DERIVATION_EVENTS: &[&str] = &[
+  "UserAnswerRecorded",
+  "SkipAttempted",
+  "PhaseCompleted",
+  "SessionLockAcquired",
+  "SessionLockRefreshed",
+  "SessionLockReleased",
+  "GatePassed",
+  "GateFailed",
+  "GateRecheckRequested",
+  "AiCallRequested",
+  "AiCallFailed",
+  "AiQuestionRecorded",
+  "AiExtractionSucceeded",
+  "AiReviewSucceeded",
+  "AiSummarySucceeded",
+  "AiJsonRepairSucceeded",
+  "AiJsonRepairFailed",
+  "AiEffectAmbiguous",
+  "KirkCompiled",
+  "CueSpecCompiled",
+  "CueSpecValidated",
+  "ArtifactCompileRequested",
+  "RawExportRequested",
+  "RawExportWritten",
+  "SanitizedExportWritten",
+  "JsonlProjectionWritten",
+  "JsonlProjectionFailed",
+  "BeadsGenerated",
+  "BeadGenerationRequested",
+  "EnhancedBeadsGenerated",
+  "EnhancedBeadsValidated",
+];
+
+/// §8A.0: whether an event type drives the derived state head. Administrative
+/// bookkeeping events do not; every other type falls through to the canonical
+/// [`SessionState::after_event`] vocabulary, and unknown types yield `None`
+/// there so they never move the head either.
+#[must_use]
+fn is_state_transition_event(event_type: &str) -> bool {
+  !ADMINISTRATIVE_DERIVATION_EVENTS.contains(&event_type)
+}
+
 /// §8A.0 single-source state derivation.
 ///
-/// Fold the canonical event-type derivation over the state-bearing events of a
-/// committed log with the monotonic head rule. Shells use this instead of
-/// bespoke counters so every view agrees on the session state.
+/// Replay the committed log: fold the canonical event-type derivation over the
+/// state-bearing events with the monotonic head rule ([`monotonic_state`]).
+/// Administrative events (answers, locks, gates, compile/artifact/export
+/// bookkeeping, AI-call bookkeeping, phase markers) never move the head, so a
+/// valid `RepairQuestioning` prefix plus a committed answer stays
+/// `RepairQuestioning` and reviewer-panel markers remain the source of
+/// `Reviewing`. Shells use this instead of bespoke counters so every view
+/// agrees on the session state.
 #[must_use]
 pub fn derive_session_state(prefix: &[EventEnvelope]) -> SessionState {
   monotonic_state(
     prefix
       .iter()
+      .filter(|e| is_state_transition_event(&e.event_type))
       .filter_map(|e| SessionState::after_event(&e.event_type)),
   )
 }
@@ -1011,6 +1072,14 @@ fn cmd_answer(
   ) {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
+  // §9/§14A.4: the reviewer-repair budget caps repair answers. Count committed
+  // repair-kind answers on the full prefix; once the budget is spent, answering
+  // is no longer allowed in `RepairQuestioning`.
+  if current == SessionState::RepairQuestioning
+    && repair_question_answer_count(prefix) >= REVIEWER_REPAIR_CAP
+  {
+    return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
   let answer = input.answer.clone().unwrap_or_default();
   if answer.trim().is_empty() {
     return ReducerDecision::reject(current, ReducerError::InputTooLarge);
@@ -1121,6 +1190,24 @@ fn interview_exhausted_payload(
   })
 }
 
+/// §8A.2 idempotency: true when a reviewer-repair answer is committed after
+/// the latest `RepairQuestionsRequested` in the prefix. `/done` from
+/// `RepairQuestioning` re-routes only on fresh repair evidence; without it the
+/// decision is a no-op so repeated compiles stay byte-stable.
+#[must_use]
+fn has_repair_answer_after_latest_request(prefix: &[EventEnvelope]) -> bool {
+  let Some(request_idx) = prefix
+    .iter()
+    .rposition(|e| e.event_type == "RepairQuestionsRequested")
+  else {
+    return false;
+  };
+  prefix[request_idx + 1..].iter().any(|e| {
+    e.event_type == "UserAnswerRecorded"
+      && e.payload.get("question_kind").and_then(Value::as_str) == Some("reviewer-repair")
+  })
+}
+
 fn cmd_done(
   current: SessionState,
   input: &ValidatedInput,
@@ -1134,6 +1221,13 @@ fn cmd_done(
       | SessionState::NormalQuestioningFrozen
   ) {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
+  }
+  // §8A.2 idempotency: from `RepairQuestioning`, `/done` re-routes only when a
+  // repair answer follows the latest `RepairQuestionsRequested`. Without fresh
+  // repair evidence it is a no-op, so a repeated compile cannot duplicate the
+  // repair chain or fabricate a terminal chain.
+  if current == SessionState::RepairQuestioning && !has_repair_answer_after_latest_request(prefix) {
+    return ReducerDecision::accept(current, LockAction::None);
   }
   // §14A.4: a reviewer verdict citing out-of-family evidence fails with the
   // named `ReviewerEvidenceInvalid` variant instead of generic reviewer failure.
@@ -1914,8 +2008,7 @@ mod tests {
       // and EnhancedBeadsValidated are validated.
       let payload = match t {
         "KirkCompiled" => json!({ "validated": true, "section_count": 16 }),
-        "CueSpecValidated" => json!({ "validated": true }),
-        "EnhancedBeadsValidated" => json!({ "validated": true }),
+        "CueSpecValidated" | "EnhancedBeadsValidated" => json!({ "validated": true }),
         _ => json!({}),
       };
       prefix.push(build_event(ctx, seq, t, SessionState::Reviewing, payload));
@@ -2116,7 +2209,7 @@ mod tests {
     ready.projection_out_of_sync = true;
     assert!(prefix_has_spec_complete_readiness(&prefix, &ready));
 
-    let mut i = ready.clone();
+    let mut i = ready;
     i.gates = all_pass_gates();
     i.artifacts_validated = true;
     // `/done` is valid from Interviewing; readiness prefix carries all §8A.4 events.
@@ -2203,16 +2296,12 @@ mod tests {
     bad.gates = all_pass_gates();
     bad.artifacts_validated = false;
     let d = reduce(SessionState::Interviewing, Command::Done, &bad, "t", &[]);
-    let validated = d
-      .post_effect_events
-      .iter()
-      .find(|e| e.event_type == "EnhancedBeadsValidated")
-      .expect("EnhancedBeadsValidated must be emitted");
     assert_eq!(
-      validated
-        .payload
-        .get("validated")
-        .and_then(serde_json::Value::as_bool),
+      d.post_effect_events
+        .iter()
+        .find(|e| e.event_type == "EnhancedBeadsValidated")
+        .and_then(|e| e.payload.get("validated"))
+        .and_then(Value::as_bool),
       Some(false)
     );
     assert_eq!(d.result_state, SessionState::Reviewing);
@@ -2233,16 +2322,12 @@ mod tests {
       &[],
     );
     assert!(d.accepted);
-    let validated = d
-      .post_effect_events
-      .iter()
-      .find(|e| e.event_type == "EnhancedBeadsValidated")
-      .expect("EnhancedBeadsValidated must be emitted");
     assert_eq!(
-      validated
-        .payload
-        .get("validated")
-        .and_then(serde_json::Value::as_bool),
+      d.post_effect_events
+        .iter()
+        .find(|e| e.event_type == "EnhancedBeadsValidated")
+        .and_then(|e| e.payload.get("validated"))
+        .and_then(Value::as_bool),
       Some(true)
     );
   }
@@ -2525,23 +2610,22 @@ mod tests {
       .find(|e| e.event_type == "InterviewExhausted")
       .unwrap_or_else(|| panic!("InterviewExhausted missing"));
     assert_eq!(
-      exhausted.payload["missing_answers"].as_array().unwrap(),
-      &vec![json!("ears-requirements")]
+      exhausted.payload["missing_answers"],
+      json!(["ears-requirements"])
     );
     assert_eq!(
-      exhausted.payload["next_actions"].as_array().unwrap(),
-      &vec![
-        json!("revise-session:ears"),
-        json!("export-evidence"),
-        json!("start-new-revision")
-      ]
+      exhausted.payload["next_actions"],
+      json!([
+        "revise-session:ears",
+        "export-evidence",
+        "start-new-revision"
+      ])
     );
     assert_eq!(
       exhausted.payload["reviewer_findings"]
         .as_array()
-        .unwrap()
-        .len(),
-      1
+        .map(Vec::len),
+      Some(1)
     );
   }
 
@@ -2582,14 +2666,12 @@ mod tests {
     assert_eq!(
       exhausted.payload["reviewer_findings"]
         .as_array()
-        .unwrap()
-        .len(),
-      1
+        .map(Vec::len),
+      Some(1)
     );
     assert!(exhausted.payload["next_actions"]
       .as_array()
-      .unwrap()
-      .contains(&json!("revise-session:ears")));
+      .is_some_and(|actions| actions.contains(&json!("revise-session:ears"))));
   }
 
   #[test]
@@ -2705,8 +2787,7 @@ mod tests {
       current_time: "t",
     };
     let mut prefix = Vec::new();
-    let mut seq = 1u64;
-    for q in 0..17 {
+    for (seq, q) in (1..).zip(0..17) {
       prefix.push(build_event(
         &ctx,
         seq,
@@ -2714,7 +2795,6 @@ mod tests {
         SessionState::Interviewing,
         json!({ "question_kind": "normal", "question_id": format!("q{q}") }),
       ));
-      seq += 1;
     }
     let mut i = input();
     i.answer = Some("ok".into());
@@ -2742,8 +2822,7 @@ mod tests {
       current_time: "t",
     };
     let mut prefix = Vec::new();
-    let mut seq = 1u64;
-    for q in 0..NORMAL_QUESTIONING_CAP as usize {
+    for (seq, q) in (1..).zip(0..NORMAL_QUESTIONING_CAP) {
       prefix.push(build_event(
         &ctx,
         seq,
@@ -2751,7 +2830,6 @@ mod tests {
         SessionState::Interviewing,
         json!({ "question_kind": "normal", "question_id": format!("q{q}") }),
       ));
-      seq += 1;
     }
     let mut i = input();
     i.answer = Some("ok".into());
@@ -2831,6 +2909,276 @@ mod tests {
     assert_eq!(normal_answer_count(&prefix), 1);
   }
 
+  /// §9/§14A.4: the reviewer-repair budget caps repair answers at
+  /// [`REVIEWER_REPAIR_CAP`]: the 29th and 30th answers commit, the 31st is
+  /// rejected, and normal-kind answers never consume the repair budget.
+  #[test]
+  fn repair_answer_cap_rejects_only_past_the_budget() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::UserAnswer,
+      current_time: "t",
+    };
+    let repair_answer = |seq: u64, n: usize| {
+      build_event(
+        &ctx,
+        seq,
+        "UserAnswerRecorded",
+        SessionState::RepairQuestioning,
+        json!({ "question_kind": "reviewer-repair", "question_id": format!("r{n}") }),
+      )
+    };
+    let mut prefix = vec![build_event(
+      &ctx,
+      1,
+      "InterviewStarted",
+      SessionState::Interviewing,
+      json!({}),
+    )];
+    for n in 0..28 {
+      prefix.push(repair_answer(n as u64 + 2, n));
+    }
+    let mut i = input();
+    i.answer = Some("repair answer".into());
+    // 29th answer: 28 committed < 30 -> accepted.
+    let d = reduce(
+      SessionState::RepairQuestioning,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &prefix,
+    );
+    assert!(d.accepted, "29th repair answer must commit");
+    // 30th answer: 29 committed -> accepted.
+    prefix.push(repair_answer(prefix.len() as u64 + 1, 28));
+    let d = reduce(
+      SessionState::RepairQuestioning,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &prefix,
+    );
+    assert!(d.accepted, "30th repair answer must commit");
+    // 31st answer: 30 committed -> rejected (§9 budget spent).
+    prefix.push(repair_answer(prefix.len() as u64 + 1, 29));
+    let d = reduce(
+      SessionState::RepairQuestioning,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &prefix,
+    );
+    assert!(!d.accepted);
+    assert_eq!(d.error, Some(ReducerError::CommandNotAllowedInState));
+    assert!(d.pre_effect_events.is_empty());
+
+    // Normal-kind answers never consume the repair budget: with 30 normal
+    // answers committed, a repair answer is still accepted.
+    let mut normal = vec![build_event(
+      &ctx,
+      1,
+      "InterviewStarted",
+      SessionState::Interviewing,
+      json!({}),
+    )];
+    for q in 0..u64::from(REVIEWER_REPAIR_CAP) {
+      normal.push(build_event(
+        &ctx,
+        q + 2,
+        "UserAnswerRecorded",
+        SessionState::Interviewing,
+        json!({ "question_kind": "normal", "question_id": format!("q{q}") }),
+      ));
+    }
+    let d = reduce(
+      SessionState::RepairQuestioning,
+      Command::UserAnswer,
+      &i,
+      "t",
+      &normal,
+    );
+    assert!(
+      d.accepted,
+      "repair answering must not be blocked by the normal budget"
+    );
+    assert_eq!(repair_question_answer_count(&normal), 0);
+  }
+
+  /// §8A.2 idempotency: `/done` from `RepairQuestioning` is a no-op until a
+  /// repair answer follows the latest `RepairQuestionsRequested`; a fresh
+  /// answer routes the existing gate completion or exhaustion and keeps the
+  /// `RepairQuestionsRequested` wire shape the CLI enriches.
+  #[test]
+  fn done_from_repair_questioning_noops_until_repair_answer() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::Done,
+      current_time: "t",
+    };
+    let event =
+      |seq, label, payload| build_event(&ctx, seq, label, SessionState::RepairQuestioning, payload);
+    let request = |seq| {
+      event(
+        seq,
+        "RepairQuestionsRequested",
+        json!({
+          "failed_gates": ["ears"], "repair_questions": ["Repair the failing gate: ears"]
+        }),
+      )
+    };
+    let mut input = input();
+    input.gates = gates_with_failure("ears");
+    input.repair_budget_remaining = 5;
+    let done = |input: &ValidatedInput, prefix: &[EventEnvelope]| {
+      reduce(
+        SessionState::RepairQuestioning,
+        Command::Done,
+        input,
+        "t",
+        prefix,
+      )
+    };
+    let mut prefix = started_prefix(&ctx);
+    prefix.push(request(2));
+
+    let answer = event(
+      3,
+      "UserAnswerRecorded",
+      json!({ "question_kind": "reviewer-repair" }),
+    );
+    let mut superseded = prefix.clone();
+    superseded.extend([answer.clone(), request(4)]);
+    for pending in [&prefix, &superseded] {
+      let d = done(&input, pending);
+      assert!(d.accepted);
+      assert_eq!(d.result_state, SessionState::RepairQuestioning);
+      assert!(d.pre_effect_events.is_empty() && d.post_effect_events.is_empty());
+      assert!(d.shell_effects.is_empty());
+    }
+
+    prefix.push(answer);
+    let d = done(&input, &prefix);
+    assert_eq!(d.result_state, SessionState::RepairQuestioning);
+    let repair = d
+      .post_effect_events
+      .iter()
+      .find(|e| e.event_type == "RepairQuestionsRequested");
+    assert_eq!(
+      repair.map(|e| &e.payload["failed_gates"]),
+      Some(&json!(["ears"]))
+    );
+    assert_eq!(
+      repair.map(|e| &e.payload["repair_questions"]),
+      Some(&json!(["Repair the failing gate: ears"]))
+    );
+
+    input.repair_budget_remaining = 0;
+    let d = done(&input, &prefix);
+    assert_eq!(d.result_state, SessionState::InterviewExhausted);
+    assert!(d
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "InterviewExhausted"));
+
+    input.gates = all_pass_gates();
+    let d = done(&input, &prefix);
+    assert_eq!(d.result_state, SessionState::Reviewing);
+    assert!(d
+      .post_effect_events
+      .iter()
+      .any(|e| e.event_type == "ReviewerPanelStarted"));
+  }
+
+  /// Administrative events leave repair active; reviewer verdicts advance it.
+  #[test]
+  fn derive_session_state_replays_transitions_without_regression() {
+    let ctx = BuildCtx {
+      session_id: "s",
+      command: Command::Done,
+      current_time: "t",
+    };
+    let mut repairing = started_prefix(&ctx);
+    repairing.push(build_event(
+      &ctx,
+      2,
+      "RepairQuestionsRequested",
+      SessionState::RepairQuestioning,
+      json!({}),
+    ));
+    // Administrative bookkeeping never regresses the head to Interviewing.
+    for t in [
+      "UserAnswerRecorded",
+      "SkipAttempted",
+      "PhaseCompleted",
+      "SessionLockAcquired",
+      "SessionLockRefreshed",
+      "SessionLockReleased",
+      "GatePassed",
+      "GateFailed",
+      "GateRecheckRequested",
+      "AiCallRequested",
+      "AiCallFailed",
+      "AiQuestionRecorded",
+      "AiExtractionSucceeded",
+      "AiReviewSucceeded",
+      "AiSummarySucceeded",
+      "AiJsonRepairSucceeded",
+      "AiJsonRepairFailed",
+      "AiEffectAmbiguous",
+      "KirkCompiled",
+      "CueSpecCompiled",
+      "CueSpecValidated",
+      "ArtifactCompileRequested",
+      "RawExportRequested",
+      "RawExportWritten",
+      "SanitizedExportWritten",
+      "JsonlProjectionWritten",
+      "JsonlProjectionFailed",
+      "BeadsGenerated",
+      "BeadGenerationRequested",
+      "EnhancedBeadsGenerated",
+      "EnhancedBeadsValidated",
+    ] {
+      let mut prefix = repairing.clone();
+      prefix.push(build_event(
+        &ctx,
+        prefix.len() as u64 + 1,
+        t,
+        SessionState::Interviewing,
+        json!({}),
+      ));
+      assert_eq!(
+        derive_session_state(&prefix),
+        SessionState::RepairQuestioning,
+        "{t} must not regress the derived head"
+      );
+    }
+
+    // Reviewer-panel markers signal Reviewing from RepairQuestioning.
+    for t in [
+      "ReviewerPanelStarted",
+      "ReviewerPassed",
+      "ReviewerFailed",
+      "BdCreateRequested",
+      "BdEmitStarted",
+      "PrivacyConsentRecorded",
+    ] {
+      let mut prefix = repairing.clone();
+      prefix.push(build_event(
+        &ctx,
+        prefix.len() as u64 + 1,
+        t,
+        SessionState::Reviewing,
+        json!({}),
+      ));
+      assert_eq!(
+        derive_session_state(&prefix),
+        SessionState::Reviewing,
+        "{t} must signal Reviewing"
+      );
+    }
+  }
+
   #[test]
   fn readiness_gates_26_1_12_13_14() {
     // §26: the four readiness gates on top of the existing artifact/gate/reviewer
@@ -2868,7 +3216,7 @@ mod tests {
     assert!(!prefix_has_spec_complete_readiness(&base, &no_proj));
 
     // §26.14: unresolved skip blocks; resolved skip passes.
-    let mut skip_unresolved = base.clone();
+    let mut skip_unresolved = base;
     skip_unresolved.push(build_event(
       &ctx,
       skip_unresolved.len() as u64 + 1,

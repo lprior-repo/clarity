@@ -139,7 +139,7 @@ async fn replay(session_id: &str, output: &Path, store_root: &Path) -> Result<()
     Command::new(exe.with_file_name("clarity-plan"))
       .env("CLARITY_BIN", bin)
       .env("CLARITY_FJALL_ROOT", store_root)
-      .args(["--resume", session_id, "--output"])
+      .args(["--resume", session_id, "--draft-only", "--output"])
       .arg(output),
     45,
     Error::ReplayFailed,

@@ -22,7 +22,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use clarity_web::domain::error::ClarityError;
 use clarity_web::storage::fjall_event_store::artifact_kind_for_event;
-use clarity_web::storage::{canonical_sha256, EventEnvelope, FjallEventStore};
+use clarity_web::storage::{EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -183,7 +183,7 @@ async fn main() -> ExitCode {
         Ok(Ok(output)) => print_success(&output, json_mode),
         Ok(Err(failure)) => print_failure(&failure, json_mode),
         Err(join_error) => {
-          print_failure(&join_failure(&join_error, command, session_id), json_mode)
+          print_failure(&join_failure(join_error, command, session_id), json_mode)
         }
       },
       _ = interrupts.recv() => print_failure(&interrupted_failure(command, session_id), json_mode),
@@ -354,15 +354,7 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
     &Utc::now().to_rfc3339(),
     &[],
   );
-  // §18A.1 `#LockPayload`: the reducer's lock event carries the lock payload
-  // fields (owner token hash, expiry, CAS result) that `events.cue` requires.
-  let mut events = decision.pre_effect_events;
-  if let Some(lock) = events
-    .iter_mut()
-    .find(|e| e.event_type == "SessionLockAcquired")
-  {
-    lock.payload = lock_event(&session_id, lock.seq, "SessionLockAcquired", CMD).payload;
-  }
+  let events = decision.pre_effect_events;
   // §8A.0 field 6 / §18A.2: events and their derived-index updates commit in one
   // batch so the derived head cannot drift from the committed log.
   let derived: Vec<clarity_web::storage::fjall_event_store::DerivedIndexEntry> = decision
@@ -377,72 +369,29 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
     )
     .collect();
   let store = open_store(CMD, None)?;
-  store
-    .acquire_session_lock(&session_id, std::process::id())
+  // §21: the start lock commits in the same Fjall batch as the reducer's events,
+  // so a committed start is always locked. The guard releases the lock when the
+  // command returns, on success and on error alike.
+  let guard = store
+    .append_acquiring_lock_sync_all(&events, &derived)
     .map_err(|error| write_failure(CMD, &session_id, &error))?;
-  let result = store
-    .append_decision_batch_sync_all(&events, &derived)
-    .map_err(|error| write_failure(CMD, &session_id, &error));
-  let _ = store.release_session_lock_force(&session_id);
-  result?;
+  drop(guard);
+  let committed = interview::load(&store, CMD, &session_id)?;
   interview::summary(
     CMD,
     &session_id,
-    &events,
-    interview::persisted_projection_status(CMD, &session_id),
+    &committed,
+    interview::projection_status(&store, &session_id),
   )
 }
 
-#[allow(clippy::too_many_lines)]
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {
   let store = open_store(command, Some(session_id.to_string()))?;
-  let mut events = interview::load(&store, command, session_id)?;
-  // §18A.1: refresh every derived keyspace record (projection_status, bd_mappings,
-  // artifacts, snapshots) from the committed log.
+  let events = interview::load(&store, command, session_id)?;
+  // Rebuild derived caches only. Polling status is not a projection write and
+  // must never append an audit event or change the canonical head.
   refresh_durable_records(&store, session_id, &events);
-  // §18A.1: record the post-commit projection write in the event log as a
-  // JsonlProjectionWritten audit event. Skip when the log already ends with the
-  // same projection record so repeated status calls do not grow the log, and skip
-  // while the session is still in the interview phase: a mid-interview audit event
-  // would shift the committed seq bookkeeping that `interview answer --expected-seq`
-  // validates against.
-  let projection = events
-    .iter()
-    .rev()
-    .find(|event| event.event_type == "JsonlProjectionWritten");
-  let projection_status = projection.map_or("pending", |_| "written");
-  let already_recorded = matches!(
-    events.last(),
-    Some(event)
-      if event.event_type == "JsonlProjectionWritten"
-        && event
-          .payload
-          .get("status")
-          .and_then(serde_json::Value::as_str)
-          == Some(projection_status)
-  );
-  let interview_phase = matches!(
-    clarity_web::reducer::derive_session_state(&events),
-    clarity_web::reducer::SessionState::New
-      | clarity_web::reducer::SessionState::Interviewing
-      | clarity_web::reducer::SessionState::RepairQuestioning
-      | clarity_web::reducer::SessionState::NormalQuestioningFrozen
-  );
-  if !already_recorded && !interview_phase {
-    if let Ok(seq) = interview::next_seq(&events) {
-      let projection_event =
-        projection_written_event(session_id, seq, projection_status, projection);
-      if store.append_event_sync_all(&projection_event).is_ok() {
-        events = interview::load(&store, command, session_id)?;
-      }
-    }
-  }
-  interview::summary(
-    command,
-    session_id,
-    &events,
-    interview::persisted_projection_status(command, session_id),
-  )
+  interview::summary_with_live_lock(&store, command, session_id, &events)
 }
 
 /// §18A.1: refresh every derived keyspace record (`projection_status`,
@@ -458,8 +407,7 @@ fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[
   // status` is a read-only poll that runs between answered questions, and a
   // JsonlProjectionWritten log event would consume a sequence slot and displace
   // the next UserAnswerRecorded, breaking the contiguous interview sequence the
-  // reducer and the §6A.5 stale-sequence check rely on. A genuine projection
-  // write is emitted by the compile/export reducer path instead.
+  // reducer and the §6A.5 stale-sequence check rely on.
   let projection = events
     .iter()
     .rev()
@@ -549,33 +497,6 @@ fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[
   }
 }
 
-/// §18A.1: the `JsonlProjectionWritten` audit event records the post-commit
-/// `projection_status` write in the event log.
-fn projection_written_event(
-  session_id: &str,
-  seq: u64,
-  status: &str,
-  projection: Option<&EventEnvelope>,
-) -> EventEnvelope {
-  EventEnvelope {
-    session_id: session_id.to_string(),
-    seq,
-    event_id: Uuid::now_v7().to_string(),
-    event_type: "JsonlProjectionWritten".to_string(),
-    payload: json!({
-      "kind": "projection",
-      "status": status,
-      "last_seq": projection.map(|event| event.seq),
-    }),
-    created_at: Utc::now().to_rfc3339(),
-    idempotency_key: format!("jsonl-projection:{session_id}:{seq}"),
-    schema_version: "1.0.0".to_string(),
-    actor: "System".to_string(),
-    prev_event_hash: None,
-    event_hash: None,
-  }
-}
-
 fn session_event(
   session_id: &str,
   seq: u64,
@@ -596,44 +517,6 @@ fn session_event(
     prev_event_hash: None,
     event_hash: None,
   }
-}
-
-/// Session lock lifecycle event matching `MASTER_DOC` `events.cue` `#LockPayload`.
-fn lock_event(session_id: &str, seq: u64, event_type: &str, command: &str) -> EventEnvelope {
-  let expires_at = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
-  EventEnvelope {
-    session_id: session_id.to_string(),
-    seq,
-    event_id: Uuid::now_v7().to_string(),
-    event_type: event_type.to_string(),
-    payload: json!({
-      "kind": "lock",
-      "owner_token_hash": canonical_sha256(
-        format!("{command}:{session_id}:{}", std::process::id()).as_bytes()
-      ),
-      "expires_at": expires_at,
-      "compare_and_set_result": "accepted"
-    }),
-    created_at: Utc::now().to_rfc3339(),
-    idempotency_key: format!("{event_type}:{session_id}:{seq}"),
-    schema_version: "1.0.0".to_string(),
-    actor: "System".to_string(),
-    prev_event_hash: None,
-    event_hash: None,
-  }
-}
-
-/// Derive the session state implied by a head event (`MASTER_DOC` §8 transition
-/// rules). Per `§8A.1` an unknown event type is rejected rather than silently
-/// mapped to a default state, so corrupt heads surface instead of hiding.
-/// Compile/export/lock artifacts occur mid-interview and imply `Interviewing`;
-/// §8A.0 reducer-first: the pure reducer (`clarity_web::reducer`) is the single
-/// source of truth for event-type -> session-state derivation. Unknown event
-/// types are rejected (§8A.1).
-fn state_after_event(event_type: &str) -> Result<&'static str, String> {
-  clarity_web::reducer::SessionState::after_event(event_type)
-    .map(clarity_web::reducer::SessionState::as_str)
-    .ok_or_else(|| event_type.to_string())
 }
 
 /// §6A.2 exit 2 usage failure for boundary validation errors.
@@ -703,30 +586,11 @@ fn open_store(
     evidence_event_ids: Vec::new(),
     warnings: Vec::new(),
   })?;
-  let store = FjallEventStore::open(root.as_path()).map_err(|error| match error {
-    FjallStoreError::DatabaseAlreadyOpen { path, pid_hint } => CliFailure {
-      command,
-      session_id,
-      state: None,
-      last_seq: 0,
-      exit_code: 6,
-      error_code: "DatabaseAlreadyOpen",
-      message: format!(
-        "Another process has the Clarity database open at {}{}",
-        if path.is_empty() {
-          db_root.display().to_string()
-        } else {
-          path
-        },
-        pid_hint.map_or_else(String::new, |pid| format!(" (pid hint {pid})")),
-      ),
-      remediation: Some(
-        "Wait for the other command to finish, then check interview status before retrying.".into(),
-      ),
-      evidence_event_ids: Vec::new(),
-      warnings: Vec::new(),
-    },
-    other => storage_failure(command, session_id, other.to_string()),
+  let store = FjallEventStore::open(root.as_path()).map_err(|error| {
+    if let Some(lock) = error.domain_lock_error() {
+      return domain_failure(&lock, command, session_id);
+    }
+    storage_failure(command, session_id, error.to_string())
   })?;
   // §18A.4: the database holds private transcripts; tighten every file and
   // directory under the root after open so newly created files are 0600/0700.
@@ -770,6 +634,9 @@ fn default_db_root() -> Result<PathBuf, String> {
 }
 
 fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> CliFailure {
+  if let Some(lock) = error.domain_lock_error() {
+    return domain_failure(&lock, command, Some(id.into()));
+  }
   if let FjallStoreError::CommitOutcomeUnknown {
     previous,
     attempted,
@@ -847,23 +714,6 @@ fn write_failure(command: &'static str, id: &str, error: &FjallStoreError) -> Cl
       remediation: Some(
         "The event_type/payload.kind pair is not a member of #EventType; repair the producer or the stored log before replaying.".into(),
       ),
-      evidence_event_ids: Vec::new(),
-      warnings: Vec::new(),
-    },
-    FjallStoreError::SessionLockConflict {
-      owner_pid,
-      owner_token_hash,
-    } => CliFailure {
-      command,
-      session_id: Some(id.into()),
-      state: None,
-      last_seq: 0,
-      exit_code: 6,
-      error_code: "SessionLockAlreadyHeld",
-      message: format!(
-        "Session {id} write lock is held by pid {owner_pid} (token {owner_token_hash})."
-      ),
-      remediation: Some("Wait for the other writer to finish, then retry.".into()),
       evidence_event_ids: Vec::new(),
       warnings: Vec::new(),
     },
@@ -946,28 +796,96 @@ fn failure_envelope(failure: &CliFailure) -> Value {
   })
 }
 
-/// §6A.2 exit 8: a panicking command task whose payload is a typed
-/// `ClarityError` maps to the stable `AiProviderFailure` envelope; other panics
-/// keep the legacy serialization exit-1 shape.
 fn join_failure(
-  join_error: &tokio::task::JoinError,
+  join_error: tokio::task::JoinError,
   command: &'static str,
   session_id: Option<String>,
 ) -> CliFailure {
-  if let Some(clarity_error) = (join_error as &dyn std::error::Error).downcast_ref::<ClarityError>()
-  {
-    return ai_failure(clarity_error, command, session_id);
+  // Do not stringify an opaque panic payload; it can contain private input.
+  if let Ok(payload) = join_error.try_into_panic() {
+    if let Ok(error) = payload.downcast::<ClarityError>() {
+      return domain_failure(&error, command, session_id);
+    }
   }
-  serialization_failure(format!("command task failed: {join_error}"))
+  serialization_failure("command task failed".into())
 }
 
-/// §20A/§6A.2: AI boundary failures exit 8 with the stable
-/// `AiProviderFailure` code; the message carries provider/operation context.
-fn ai_failure(
+/// §6A.2/§24: retain the error family across CLI and provider boundaries.
+fn domain_failure(
   error: &ClarityError,
   command: &'static str,
   session_id: Option<String>,
 ) -> CliFailure {
+  let (exit_code, error_code, message, remediation) = domain_failure_details(error);
+  CliFailure {
+    command,
+    session_id,
+    state: None,
+    last_seq: 0,
+    exit_code,
+    error_code,
+    message,
+    remediation: Some(remediation.into()),
+    evidence_event_ids: Vec::new(),
+    warnings: Vec::new(),
+  }
+}
+
+fn domain_failure_details(error: &ClarityError) -> (u8, &'static str, String, &'static str) {
+  let lock = match error {
+    ClarityError::SessionLockAlreadyHeld { .. } => Some((
+      "SessionLockAlreadyHeld",
+      "Wait for the current session lock to expire, then check status before retrying.",
+    )),
+    ClarityError::SessionLockOwnerMismatch { .. } => Some((
+      "SessionLockOwnerMismatch",
+      "Check session status before retrying with a new command.",
+    )),
+    ClarityError::SessionLockExpiredDuringCommand { .. } => Some((
+      "SessionLockExpiredDuringCommand",
+      "Check session status before retrying with a new command.",
+    )),
+    ClarityError::SessionLockRefreshFailed { .. } => Some((
+      "SessionLockRefreshFailed",
+      "Check session status before retrying with a new command.",
+    )),
+    ClarityError::ClockMovedBackwards { .. } => Some((
+      "ClockMovedBackwards",
+      "Check the system clock, then check session status before retrying.",
+    )),
+    ClarityError::DatabaseAlreadyOpen { .. } => Some((
+      "DatabaseAlreadyOpen",
+      "Wait for the other command to finish, then check interview status before retrying.",
+    )),
+    _ => None,
+  };
+  if let Some((code, remediation)) = lock {
+    return (6, code, error.to_string(), remediation);
+  }
+  match error {
+    ClarityError::UnsafePathRejected { .. } => (
+      9,
+      "UnsafePathRejected",
+      error.to_string(),
+      "Check CLARITY_FJALL_ROOT and the export target for traversal or symlink escapes.",
+    ),
+    ClarityError::Internal(_) | ClarityError::Io(_) => (
+      7,
+      "FjallCommitFailed",
+      error.to_string(),
+      "Inspect the Fjall database and check session status.",
+    ),
+    ClarityError::Serialization(_) => (
+      1,
+      "SerializationFailed",
+      error.to_string(),
+      "Inspect the command output and try again.",
+    ),
+    _ => ai_failure_details(error),
+  }
+}
+
+fn ai_failure_details(error: &ClarityError) -> (u8, &'static str, String, &'static str) {
   let (message, remediation): (String, &'static str) = match error {
     ClarityError::AiProviderUnavailable { provider, operation, .. } => (
       format!("AI provider '{provider}' unavailable for operation '{operation}'."),
@@ -1011,47 +929,10 @@ fn ai_failure(
       ),
       "Re-run with a simpler extraction schema.",
     ),
-    ClarityError::UnsafePathRejected { path, reason } => (
-      format!("Unsafe path rejected ({path}): {reason}"),
-      "Check CLARITY_FJALL_ROOT and the export target for traversal or symlink escapes.",
-    ),
-    ClarityError::SessionLockOwnerMismatch {
-      session_id,
-      attempted_owner_token,
-    } => (
-      format!(
-        "Session lock {session_id} is owned by another writer (attempted owner token {attempted_owner_token})."
-      ),
-      "Re-acquire the session lock with the current owner token, then retry.",
-    ),
-    ClarityError::SessionLockExpiredDuringCommand {
-      session_id,
-      owner_token,
-      expired_at,
-    } => (
-      format!(
-        "Session lock for {session_id} (owner {owner_token}) expired during the command at {expired_at}."
-      ),
-      "Re-acquire the session lock and re-run the command.",
-    ),
-    ClarityError::Internal(_) | ClarityError::Io(_) | ClarityError::Serialization(_) => (
-      format!("Clarity failure during AI boundary handling: {error}"),
-      "Inspect clarity-cli.log for the underlying error.",
-    ),
+    // Non-AI errors are handled by `domain_failure_details` before this call.
+    other => return (1, "InternalError", other.to_string(), "Inspect the command output."),
   };
-
-  CliFailure {
-    command,
-    session_id,
-    state: None,
-    last_seq: 0,
-    exit_code: 8,
-    error_code: "AiProviderFailure",
-    message,
-    remediation: Some(remediation.into()),
-    evidence_event_ids: Vec::new(),
-    warnings: Vec::new(),
-  }
+  (8, "AiProviderFailure", message, remediation)
 }
 
 fn serialization_failure(message: String) -> CliFailure {
@@ -1112,6 +993,66 @@ mod tests {
     assert!(failure.remediation.is_some());
   }
 
+  #[test]
+  fn lock_errors_exit_six_without_disclosing_owner_authority() {
+    let sid = "clarity-example".to_string();
+    let authority = "private-owner-id".to_string();
+    let cases = [
+      (
+        "DatabaseAlreadyOpen",
+        FjallStoreError::DatabaseAlreadyOpen {
+          path: "/tmp/example-db".into(),
+          pid_hint: Some(7),
+        },
+      ),
+      (
+        "SessionLockAlreadyHeld",
+        FjallStoreError::SessionLockAlreadyHeld {
+          session_id: sid.clone(),
+          holder: "pid 7".into(),
+          expires_at: "2026-06-21T00:00:00Z".into(),
+        },
+      ),
+      (
+        "SessionLockOwnerMismatch",
+        FjallStoreError::SessionLockOwnerMismatch {
+          session_id: sid.clone(),
+          attempted_owner_token: authority.clone(),
+        },
+      ),
+      (
+        "SessionLockExpiredDuringCommand",
+        FjallStoreError::SessionLockExpiredDuringCommand {
+          session_id: sid.clone(),
+          owner_token: authority.clone(),
+          expired_at: "2026-06-21T00:00:00Z".into(),
+        },
+      ),
+      (
+        "SessionLockRefreshFailed",
+        FjallStoreError::SessionLockRefreshFailed {
+          session_id: sid.clone(),
+          owner_token: authority.clone(),
+          reason: "lock disappeared".into(),
+        },
+      ),
+      (
+        "ClockMovedBackwards",
+        FjallStoreError::ClockMovedBackwards {
+          previous_observed_at: "2026-06-21T00:00:00Z".into(),
+          observed_at: "2026-06-20T23:59:59Z".into(),
+        },
+      ),
+    ];
+    for (code, error) in cases {
+      let failure = write_failure("interview answer", &sid, &error);
+      let envelope = failure_envelope(&failure);
+      assert_eq!(failure.exit_code, 6, "{code}");
+      assert_eq!(envelope["error"]["error_code"], code);
+      assert_eq!(envelope["session_id"], sid);
+      assert!(!envelope.to_string().contains(&authority), "{code}");
+    }
+  }
   #[test]
   fn rust_profile_serializes_to_master_doc_values() {
     assert_eq!(RustProfile::RustCli.as_str(), "rust-cli");

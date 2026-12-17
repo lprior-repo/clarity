@@ -1,7 +1,7 @@
 //! Compile one private, reviewable task from the interview's single EARS scenario.
 use super::{
   canonical_sha256, complete_answers, failure, json, persisted_projection_status, summary,
-  without_compile_artifacts, CliFailure, EventEnvelope, Output, Value,
+  CliFailure, EventEnvelope, Output, Value,
 };
 use std::path::Path;
 
@@ -406,8 +406,8 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
   // Exclude compile/export artifacts so `bead_evidence` cites exactly the
   // interview answers (matching the interview-coverage gate) even when
   // `spec compile` ran first.
-  let events = without_compile_artifacts(&all);
-  let mut out = summary(CMD, id, &events, persisted_projection_status(CMD, id))?;
+  let events = super::repair::effective_interview(&all);
+  let mut out = summary(CMD, id, &all, persisted_projection_status(CMD, id))?;
   // §23/§26.10: validate the enhanced bead against `schemas/enhanced-bead.cue`
   // with a real `cue vet` before any bead event is committed (the §8A.3 mirror
   // of `spec compile`). Fail closed with exit 5 on rejection so an unvalidated
@@ -445,7 +445,7 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
     snapshot_prefix_matches: super::snapshot_prefix_matches_for(CMD, id, &all),
     ..clarity_web::reducer::ValidatedInput::default()
   };
-  super::reducer_gate(
+  let state = super::reducer_gate(
     &all,
     &super::ReducerCall {
       cmd: CMD,
@@ -455,11 +455,7 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
       artifacts: None,
     },
   )?;
-  // §8A.2 idempotency: repeated `beads generate` runs must report the same
-  // terminal state. The reducer appends bead-generation artifacts which would
-  // derive `Reviewing` on the second run; report the state derived from the
-  // log with those artifacts removed instead.
-  out.state = Some(emit_report_state(&all).as_str());
+  out.state = Some(state.as_str());
   let bead = bundle.bead;
   let redaction_by_class: std::collections::BTreeMap<u8, usize> =
     bundle
@@ -500,33 +496,14 @@ struct EmitCounts {
   failed: Vec<Value>,
 }
 
-/// Run the §8A.2 reducer gate plus the §1846 privacy-consent check and return
-/// the committed state name on success.
-/// Derive the session state for bd emission from the log with the bead-
-/// generation artifacts stripped: `beads generate` appends
-/// `BeadGenerationRequested`/`EnhancedBeads*` which would otherwise derive
-/// `Reviewing` and mask the terminal `SpecComplete` head set by compile.
-fn emit_report_state(all: &[EventEnvelope]) -> clarity_web::reducer::SessionState {
-  let report_events: Vec<EventEnvelope> = all
-    .iter()
-    .filter(|event| {
-      !matches!(
-        event.event_type.as_str(),
-        "BeadGenerationRequested" | "EnhancedBeadsGenerated" | "EnhancedBeadsValidated"
-      )
-    })
-    .cloned()
-    .collect();
-  super::reducer_current_state(&report_events)
-}
-
+/// Run the reducer and privacy-consent gate against the committed state.
 fn emit_consent_gate(
   id: &str,
   all: &[EventEnvelope],
   consent: bool,
 ) -> Result<&'static str, CliFailure> {
   const EMIT: &str = "beads emit";
-  let current = emit_report_state(all);
+  let current = super::reducer_current_state(all);
   let now = chrono::Utc::now().to_rfc3339();
   let decision = clarity_web::reducer::reduce(
     current,
@@ -564,9 +541,10 @@ fn emit_consent_gate(
   Ok(current.as_str())
 }
 
-/// Shared emission context: the open store, session id, and running sequence.
+/// Shared emission context: the held session lock, session id, and running sequence.
 struct EmitCtx<'a> {
   store: &'a super::super::FjallEventStore,
+  guard: clarity_web::storage::fjall_event_store::SessionLockGuard<'a>,
   id: &'a str,
   seq: u64,
 }
@@ -582,8 +560,8 @@ impl EmitCtx<'_> {
   ) -> Result<EventEnvelope, CliFailure> {
     let event = bd_event(self.id, self.seq, event_type, state_str, payload);
     self
-      .store
-      .append_event_sync_all(&event)
+      .guard
+      .append_refreshing(std::slice::from_ref(&event), &[])
       .map_err(|e| super::super::write_failure("beads emit", self.id, &e))?;
     self.seq += 1;
     Ok(event)
@@ -774,7 +752,11 @@ fn bd_existing_branch(
 }
 
 /// Build the §8A.2 terminal event and the §518 output payload.
-fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) -> Value {
+fn emit_terminal(
+  ctx: &mut EmitCtx<'_>,
+  state_str: &str,
+  counts: &EmitCounts,
+) -> Result<Value, CliFailure> {
   let partial = !counts.failed.is_empty();
   let terminal_type = if partial {
     "BdEmitPartial"
@@ -797,8 +779,8 @@ fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) ->
       "failed": 0,
     })
   };
-  let _ = ctx.append(terminal_type, state_str, terminal_payload);
-  json!({
+  ctx.append(terminal_type, state_str, terminal_payload)?;
+  Ok(json!({
     "draft": false,
     "created": counts.created.len(),
     "skipped": counts.skipped.len(),
@@ -807,7 +789,7 @@ fn emit_terminal(ctx: &mut EmitCtx<'_>, state_str: &str, counts: &EmitCounts) ->
     "skipped_mappings": counts.skipped,
     "failed_mappings": counts.failed,
     "partial": partial,
-  })
+  }))
 }
 
 /// `clarity beads emit <session_id> --privacy-consent` (§23): emit the locally
@@ -826,8 +808,8 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
   const EMIT: &str = "beads emit";
   super::verify_schema_manifest_at(repo_root, EMIT, id)?;
   let all = complete_answers(EMIT, id)?;
-  let events = without_compile_artifacts(&all);
-  let mut out = summary(EMIT, id, &events, persisted_projection_status(EMIT, id))?;
+  let events = super::repair::effective_interview(&all);
+  let mut out = summary(EMIT, id, &all, persisted_projection_status(EMIT, id))?;
   let state_str = emit_consent_gate(id, &all, consent)?;
   let bundle = build_bead_bundle(id, &events)?;
   // §23: emit only locally validated beads. Run the same §8A.3 CUE validation
@@ -850,34 +832,41 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
     .read_bd_mapping(id, &bundle.local_bead_id)
     .map_err(|e| super::super::write_failure(EMIT, id, &e))?;
   check_bd_mapping_conflict(id, &bundle, existing_mapping.as_ref())?;
-  store
-    .acquire_session_lock(id, std::process::id())
+  let seq0 = super::next_seq(&all)?;
+  // §1856: PrivacyConsentRecorded precedes BdEmitStarted; both commit with the lock acquire.
+  let pair = [
+    bd_event(
+      id,
+      seq0,
+      "PrivacyConsentRecorded",
+      state_str,
+      json!({"kind": "projection", "consent_kind": "bd_privacy", "granted": true}),
+    ),
+    bd_event(
+      id,
+      seq0 + 1,
+      "BdEmitStarted",
+      state_str,
+      json!({"kind": "session", "local_bead_id": bundle.local_bead_id}),
+    ),
+  ];
+  let lock_guard = store
+    .append_acquiring_lock_sync_all(&pair, &[])
     .map_err(|e| super::super::write_failure(EMIT, id, &e))?;
   let mut ctx = EmitCtx {
     store: &store,
+    guard: lock_guard,
     id,
-    seq: super::next_seq(&all)?,
+    seq: seq0 + 2,
   };
-  // §1856: PrivacyConsentRecorded precedes BdEmitStarted.
-  let consent_event = ctx.append(
-    "PrivacyConsentRecorded",
-    state_str,
-    json!({"kind": "projection", "consent_kind": "bd_privacy", "granted": true}),
-  )?;
-  ctx.append(
-    "BdEmitStarted",
-    state_str,
-    json!({"kind": "session", "local_bead_id": bundle.local_bead_id}),
-  )?;
   // §23 steps 1-4: scan by key, then create, skip, or fail.
   let matches = scan_bd_by_key(id, &bundle.local_bead_id)?;
   let counts = if matches.is_empty() {
-    bd_create_branch(&mut ctx, state_str, &bundle, &consent_event.event_id)?
+    bd_create_branch(&mut ctx, state_str, &bundle, &pair[0].event_id)?
   } else {
     bd_existing_branch(&mut ctx, state_str, &bundle, &matches)?
   };
-  let mut data = emit_terminal(&mut ctx, state_str, &counts);
-  let _ = store.release_session_lock_force(id);
+  let mut data = emit_terminal(&mut ctx, state_str, &counts)?;
   if let Some(m) = data.as_object_mut() {
     m.insert("local_bead_id".into(), json!(bundle.local_bead_id));
     m.insert("content_hash".into(), json!(bundle.content_hash));

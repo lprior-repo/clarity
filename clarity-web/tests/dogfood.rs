@@ -43,6 +43,10 @@ const VALUE: &str = concat!(
   "A local interview using 2 concurrent terminals reproduced the issue reliably. | ",
   "The team can build this using the existing database sequence checks."
 );
+// A freeform VORP answer that scores nothing: `parse_vorp` finds no `|`-separated
+// quartet, so the VORP gate fails closed and the PME gate fails on the missing
+// scored section. This is the repair trigger for the reviewer-repair regressions.
+const WEAK_VORP: &str = "freeform: no measurable benefit yet";
 const CHANGED: &str = "The CLI shall preserve the session after a restart.";
 
 struct Workspace<'a>(&'a Path);
@@ -178,6 +182,29 @@ impl Workspace<'_> {
       )
       .await
   }
+
+  /// Answer at a 64-bit expected-seq. The reviewer-repair loop drives dozens of
+  /// compile rounds, so the head sequence outgrows the `u8` used by `answer`.
+  async fn answer_at(&self, sid: &str, seq: u64, text: &str, code: i32) -> Result<Value> {
+    let framed = if text.ends_with('\n') {
+      text.to_string()
+    } else {
+      format!("{text}\n")
+    };
+    self
+      .run(
+        &[
+          "interview",
+          "answer",
+          sid,
+          "--expected-seq",
+          &seq.to_string(),
+        ],
+        &framed,
+        code,
+      )
+      .await
+  }
 }
 
 fn field<'a>(data: &'a Value, path: &str) -> Result<&'a str> {
@@ -200,6 +227,15 @@ fn gate<'a>(data: &'a Value, id: &str) -> Result<&'a Value> {
     .iter()
     .find(|g| g["gate_id"] == id)
     .with_context(|| format!("missing gate {id}"))
+}
+
+/// Find a gate inside a compiled spec's `gate_results` array (the canonical
+/// compile routing table), distinct from the `gates run` draft report.
+fn spec_gate<'a>(data: &'a Value, id: &str) -> Result<&'a Value> {
+  array(data, "/data/spec/gate_results")?
+    .iter()
+    .find(|g| g["gate_id"] == id)
+    .with_context(|| format!("missing spec gate {id}"))
 }
 
 /// Assert a failing command emits the stable §6A.2 `error_code` string, not just
@@ -233,6 +269,13 @@ async fn saved(folder: &Path, file: &str) -> Result<Value> {
 }
 
 async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
+  fill_with(db, sid, VALUE).await
+}
+
+/// Answer the full question bank at expected-seq 2..=18, placing `slot6` as the
+/// VORP Justification answer (index 6). Pass a freeform weak answer to drive the
+/// reviewer-repair path, or `VALUE` to clear the VORP gate outright.
+async fn fill_with(db: &Workspace<'_>, sid: &str, slot6: &str) -> Result<()> {
   let ordinary = "Private example for planning";
   let answers = [
     ordinary,
@@ -241,7 +284,7 @@ async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
     PERSONA_FRICTION,
     WORKAROUND_FRICTION,
     ordinary,
-    VALUE,
+    slot6,
     ordinary,
     ordinary,
     ordinary,
@@ -523,6 +566,7 @@ async fn interactive_session(db: &Workspace<'_>, prior_bead: &str) -> Result<Str
   let args = [
     "--resume",
     active,
+    "--draft-only",
     "--output",
     dir.to_str().context("destination path")?,
   ];
@@ -693,5 +737,305 @@ async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
   // With the real `cue` available, the same session generates successfully.
   let generated = db.ok(&["beads", "generate", &sid]).await?;
   assert_eq!(generated["data"]["count"], 1);
+  Ok(())
+}
+
+/// §8A.3 / §14A.4 reviewer-repair happy path across process boundaries: a freeform
+/// VORP answer fails the VORP gate closed, `spec compile` routes to repair
+/// questioning with the bound VORP Justification prompt, a stale answer at the
+/// prior head is rejected without consuming a repair slot, the strong VORP repair
+/// answer commits with the durable contract fields, and a re-compile drives the
+/// effective repair to `SpecComplete` citing the repair answer as gate evidence.
+#[tokio::test]
+async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?.to_owned();
+  fill_with(&db, &sid, WEAK_VORP).await?;
+
+  // The unscored VORP fails closed: PME fails on the missing scored section and
+  // the session is not release-ready.
+  let draft_report = db.ok(&["gates", "run", &sid, "--draft"]).await?;
+  assert_eq!(draft_report["data"]["release_ready"], false);
+  assert_eq!(gate(&draft_report, "pme")?["passed"], false);
+
+  // First compile routes to repair questioning on the failed VORP gate.
+  let repair = db.ok(&["spec", "compile", &sid]).await?;
+  assert_eq!(repair["state"], "RepairQuestioning");
+  let rqr_seq = repair["last_seq"]
+    .as_u64()
+    .context("repair compile must expose the RepairQuestionsRequested head seq")?;
+  // A compile that routes to repair must not charge the repair budget by itself.
+  assert_eq!(
+    repair["data"]["repair_question_counts"]["answered"],
+    json!(0)
+  );
+
+  // The repair prompt is the bound VORP Justification question, not a generic
+  // gate-repair string.
+  let resumed = db.ok(&["interview", "resume", &sid]).await?;
+  assert_eq!(resumed["state"], "RepairQuestioning");
+  assert_eq!(resumed["last_seq"], json!(rqr_seq));
+  let prompt = field(&resumed, "/data/question")?;
+  assert!(
+    prompt.starts_with("Repair VORP Justification:"),
+    "repair prompt must name the VORP Justification question: {prompt}"
+  );
+  assert!(
+    prompt.contains("valuable, obvious, real and possible"),
+    "repair prompt must carry the bound VORP question text: {prompt}"
+  );
+
+  // Non-interactive draft save generates bead artifacts but must leave the
+  // pending question answerable after reopening the database.
+  let dir = tmp.path().join("repair draft");
+  db.plan(
+    &[
+      "--resume",
+      &sid,
+      "--draft-only",
+      "--output",
+      dir.to_str().context("draft path")?,
+    ],
+    "",
+  )
+  .await?;
+  let report = saved(&dir, "assessment.json").await?;
+  assert_eq!(report["state"], "RepairQuestioning");
+  assert_eq!(report["last_seq"], rqr_seq);
+  assert_eq!(gate(&report, "pme")?["passed"], false);
+  let listed = db.ok(&["sessions", "list"]).await?;
+  assert_eq!(listed["data"]["sessions"][0]["session_id"], sid);
+  assert_eq!(listed["data"]["sessions"][0]["state"], "RepairQuestioning");
+
+  // A poll or recompile without new evidence must not replace the prompt or
+  // consume a slot. A user may have already started writing the answer.
+  let recomp = db.ok(&["spec", "compile", &sid]).await?;
+  assert_eq!(recomp["state"], "RepairQuestioning");
+  assert_eq!(
+    recomp["data"]["repair_question_counts"]["answered"],
+    json!(0),
+    "a compile without an answer must consume no repair slot"
+  );
+  let resumed2 = db.ok(&["interview", "resume", &sid]).await?;
+  let head = resumed2["last_seq"]
+    .as_u64()
+    .context("resume must expose the current repair head")?;
+  assert_eq!(
+    head, rqr_seq,
+    "re-compile must preserve the pending repair head"
+  );
+  assert_eq!(resumed2["data"]["question"], resumed["data"]["question"]);
+
+  // A stale answer at the previous normal-question head is rejected without
+  // consuming a repair slot.
+  let stale = db
+    .answer_at(
+      &sid,
+      draft_report["last_seq"].as_u64().context("normal head")?,
+      VORP_ANSWER,
+      3,
+    )
+    .await?;
+  assert_eq!(field(&stale, "/error/error_code")?, "StaleQuestion");
+  let after_stale = db.ok(&["interview", "status", &sid]).await?;
+  assert_eq!(
+    after_stale["data"]["repair_question_counts"]["answered"],
+    json!(0)
+  );
+
+  // Answer the current repair head with strong VORP evidence. The session stays
+  // in repair questioning until a compile routes it onward.
+  let answered = db.answer_at(&sid, head, VORP_ANSWER, 0).await?;
+  assert_eq!(answered["state"], "RepairQuestioning");
+  let post_answer = db.ok(&["interview", "status", &sid]).await?;
+  assert_eq!(
+    post_answer["data"]["question_counts"],
+    json!({"answered": 17, "total": 17}),
+    "the normal question bank count must stay 17 after a repair answer"
+  );
+  assert_eq!(
+    post_answer["data"]["repair_question_counts"],
+    json!({"answered": 1, "total": 30})
+  );
+  assert!(
+    post_answer["data"]["question"].is_null(),
+    "no further prompt is pending after the repair answer"
+  );
+
+  // Re-compiling with the effective repair answer clears every draft gate.
+  let complete = db.ok(&["spec", "compile", &sid]).await?;
+  assert_eq!(complete["state"], "SpecComplete");
+
+  // The sanitized default export is metadata-only and carries no raw replacement
+  // text: neither the weak trigger nor the strong repair answer reaches it. Run
+  // the CLI export before opening a store handle so the exclusive flock is free.
+  let export = db.ok(&["interview", "export", &sid]).await?;
+  let path = Path::new(field(&export, "/data/export_path")?);
+  let lines = tokio::fs::read_to_string(path).await?;
+  assert!(
+    !lines.contains(WEAK_VORP),
+    "sanitized export must not carry the raw weak VORP trigger text"
+  );
+  assert!(
+    !lines.contains("Survey research with 40 developers"),
+    "sanitized export must not carry the raw strong VORP repair text"
+  );
+  assert!(!lines.contains("\"payload\""));
+
+  // Durable contract: reopen the real store and assert the committed repair
+  // answer carries the bound question id, kind, section, and the RQR evidence id.
+  let store = clarity_web::storage::fjall_event_store::FjallEventStore::open(tmp.path())?;
+  let events = store.load_events(&sid)?;
+  let repair_answer = events
+    .iter()
+    .find(|e| {
+      e.event_type == "UserAnswerRecorded"
+        && e.payload.get("question_kind").and_then(Value::as_str) == Some("reviewer-repair")
+    })
+    .context("committed log must carry the reviewer-repair answer")?;
+  assert_eq!(
+    repair_answer.payload["question_id"],
+    json!("vorp-justification")
+  );
+  assert_eq!(
+    repair_answer.payload["question_kind"],
+    json!("reviewer-repair")
+  );
+  assert_eq!(
+    repair_answer.payload["section"],
+    json!("VORP Justification")
+  );
+  // The answer is bound to the request it actually answered (the head at answer
+  // time), whose event id is carried in the durable payload.
+  let bound_request_id = repair_answer
+    .payload
+    .get("source_event_id")
+    .and_then(Value::as_str)
+    .context("repair answer must carry its source repair-request event id")?;
+  let rqr = events
+    .iter()
+    .find(|e| e.event_type == "RepairQuestionsRequested" && e.event_id == bound_request_id)
+    .context("repair answer source_event_id must resolve to a committed request")?;
+  assert!(
+    repair_answer.seq > rqr.seq,
+    "the repair answer must commit after the request it answers"
+  );
+
+  // The compile embeds the effective repair: the VORP gate passes and cites the
+  // repair answer as its proving evidence.
+  let vorp_gate = spec_gate(&complete, "vorp")?;
+  assert_eq!(vorp_gate["passed"], true);
+  let ids = evidence(vorp_gate)?;
+  assert!(
+    ids.contains(&repair_answer.event_id.as_str()),
+    "VORP gate evidence must cite the repair answer event: {ids:?}"
+  );
+  Ok(())
+}
+
+/// §6A.2 exit 12 / §14A.4 repair-budget exhaustion across process boundaries:
+/// thirty committed reviewer-repair answers deplete the cap, so the next compile
+/// transitions to the terminal `InterviewExhausted` state and fails with exit 12
+/// whose `last_seq` is the durable terminal event. The exhausted session stays
+/// inspectable with no further prompt and the normal bank count unchanged.
+#[tokio::test]
+async fn repair_budget_exhaustion_is_terminal() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?.to_owned();
+  // Every repair round answers the same freeform VORP, so the gate keeps failing
+  // closed and each compile re-routes to repair questioning until the cap hits.
+  fill_with(&db, &sid, WEAK_VORP).await?;
+  let first = db.ok(&["spec", "compile", &sid]).await?;
+  assert_eq!(first["state"], "RepairQuestioning");
+
+  for round in 1..=30 {
+    let resumed = db.ok(&["interview", "resume", &sid]).await?;
+    assert_eq!(resumed["state"], "RepairQuestioning");
+    let head = resumed["last_seq"]
+      .as_u64()
+      .context("repair round must expose the active RepairQuestionsRequested head")?;
+    db.answer_at(&sid, head, WEAK_VORP, 0).await?;
+    if round < 30 {
+      let next = db.ok(&["spec", "compile", &sid]).await?;
+      assert_eq!(
+        next["state"], "RepairQuestioning",
+        "round {round} must still route to repair while budget remains"
+      );
+    }
+  }
+
+  // The thirty-first compile finds the budget depleted and reaches the terminal
+  // exhausted state, failing closed with exit 12.
+  let exhausted = db.run(&["spec", "compile", &sid], "", 12).await?;
+  assert_eq!(
+    field(&exhausted, "/error/error_code")?,
+    "InterviewExhausted"
+  );
+  // §6A.2 failure envelope carries `last_seq` at the top level (main.rs
+  // failure_envelope), not inside the `error` object.
+  let exhausted_seq = exhausted["last_seq"]
+    .as_u64()
+    .context("InterviewExhausted failure must expose the terminal head seq")?;
+  assert_eq!(db.run(&["spec", "compile", &sid], "", 12).await?, exhausted);
+  let rejected = db.answer_at(&sid, exhausted_seq, WEAK_VORP, 3).await?;
+  assert_eq!(
+    field(&rejected, "/error/error_code")?,
+    "CommandNotAllowedInState"
+  );
+  let resumed = db.ok(&["interview", "resume", &sid]).await?;
+  assert_eq!(resumed["state"], "InterviewExhausted");
+  assert!(resumed["data"]["question"].is_null());
+  let export = db.ok(&["interview", "export", &sid]).await?;
+  let path = Path::new(field(&export, "/data/export_path")?);
+  let evidence = tokio::fs::read_to_string(path).await?;
+  assert!(evidence.contains("\"event_type\":\"InterviewExhausted\""));
+  assert!(!evidence.contains(WEAK_VORP));
+
+  // The exhausted session stays inspectable: terminal state, no further prompt,
+  // normal bank count untouched, repair budget fully charged. Run every CLI read
+  // before opening a store handle so the exclusive flock is not held.
+  let status = db.ok(&["interview", "status", &sid]).await?;
+  assert_eq!(status["state"], "InterviewExhausted");
+  assert_eq!(status["last_seq"], json!(exhausted_seq));
+  assert!(
+    status["data"]["question"].is_null(),
+    "an exhausted session must surface no pending prompt"
+  );
+  assert_eq!(
+    status["data"]["question_counts"],
+    json!({"answered": 17, "total": 17})
+  );
+  assert_eq!(
+    status["data"]["repair_question_counts"],
+    json!({"answered": 30, "total": 30})
+  );
+
+  // The failure head is the durable terminal event, not a stale answer.
+  let store = clarity_web::storage::fjall_event_store::FjallEventStore::open(tmp.path())?;
+  let events = store.load_events(&sid)?;
+  let terminal = events
+    .iter()
+    .find(|e| e.event_type == "InterviewExhausted")
+    .context("committed log must carry the terminal InterviewExhausted event")?;
+  assert_eq!(terminal.seq, exhausted_seq);
+  let repair_answers = events
+    .iter()
+    .filter(|e| {
+      e.event_type == "UserAnswerRecorded"
+        && e.payload.get("question_kind").and_then(Value::as_str) == Some("reviewer-repair")
+    })
+    .count();
+  assert_eq!(
+    repair_answers, 30,
+    "the loop must commit exactly 30 repair answers"
+  );
   Ok(())
 }

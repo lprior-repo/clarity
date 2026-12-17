@@ -29,6 +29,9 @@ struct Args {
   /// Validate and save the private draft with CUE. Omit to print without CUE.
   #[arg(long, value_name = "NEW_DIRECTORY")]
   output: Option<PathBuf>,
+  /// Save a draft from the current answers without asking outstanding repair questions.
+  #[arg(long, requires_all = ["resume", "output"], conflicts_with = "revise")]
+  draft_only: bool,
   /// Replace answer N in a new session. Omit N for a menu.
   #[arg(long, requires="resume", num_args=0..=1, default_missing_value="0",value_name="N")]
   revise: Option<usize>,
@@ -53,6 +56,8 @@ enum Failure {
 #[derive(Deserialize)]
 struct State {
   session_id: String,
+  #[serde(rename = "state")]
+  phase: String,
   last_seq: u64,
   data: Interview,
 }
@@ -62,6 +67,7 @@ struct Interview {
   answered_questions: Vec<Question>,
   question: Option<String>,
   question_counts: Counts,
+  repair_question_counts: Option<Counts>,
 }
 
 #[derive(Deserialize)]
@@ -216,10 +222,30 @@ fn run(cli: &Runner, args: &Args) -> Result<(), Failure> {
     "Resume with {}",
     resume_hint(&state.session_id, output.as_deref())?
   );
-  println!("Answers are stored locally in plaintext. Omit secrets. Type /pause to stop.");
-  io::stdout().flush()?;
+  if !args.draft_only {
+    println!("Answers are stored locally in plaintext. Omit secrets. Type /pause to stop.");
+    io::stdout().flush()?;
+    state = ask_pending_questions(cli, state)?;
+  }
+  let id = &state.session_id;
+  cli.show(&["gates", "run", id, "--draft"])?;
+  output.as_deref().map_or_else(
+    || cli.show(&["spec", "compile", id]),
+    |path| draft::save(cli, id, path),
+  )
+}
+
+fn ask_pending_questions(cli: &Runner, mut state: State) -> Result<State, Failure> {
   while let Some(question) = &state.data.question {
-    let counts = &state.data.question_counts;
+    let counts = if state.phase == "RepairQuestioning" {
+      state
+        .data
+        .repair_question_counts
+        .as_ref()
+        .ok_or(Failure::Message("Missing repair question count"))?
+    } else {
+      &state.data.question_counts
+    };
     let current = counts
       .answered
       .checked_add(1)
@@ -236,12 +262,7 @@ fn run(cli: &Runner, args: &Args) -> Result<(), Failure> {
       ],
     )?;
   }
-  let id = &state.session_id;
-  cli.show(&["gates", "run", id, "--draft"])?;
-  output.as_deref().map_or_else(
-    || cli.show(&["spec", "compile", id]),
-    |path| draft::save(cli, id, path),
-  )
+  Ok(state)
 }
 
 fn main() -> ExitCode {

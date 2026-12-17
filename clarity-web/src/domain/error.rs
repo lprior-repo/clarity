@@ -78,11 +78,19 @@ pub enum ClarityError {
     last_error: String,
   },
 
+  /// §21: another command holds a live session lock.
+  #[error("Session lock {session_id} is already held by {holder} until {expires_at}")]
+  SessionLockAlreadyHeld {
+    session_id: String,
+    holder: String,
+    expires_at: String,
+  },
+
   /// §21: a non-owner presented an `owner_token` that does not match the stored
   /// session lock record. The token is the sole owner authority (§21); `pid`
   /// and `hostname` are diagnostic hints and never grant release/refresh
   /// rights. Maps to exit 6 (§6A.2 lock/concurrency failure family).
-  #[error("Session lock {session_id} is owned by another writer (attempted owner token {attempted_owner_token})")]
+  #[error("Session lock {session_id} is owned by another writer")]
   SessionLockOwnerMismatch {
     session_id: String,
     attempted_owner_token: String,
@@ -91,12 +99,30 @@ pub enum ClarityError {
   /// §8A.3/§21: the session lock expired during a command before it could
   /// commit. The command fails closed with no mutation events; the caller must
   /// re-acquire the lock and retry. Maps to exit 6 (§6A.2 lock/concurrency).
-  #[error("Session lock for {session_id} expired during the command (owner {owner_token}, expired at {expired_at})")]
+  #[error("Session lock for {session_id} expired during the command at {expired_at}")]
   SessionLockExpiredDuringCommand {
     session_id: String,
     owner_token: String,
     expired_at: String,
   },
+
+  #[error("Session lock refresh failed for {session_id}: {reason}")]
+  SessionLockRefreshFailed {
+    session_id: String,
+    owner_token: String,
+    reason: String,
+  },
+
+  #[error(
+    "Clock moved backwards during lock validation: {observed_at} before {previous_observed_at}"
+  )]
+  ClockMovedBackwards {
+    previous_observed_at: String,
+    observed_at: String,
+  },
+
+  #[error("Another process has the Clarity database open at {path}")]
+  DatabaseAlreadyOpen { path: String, pid_hint: Option<u32> },
 
   /// §22A.6: a filesystem path failed the safe-path contract (non-canonical
   /// root containment, `..` traversal escape, symlink escape, special-file

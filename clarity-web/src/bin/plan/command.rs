@@ -105,12 +105,7 @@ impl Runner {
       }
       _ => {}
     }
-    let code = output
-      .status
-      .code()
-      .and_then(|n| u8::try_from(n).ok())
-      .map_or(1, |n| n);
-    Err(Failure::Child(code))
+    Err(child_failure(&output))
   }
 
   pub fn show(&self, args: &[&str]) -> Result<(), Failure> {
@@ -120,7 +115,16 @@ impl Runner {
     if output.status.success() {
       Ok(())
     } else {
-      Err(Failure::Child(1))
+      Err(child_failure(&output))
     }
   }
+}
+
+fn child_failure(output: &Output) -> Failure {
+  let code = output
+    .status
+    .code()
+    .and_then(|n| u8::try_from(n).ok())
+    .unwrap_or(1);
+  Failure::Child(code)
 }

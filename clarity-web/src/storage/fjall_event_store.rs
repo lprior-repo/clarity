@@ -18,7 +18,7 @@ use std::{
   sync::{LazyLock, Mutex},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -41,6 +41,7 @@ const MAX_DERIVED_INDEX_VALUE_BYTES: usize = 64 * 1024;
 
 /// §18A.1 stored-value schema version stamped on session lock records.
 const LOCK_SCHEMA_VERSION: &str = "1.0.0";
+const DEFAULT_LOCK_TTL: TimeDelta = TimeDelta::minutes(15);
 
 /// §18A.1 stored-value schema version stamped on derived-index records.
 const DERIVED_INDEX_SCHEMA_VERSION: &str = "1.0.0";
@@ -170,16 +171,17 @@ pub enum FjallStoreError {
   #[error("storage corruption at sequence {seq}: {reason}")]
   StorageCorruptionDetected { seq: u64, reason: String },
 
-  #[error("session lock held by pid {owner_pid} (token hash {owner_token_hash})")]
-  SessionLockConflict {
-    owner_pid: u32,
-    owner_token_hash: String,
+  #[error("session lock {session_id} is already held by {holder} until {expires_at}")]
+  SessionLockAlreadyHeld {
+    session_id: String,
+    holder: String,
+    expires_at: String,
   },
 
   /// §21: a non-owner presented an `owner_token` that does not match the stored
   /// lock record. The token is the sole owner authority; `owner_pid` and
   /// `hostname` are diagnostic and never grant release/refresh rights.
-  #[error("session lock {session_id} is owned by another writer (attempted owner token {attempted_owner_token})")]
+  #[error("session lock {session_id} is owned by another writer")]
   SessionLockOwnerMismatch {
     session_id: String,
     attempted_owner_token: String,
@@ -187,7 +189,7 @@ pub enum FjallStoreError {
 
   /// §8A.3: the lock expired during a command before commit. The command fails
   /// with this error and appends no mutation events; the caller must re-acquire.
-  #[error("session lock for {session_id} expired during the command (owner {owner_token}, expired at {expired_at})")]
+  #[error("session lock for {session_id} expired during the command at {expired_at}")]
   SessionLockExpiredDuringCommand {
     session_id: String,
     owner_token: String,
@@ -196,23 +198,18 @@ pub enum FjallStoreError {
 
   /// §21: the lock refresh could not be applied (no lock held, or the record
   /// moved out from under the mutation).
-  #[error("session lock refresh failed for {session_id} (owner {owner_token}): {reason}")]
+  #[error("session lock refresh failed for {session_id}: {reason}")]
   SessionLockRefreshFailed {
     session_id: String,
     owner_token: String,
     reason: String,
   },
 
-  /// §21: compare-and-set conflict — the stored lock record changed between the
-  /// read and the commit (epoch mismatch), so the mutation is rejected instead
-  /// of silently overwriting the concurrent writer's update.
-  #[error(
-    "session lock {session_id} CAS conflict: expected epoch {expected_epoch}, found {actual_epoch}"
-  )]
-  SessionLockCasConflict {
-    session_id: String,
-    expected_epoch: u64,
-    actual_epoch: u64,
+  /// §21: the observed wall clock moved backwards between mutation planning and commit.
+  #[error("clock moved backwards between lock validation and commit: observed {observed_at} before {previous_observed_at}")]
+  ClockMovedBackwards {
+    previous_observed_at: String,
+    observed_at: String,
   },
 
   /// §18A.1: a stored envelope payload violates `schemas/events.cue`.
@@ -236,31 +233,68 @@ impl From<fjall::Error> for FjallStoreError {
   }
 }
 
+impl FjallStoreError {
+  /// §21/§24: retain the typed lock failure at command and provider boundaries.
+  #[must_use]
+  pub fn domain_lock_error(&self) -> Option<crate::domain::error::ClarityError> {
+    use crate::domain::error::ClarityError;
+
+    Some(match self {
+      Self::SessionLockAlreadyHeld {
+        session_id,
+        holder,
+        expires_at,
+      } => ClarityError::SessionLockAlreadyHeld {
+        session_id: session_id.clone(),
+        holder: holder.clone(),
+        expires_at: expires_at.clone(),
+      },
+      Self::SessionLockOwnerMismatch {
+        session_id,
+        attempted_owner_token,
+      } => ClarityError::SessionLockOwnerMismatch {
+        session_id: session_id.clone(),
+        attempted_owner_token: attempted_owner_token.clone(),
+      },
+      Self::SessionLockExpiredDuringCommand {
+        session_id,
+        owner_token,
+        expired_at,
+      } => ClarityError::SessionLockExpiredDuringCommand {
+        session_id: session_id.clone(),
+        owner_token: owner_token.clone(),
+        expired_at: expired_at.clone(),
+      },
+      Self::SessionLockRefreshFailed {
+        session_id,
+        owner_token,
+        reason,
+      } => ClarityError::SessionLockRefreshFailed {
+        session_id: session_id.clone(),
+        owner_token: owner_token.clone(),
+        reason: reason.clone(),
+      },
+      Self::ClockMovedBackwards {
+        previous_observed_at,
+        observed_at,
+      } => ClarityError::ClockMovedBackwards {
+        previous_observed_at: previous_observed_at.clone(),
+        observed_at: observed_at.clone(),
+      },
+      Self::DatabaseAlreadyOpen { path, pid_hint } => ClarityError::DatabaseAlreadyOpen {
+        path: path.clone(),
+        pid_hint: *pid_hint,
+      },
+      _ => return None,
+    })
+  }
+}
+
 impl From<FjallStoreError> for crate::domain::error::ClarityError {
-  /// §21/§6A.2: map the lock-concurrency storage errors onto the domain error
-  /// taxonomy so the CLI exit envelope and the event log agree on one identity.
-  /// Lock/concurrency failures map to exit 6; corruption and other storage
-  /// failures map to exit 7 (`StorageCorruptionDetected` / internal).
   fn from(error: FjallStoreError) -> Self {
-    match error {
-      FjallStoreError::SessionLockOwnerMismatch {
-        session_id,
-        attempted_owner_token,
-      } => Self::SessionLockOwnerMismatch {
-        session_id,
-        attempted_owner_token,
-      },
-      FjallStoreError::SessionLockExpiredDuringCommand {
-        session_id,
-        owner_token,
-        expired_at,
-      } => Self::SessionLockExpiredDuringCommand {
-        session_id,
-        owner_token,
-        expired_at,
-      },
-      other => Self::Internal(other.to_string()),
-    }
+    error
+      .domain_lock_error()
+      .unwrap_or_else(|| Self::Internal(error.to_string()))
   }
 }
 
@@ -284,24 +318,22 @@ pub struct EventEnvelope {
 /// §21 (`MASTER_DOC.md`): `owner_token` is the SOLE owner authority — a
 /// non-owner release/refresh fails with `SessionLockOwnerMismatch` regardless
 /// of `owner_pid` or `hostname`, which are diagnostic hints only. `epoch` is
-/// the compare-and-set version: every mutation increments it, and a commit
-/// whose stored record no longer carries the epoch the mutation was built on
-/// fails with `SessionLockCasConflict` instead of silently losing an update.
+/// the compare-and-set version: each acquire or refresh increments it. A
+/// stale snapshot cannot overwrite or release a more recent lock.
 ///
 /// `session_id`, `owner_token`, `epoch` and `refreshed_at` are `serde(default)`
 /// so lock records written before §21 (which carried only the hash/pid/hostname
-/// and timestamps) still decode; a record decoded without them simply has an
-/// empty token and epoch 0 until the next mutation rewrites it.
+/// and timestamps) still decode; legacy records have the nil token and epoch
+/// 0 until they expire and can be replaced by a fresh owner.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionLock {
   /// §21: the session this lock guards (diagnostic; the keyspace key is the
   /// authoritative binding).
   #[serde(default)]
   pub session_id: String,
-  /// §21: the owner authority token (UUID, string form). Only a caller
-  /// presenting this exact token may refresh or release the lock.
-  #[serde(default)]
-  pub owner_token: String,
+  /// §21: only this token may authorize refresh or release.
+  #[serde(default, deserialize_with = "decode_owner_token")]
+  pub owner_token: Uuid,
   /// §21 compare-and-set epoch: incremented by every lock mutation so a commit
   /// built on a stale read is rejected instead of overwriting a concurrent one.
   #[serde(default)]
@@ -370,6 +402,12 @@ pub struct FjallEventStore {
 /// instead of being treated as expired or absent. Lock records carry no event
 /// sequence, so `seq` is 0.
 fn decode_lock(value: &[u8]) -> Result<SessionLock, FjallStoreError> {
+  if value.len() > MAX_LOCK_VALUE_BYTES {
+    return Err(FjallStoreError::StorageCorruptionDetected {
+      seq: 0,
+      reason: "stored lock exceeds the locks keyspace value cap".to_string(),
+    });
+  }
   let lock: SessionLock =
     serde_json::from_slice(value).map_err(|error| FjallStoreError::StorageCorruptionDetected {
       seq: 0,
@@ -386,76 +424,105 @@ fn decode_lock(value: &[u8]) -> Result<SessionLock, FjallStoreError> {
   Ok(lock)
 }
 
-/// §21: whether the stored lock has expired at `now`. Callers must have decoded
-/// the record first ([`decode_lock`] guarantees `expires_at` parses), so the
-/// re-parse here always succeeds; an unparseable value would be corruption
-/// caught at decode time, never silently treated as expired.
-fn lock_expired(lock: &SessionLock, now: chrono::DateTime<Utc>) -> bool {
-  chrono::DateTime::parse_from_rfc3339(&lock.expires_at)
-    .is_ok_and(|instant| instant.timestamp() < now.timestamp())
+fn decode_owner_token<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+  let encoded = String::deserialize(deserializer)?;
+  if encoded.is_empty() {
+    return Ok(Uuid::nil());
+  }
+  Uuid::parse_str(&encoded).map_err(serde::de::Error::custom)
 }
 
-/// §21: compute the new lock record for an acquire, given the stored record (if
-/// any) and `now`. A live lock held by another owner token is rejected with
-/// [`FjallStoreError::SessionLockConflict`]; an expired or absent lock is
-/// stolen/created with a fresh `owner_token` and a bumped CAS `epoch`. Shared
-/// by [`FjallEventStore::acquire_session_lock`] and the atomic decision batch so
-/// both enforce identical authority.
+impl SessionLock {
+  /// A decoded lock expires at its recorded deadline, including subsecond precision.
+  #[must_use]
+  pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+    DateTime::parse_from_rfc3339(&self.expires_at).is_ok_and(|instant| instant <= now)
+  }
+
+  fn payload(&self) -> serde_json::Value {
+    serde_json::json!({
+      "kind": "lock",
+      "owner_token_hash": self.owner_token_hash,
+      "acquired_at": self.acquired_at,
+      "expires_at": self.expires_at,
+      "hostname_hash": canonical_sha256(self.hostname.as_bytes()),
+      "pid_hint": self.owner_pid,
+      "compare_and_set_result": "accepted",
+    })
+  }
+}
+
+fn ensure_lock_clock(
+  previous: DateTime<Utc>,
+  observed: DateTime<Utc>,
+) -> Result<(), FjallStoreError> {
+  if observed < previous {
+    return Err(FjallStoreError::ClockMovedBackwards {
+      previous_observed_at: previous.to_rfc3339(),
+      observed_at: observed.to_rfc3339(),
+    });
+  }
+  Ok(())
+}
+
+fn ensure_acquirable(
+  session_id: &str,
+  stored: Option<&SessionLock>,
+  now: DateTime<Utc>,
+) -> Result<(), FjallStoreError> {
+  if let Some(lock) = stored.filter(|lock| !lock.is_expired_at(now)) {
+    return Err(FjallStoreError::SessionLockAlreadyHeld {
+      session_id: session_id.to_string(),
+      holder: format!("pid {} on {}", lock.owner_pid, lock.hostname),
+      expires_at: lock.expires_at.clone(),
+    });
+  }
+  Ok(())
+}
+
+fn next_lock_epoch(epoch: u64) -> Result<u64, FjallStoreError> {
+  epoch
+    .checked_add(1)
+    .ok_or_else(|| FjallStoreError::StorageCorruptionDetected {
+      seq: 0,
+      reason: "session lock epoch overflow".to_string(),
+    })
+}
+
+fn lock_deadline(now: DateTime<Utc>, ttl: TimeDelta) -> Result<String, FjallStoreError> {
+  now
+    .checked_add_signed(ttl)
+    .map(|expires_at| expires_at.to_rfc3339())
+    .ok_or_else(|| FjallStoreError::StorageCorruptionDetected {
+      seq: 0,
+      reason: "session lock expiry exceeds clock range".to_string(),
+    })
+}
+
+/// §21: stage a new owner and CAS epoch for an absent or expired lock.
 fn compute_acquire(
   session_id: &str,
   owner_pid: u32,
   stored: Option<&SessionLock>,
-  now: chrono::DateTime<Utc>,
-  ttl: chrono::Duration,
+  now: DateTime<Utc>,
+  ttl: TimeDelta,
 ) -> Result<SessionLock, FjallStoreError> {
-  let mut lock = match stored {
-    Some(existing) => {
-      if !lock_expired(existing, now) {
-        // §21: authority is `owner_token`; any live lock held by another token
-        // rejects the acquire regardless of pid or hostname.
-        return Err(FjallStoreError::SessionLockConflict {
-          owner_pid: existing.owner_pid,
-          owner_token_hash: existing.owner_token_hash.clone(),
-        });
-      }
-      // §21 stale-lock steal: the old lock is expired; the CAS epoch bump below
-      // is re-checked against the stored record at commit time.
-      existing.clone()
-    }
-    None => SessionLock {
-      session_id: String::new(),
-      owner_token: String::new(),
-      epoch: 0,
-      owner_token_hash: String::new(),
-      owner_pid,
-      hostname: String::new(),
-      acquired_at: String::new(),
-      refreshed_at: None,
-      expires_at: String::new(),
-      schema_version: LOCK_SCHEMA_VERSION.to_string(),
-    },
-  };
-  let token = Uuid::new_v4();
-  lock.session_id = session_id.to_string();
-  lock.owner_token = token.to_string();
-  // §21 CAS epoch: every mutation of the lock record bumps the version so a
-  // commit built on a stale read is rejected instead of overwriting.
-  lock.epoch = lock.epoch.saturating_add(1);
-  lock.owner_token_hash = canonical_sha256(token.as_bytes());
-  lock.owner_pid = owner_pid;
-  // §18A.1: hostname is diagnostic only and must never inflate the lock record
-  // past the 16 KiB keyspace cap; truncate a pathologically long HOSTNAME.
-  let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
-  lock.hostname = if hostname.len() > MAX_LOCK_HOSTNAME_BYTES {
-    hostname.chars().take(MAX_LOCK_HOSTNAME_BYTES).collect()
-  } else {
-    hostname
-  };
-  lock.acquired_at = now.to_rfc3339();
-  lock.refreshed_at = None;
-  lock.expires_at = (now + ttl).to_rfc3339();
-  lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
-  Ok(lock)
+  ensure_acquirable(session_id, stored, now)?;
+  let owner_token = Uuid::new_v4();
+  let mut hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+  hostname.truncate(hostname.floor_char_boundary(MAX_LOCK_HOSTNAME_BYTES));
+  Ok(SessionLock {
+    session_id: session_id.into(),
+    epoch: next_lock_epoch(stored.map_or(0, |lock| lock.epoch))?,
+    owner_token,
+    owner_token_hash: canonical_sha256(owner_token.as_bytes()),
+    owner_pid,
+    hostname,
+    acquired_at: now.to_rfc3339(),
+    refreshed_at: None,
+    expires_at: lock_deadline(now, ttl)?,
+    schema_version: LOCK_SCHEMA_VERSION.into(),
+  })
 }
 
 /// §21 release-on-error guard.
@@ -464,35 +531,62 @@ fn compute_acquire(
 /// every return path, including `?` error propagation and panics. A command
 /// that fails mid-flight must not leave the lock held (§8A.2 abort row commits
 /// `SessionLockReleased`; this is the error-path equivalent). Release errors
-/// are ignored: the guard is best-effort cleanup.
+/// are best-effort because `Drop` cannot return them.
 pub struct SessionLockGuard<'a> {
   store: &'a FjallEventStore,
-  session_id: String,
-  lock: Option<SessionLock>,
+  lock: SessionLock,
 }
 
-impl<'a> SessionLockGuard<'a> {
-  /// Build a guard that releases `lock` (owned by `session_id`) on drop.
-  pub fn new(store: &'a FjallEventStore, lock: SessionLock) -> Self {
-    Self {
-      store,
-      session_id: lock.session_id.clone(),
-      lock: Some(lock),
+impl SessionLockGuard<'_> {
+  fn validate_events(&self, events: &[EventEnvelope]) -> Result<(), FjallStoreError> {
+    if events
+      .iter()
+      .any(|event| event.session_id != self.lock.session_id)
+    {
+      return Err(FjallStoreError::InvalidBatch);
     }
+    Ok(())
   }
 
-  /// Take the lock out of the guard, disabling the drop-time release (used when
-  /// the caller commits the release itself in the same batch as events).
-  pub const fn disable(&mut self) -> Option<SessionLock> {
-    self.lock.take()
+  /// Append decision events and derived-index entries in ONE Fjall batch while
+  /// refreshing the lock this guard holds (§21). The CAS expects the guard's
+  /// current epoch; on success the guard adopts the refreshed record.
+  ///
+  /// # Errors
+  ///
+  /// Rejects stale, expired, or foreign locks and failed event batches.
+  pub fn append_refreshing(
+    &mut self,
+    events: &[EventEnvelope],
+    derived: &[DerivedIndexEntry],
+  ) -> Result<(), FjallStoreError> {
+    self.validate_events(events)?;
+    let mutation = LockMutation::Refresh {
+      owner_token: self.lock.owner_token,
+      expected_epoch: self.lock.epoch,
+      ttl: DEFAULT_LOCK_TTL,
+    };
+    self.lock = self
+      .store
+      .append_lock_decision_batch_sync_all(&mutation, events, derived)?;
+    Ok(())
   }
 }
 
 impl Drop for SessionLockGuard<'_> {
   fn drop(&mut self) {
-    if let Some(lock) = self.lock.take() {
-      let _ = self.store.release_session_lock(&self.session_id, &lock);
+    if let Err(error) = self.store.release_session_lock(&self.lock) {
+      tracing::debug!(session_id = %self.lock.session_id, %error, "session lock cleanup did not run");
     }
+  }
+}
+
+/// §21: a committed acquire or refresh always returns its record; a missing one
+/// is corruption to fail closed on, never a panic.
+fn lock_record_missing() -> FjallStoreError {
+  FjallStoreError::StorageCorruptionDetected {
+    seq: 0,
+    reason: "session lock record missing after a committed lock mutation".to_string(),
   }
 }
 
@@ -504,27 +598,196 @@ impl Drop for SessionLockGuard<'_> {
 /// validated against the stored lock record and CAS-guarded: the commit is
 /// rejected when the stored record moved between the read and the commit, so
 /// a concurrent writer's update is never silently lost.
-#[derive(Debug, Clone)]
-pub enum LockMutation {
-  /// Acquire a fresh lock, or steal an expired one. The stored record is read
-  /// by the batch itself; a live lock held by another token is rejected with
-  /// [`FjallStoreError::SessionLockConflict`].
+#[derive(Clone, Copy)]
+enum LockMutation {
   Acquire {
     owner_pid: u32,
-    ttl: chrono::Duration,
+    ttl: TimeDelta,
   },
-  /// Extend the expiry of the lock held by `owner_token`. Owner-token
-  /// authority; the stored record must still carry `expected_epoch` (CAS
-  /// lost-update prevention) and must not be expired
-  /// ([`FjallStoreError::SessionLockExpiredDuringCommand`]).
+  /// Abort acquires authority for the decision but releases it in that batch.
+  AcquireAndRelease,
   Refresh {
     owner_token: Uuid,
     expected_epoch: u64,
-    ttl: chrono::Duration,
+    ttl: TimeDelta,
   },
-  /// Remove the lock held by `owner_token` (owner-token authority). Idempotent
-  /// when no lock is held.
-  Release { owner_token: Uuid },
+}
+
+struct SessionLockPlan {
+  mutation: LockMutation,
+  previous: Option<SessionLock>,
+  authority: SessionLock,
+  observed_at: DateTime<Utc>,
+}
+
+impl LockMutation {
+  fn plan(
+    self,
+    session_id: &str,
+    stored: Option<&SessionLock>,
+    now: DateTime<Utc>,
+  ) -> Result<SessionLock, FjallStoreError> {
+    match self {
+      Self::Acquire { owner_pid, ttl } => compute_acquire(session_id, owner_pid, stored, now, ttl),
+      Self::AcquireAndRelease => compute_acquire(
+        session_id,
+        std::process::id(),
+        stored,
+        now,
+        DEFAULT_LOCK_TTL,
+      ),
+      Self::Refresh {
+        owner_token,
+        expected_epoch,
+        ttl,
+      } => {
+        let existing = owned_live_lock(session_id, stored, owner_token, expected_epoch, now)?;
+        Ok(SessionLock {
+          epoch: next_lock_epoch(existing.epoch)?,
+          expires_at: lock_deadline(now, ttl)?,
+          refreshed_at: Some(now.to_rfc3339()),
+          schema_version: LOCK_SCHEMA_VERSION.to_string(),
+          ..existing.clone()
+        })
+      }
+    }
+  }
+}
+
+impl SessionLockPlan {
+  fn audit_event(&self, event: &EventEnvelope) -> Option<EventEnvelope> {
+    let matches_mutation = match self.mutation {
+      LockMutation::Acquire { .. } => event.event_type == "SessionLockAcquired",
+      LockMutation::AcquireAndRelease => event.event_type == "SessionLockReleased",
+      LockMutation::Refresh { .. } => event.event_type == "SessionLockRefreshed",
+    };
+    matches_mutation.then(|| {
+      let mut payload = self.authority.payload();
+      match self.mutation {
+        LockMutation::AcquireAndRelease => {
+          payload["released_at"] = serde_json::json!(self.observed_at.to_rfc3339());
+        }
+        LockMutation::Refresh { .. } => {
+          payload["refreshed_at"] = serde_json::json!(self.authority.refreshed_at);
+        }
+        LockMutation::Acquire { .. } => {}
+      }
+      EventEnvelope {
+        payload,
+        ..event.clone()
+      }
+    })
+  }
+
+  fn stage(
+    &self,
+    locks: &fjall::Keyspace,
+    batch: &mut fjall::OwnedWriteBatch,
+  ) -> Result<(), FjallStoreError> {
+    let key = session_key_prefix(&self.authority.session_id);
+    if matches!(self.mutation, LockMutation::AcquireAndRelease) {
+      batch.remove(locks, key);
+    } else {
+      let value =
+        serde_json::to_vec(&self.authority).map_err(|error| FjallStoreError::Serialization {
+          message: error.to_string(),
+        })?;
+      if value.len() > MAX_LOCK_VALUE_BYTES {
+        return Err(FjallStoreError::LockValueTooLarge {
+          size_bytes: value.len(),
+        });
+      }
+      batch.insert(locks, key, value);
+    }
+    Ok(())
+  }
+
+  fn validate_commit(
+    &self,
+    current: Option<&SessionLock>,
+    now: DateTime<Utc>,
+  ) -> Result<(), FjallStoreError> {
+    ensure_lock_clock(self.observed_at, now)?;
+    let lock = &self.authority;
+    let session_id = &lock.session_id;
+    match self.mutation {
+      LockMutation::Acquire { .. } | LockMutation::AcquireAndRelease => {
+        ensure_acquirable(session_id, current, now)?;
+      }
+      LockMutation::Refresh {
+        owner_token,
+        expected_epoch,
+        ..
+      } => {
+        owned_live_lock(session_id, current, owner_token, expected_epoch, now)?;
+      }
+    }
+    if self.previous.as_ref() != current {
+      return Err(FjallStoreError::SessionLockRefreshFailed {
+        session_id: session_id.clone(),
+        owner_token: lock.owner_token.to_string(),
+        reason: "lock changed during the event batch".to_string(),
+      });
+    }
+    ensure_live_lock(session_id, lock, now)
+  }
+}
+
+fn check_owner(
+  session_id: &str,
+  existing: &SessionLock,
+  owner_token: Uuid,
+  expected_epoch: u64,
+) -> Result<(), FjallStoreError> {
+  if existing.owner_token != owner_token {
+    return Err(FjallStoreError::SessionLockOwnerMismatch {
+      session_id: session_id.to_string(),
+      attempted_owner_token: owner_token.to_string(),
+    });
+  }
+  if existing.epoch != expected_epoch {
+    return Err(FjallStoreError::SessionLockRefreshFailed {
+      session_id: session_id.to_string(),
+      owner_token: owner_token.to_string(),
+      reason: format!(
+        "stale lock epoch: expected {expected_epoch}, found {}",
+        existing.epoch
+      ),
+    });
+  }
+  Ok(())
+}
+
+fn ensure_live_lock(
+  session_id: &str,
+  lock: &SessionLock,
+  now: DateTime<Utc>,
+) -> Result<(), FjallStoreError> {
+  if lock.is_expired_at(now) {
+    return Err(FjallStoreError::SessionLockExpiredDuringCommand {
+      session_id: session_id.to_string(),
+      owner_token: lock.owner_token.to_string(),
+      expired_at: lock.expires_at.clone(),
+    });
+  }
+  Ok(())
+}
+
+fn owned_live_lock<'a>(
+  session_id: &str,
+  stored: Option<&'a SessionLock>,
+  owner_token: Uuid,
+  expected_epoch: u64,
+  now: DateTime<Utc>,
+) -> Result<&'a SessionLock, FjallStoreError> {
+  let existing = stored.ok_or_else(|| FjallStoreError::SessionLockRefreshFailed {
+    session_id: session_id.to_string(),
+    owner_token: owner_token.to_string(),
+    reason: "no lock is held".to_string(),
+  })?;
+  check_owner(session_id, existing, owner_token, expected_epoch)?;
+  ensure_live_lock(session_id, existing, now)?;
+  Ok(existing)
 }
 
 impl FjallEventStore {
@@ -579,63 +842,61 @@ impl FjallEventStore {
   /// Rejects empty, oversized, mixed-session, non-contiguous or stale batches.
   /// A persistence error requires reopening and checking the committed head.
   pub fn append_batch_sync_all(&self, events: &[EventEnvelope]) -> Result<(), FjallStoreError> {
-    self.append_with_sync(events, &[], None, |db| {
-      db.persist(fjall::PersistMode::SyncAll)
-    })
+    self
+      .append_with_sync(events, &[], None, Utc::now, |db| {
+        db.persist(fjall::PersistMode::SyncAll)
+      })
+      .map(|_| ())
   }
 
-  /// Commit a lock mutation (acquire / refresh / release) together with its
-  /// decision events and derived-index updates in ONE Fjall batch (§21):
-  /// "Mutating commands must acquire or refresh the domain lock in the same
-  /// Fjall write batch that appends events". The lock record is validated
-  /// against the stored record BEFORE the event head is read and the CAS is
-  /// re-checked immediately before commit, so lock events, derived state and
-  /// the lock record commit atomically and a concurrent update is rejected
-  /// instead of silently lost.
-  ///
-  /// # Errors
-  ///
-  /// Propagates every [`FjallEventStore::append_decision_batch_sync_all`]
-  /// rejection, plus the §21 lock authority errors
-  /// ([`FjallStoreError::SessionLockConflict`],
-  /// [`FjallStoreError::SessionLockOwnerMismatch`],
-  /// [`FjallStoreError::SessionLockCasConflict`],
-  /// [`FjallStoreError::SessionLockExpiredDuringCommand`],
-  /// [`FjallStoreError::SessionLockRefreshFailed`]) and a corrupt lock record
-  /// ([`FjallStoreError::StorageCorruptionDetected`]).
-  pub fn append_lock_decision_batch_sync_all(
+  fn append_lock_decision_batch_sync_all(
     &self,
-    lock_plan: &LockMutation,
+    mutation: &LockMutation,
     events: &[EventEnvelope],
     derived: &[DerivedIndexEntry],
-  ) -> Result<(), FjallStoreError> {
-    self.append_with_sync(events, derived, Some(lock_plan), |db| {
-      db.persist(fjall::PersistMode::SyncAll)
-    })
+  ) -> Result<SessionLock, FjallStoreError> {
+    self
+      .append_with_sync(events, derived, Some(mutation), Utc::now, |db| {
+        db.persist(fjall::PersistMode::SyncAll)
+      })?
+      .ok_or_else(lock_record_missing)
   }
 
-  /// Commit decision events plus their derived-index updates in ONE Fjall
-  /// batch (`MASTER_DOC` §18A.2, §8A.0 field 6). Events are sealed and appended
-  /// exactly as [`FjallEventStore::append_batch_sync_all`]; every
-  /// [`DerivedIndexEntry`] is applied to the `derived_index` keyspace inside
-  /// the same batch and persisted with `SyncAll`. Derived entries are keyed
-  /// by session, the batch's terminal sequence number, index and key, and
-  /// their stored values carry the §18A.1 record fields (`schema_version`,
-  /// `updated_at`, `source_seq`, `payload_hash`).
+  /// Acquire the session lock and commit `events` plus their derived-index
+  /// entries in ONE Fjall batch (§21), returning a guard that releases the lock
+  /// on drop. The owner is this process and the TTL is 15 minutes.
   ///
   /// # Errors
   ///
-  /// Propagates every [`FjallEventStore::append_batch_sync_all`] rejection,
-  /// plus a `derived_index` value-size violation. Requires at least one
-  /// event: the batch's terminal sequence seeds every derived record.
-  pub fn append_decision_batch_sync_all(
+  /// [`FjallStoreError::SessionLockAlreadyHeld`] when a live lock is held by
+  /// another owner, or any rejection of the lock-plus-events commit.
+  pub fn append_acquiring_lock_sync_all(
+    &self,
+    events: &[EventEnvelope],
+    derived: &[DerivedIndexEntry],
+  ) -> Result<SessionLockGuard<'_>, FjallStoreError> {
+    let mutation = LockMutation::Acquire {
+      owner_pid: std::process::id(),
+      ttl: DEFAULT_LOCK_TTL,
+    };
+    let lock = self.append_lock_decision_batch_sync_all(&mutation, events, derived)?;
+    Ok(SessionLockGuard { store: self, lock })
+  }
+
+  /// Commit an abort decision under fresh lock authority without leaving a
+  /// lock held. The release event and removal of any expired lock are atomic.
+  ///
+  /// # Errors
+  ///
+  /// Rejects a live lock held by another command and failed event batches.
+  pub fn append_abort_sync_all(
     &self,
     events: &[EventEnvelope],
     derived: &[DerivedIndexEntry],
   ) -> Result<(), FjallStoreError> {
-    self.append_with_sync(events, derived, None, |db| {
-      db.persist(fjall::PersistMode::SyncAll)
-    })
+    self
+      .append_lock_decision_batch_sync_all(&LockMutation::AcquireAndRelease, events, derived)
+      .map(|_| ())
   }
 
   /// Overwrite the raw stored bytes for one event, bypassing `seal_event`.
@@ -668,14 +929,16 @@ impl FjallEventStore {
       .map_err(FjallStoreError::from)
   }
 
-  #[allow(clippy::too_many_lines)]
+  // Keep commit-boundary time and persistence injectable for fault tests.
+  #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
   fn append_with_sync(
     &self,
     events: &[EventEnvelope],
     derived: &[DerivedIndexEntry],
-    lock_plan: Option<&LockMutation>,
+    mutation: Option<&LockMutation>,
+    clock: impl Fn() -> DateTime<Utc>,
     sync: impl FnOnce(&fjall::Database) -> Result<(), fjall::Error>,
-  ) -> Result<(), FjallStoreError> {
+  ) -> Result<Option<SessionLock>, FjallStoreError> {
     let event = events
       .first()
       .filter(|_| events.len() <= 128)
@@ -702,20 +965,17 @@ impl FjallEventStore {
     // mutation is checked against the stored lock record here; the CAS is
     // re-checked again immediately before commit so a concurrent update is
     // rejected instead of silently lost.
-    let lock_plan = match lock_plan {
-      Some(mutation) => {
-        let session_id = event.session_id.clone();
-        let now = Utc::now();
-        let stored = self
-          .locks
-          .get(session_key_prefix(&session_id))
-          .map_err(FjallStoreError::from)?
-          .map(|value| decode_lock(value.as_ref()))
-          .transpose()?;
-        let new_lock = Self::apply_lock_mutation(&session_id, mutation, stored.as_ref(), now)?;
-        Some((session_id, mutation, new_lock))
-      }
-      None => None,
+    let lock_plan = if let Some(mutation) = mutation {
+      Some(self.plan_lock(&event.session_id, *mutation, clock())?)
+    } else {
+      // Direct fixture/import appends carry no owner authority and must not
+      // write through a live lock acquired by another caller on this handle.
+      ensure_acquirable(
+        &event.session_id,
+        self.load_lock_record(&event.session_id)?.as_ref(),
+        clock(),
+      )?;
+      None
     };
     // Read the head event once: it seeds both the sequence check and the hash
     // chain (the first appended event links to the existing head's hash).
@@ -752,6 +1012,10 @@ impl FjallEventStore {
     let mut prev_hash = head_hash;
     let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for item in events {
+      // Bind reducer-emitted lock audit events to the actual authority rather
+      // than persisting speculative owner information from the caller.
+      let lock_event = lock_plan.as_ref().and_then(|plan| plan.audit_event(item));
+      let item = lock_event.as_ref().unwrap_or(item);
       // §18A.1/§17A.5: payloads are validated against `schemas/events.cue`
       // (closed event union + kind constraints) before anything is committed.
       validate_event_payload(&item.event_type, &item.payload).map_err(|reason| {
@@ -826,64 +1090,10 @@ impl FjallEventStore {
     // §21: commit the lock record in the SAME batch as the events and derived
     // state. The CAS is re-checked against the stored record immediately before
     // commit so a concurrent update is rejected instead of silently lost.
-    if let Some((session_id, mutation, new_lock)) = &lock_plan {
-      let stored = self
-        .locks
-        .get(session_key_prefix(session_id))
-        .map_err(FjallStoreError::from)?
-        .map(|value| decode_lock(value.as_ref()))
-        .transpose()?;
-      match mutation {
-        LockMutation::Refresh {
-          owner_token,
-          expected_epoch,
-          ..
-        } => match &stored {
-          Some(s) if s.owner_token == owner_token.to_string() && s.epoch == *expected_epoch => {}
-          Some(s) => {
-            return Err(FjallStoreError::SessionLockCasConflict {
-              session_id: session_id.clone(),
-              expected_epoch: *expected_epoch,
-              actual_epoch: s.epoch,
-            });
-          }
-          None => {
-            return Err(FjallStoreError::SessionLockRefreshFailed {
-              session_id: session_id.clone(),
-              owner_token: owner_token.to_string(),
-              reason: "no lock is held".to_string(),
-            });
-          }
-        },
-        LockMutation::Release { owner_token } => {
-          if let Some(s) = &stored {
-            if s.owner_token != owner_token.to_string() {
-              return Err(FjallStoreError::SessionLockOwnerMismatch {
-                session_id: session_id.clone(),
-                attempted_owner_token: owner_token.to_string(),
-              });
-            }
-          }
-        }
-        LockMutation::Acquire { .. } => {}
-      }
-      match new_lock {
-        Some(lock) => {
-          let value = serde_json::to_vec(lock).map_err(|error| FjallStoreError::Serialization {
-            message: error.to_string(),
-          })?;
-          // §18A.1 locks keyspace cap: reject an oversized lock record.
-          if value.len() > MAX_LOCK_VALUE_BYTES {
-            return Err(FjallStoreError::LockValueTooLarge {
-              size_bytes: value.len(),
-            });
-          }
-          batch.insert(&self.locks, session_key_prefix(session_id), value);
-        }
-        None => {
-          batch.remove(&self.locks, session_key_prefix(session_id));
-        }
-      }
+    if let Some(plan) = &lock_plan {
+      plan.stage(&self.locks, &mut batch)?;
+      let current = self.load_lock_record(&event.session_id)?;
+      plan.validate_commit(current.as_ref(), clock())?;
     }
     let attempted = source_seq;
     if let Err(error) = batch.commit().and_then(|()| sync(&self.db)) {
@@ -896,54 +1106,7 @@ impl FjallEventStore {
         message: error.to_string(),
       });
     }
-    Ok(())
-  }
-
-  /// Acquire the single-writer session lock with a 15 minute TTL (§21).
-  ///
-  /// §21 authority: `owner_token` (a fresh UUID) is the sole owner authority;
-  /// `owner_pid` and `hostname` are diagnostic only. A live lock held under a
-  /// different token rejects the acquire with [`FjallStoreError::SessionLockConflict`];
-  /// an expired lock is stolen with a compare-and-set epoch bump.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`FjallStoreError::SessionLockConflict`] when a live lock held by
-  /// another owner token exists, [`FjallStoreError::StorageCorruptionDetected`]
-  /// when the stored record is corrupt (including a corrupt `expires_at`), or a
-  /// storage error when the lock cannot be read or written.
-  pub fn acquire_session_lock(
-    &self,
-    session_id: &str,
-    owner_pid: u32,
-  ) -> Result<SessionLock, FjallStoreError> {
-    // MASTER_DOC §18: the `locks` keyspace is keyed by `[session_id_hash_16]`,
-    // matching the events keyspace prefix layout.
-    let key = session_key_prefix(session_id);
-    let writable = self
-      .writer
-      .lock()
-      .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    let now = Utc::now();
-    // §18A.1/§21: decode through `decode_lock` so a corrupt record (bad JSON or
-    // a corrupt `expires_at`) fails the mutating command closed with
-    // StorageCorruptionDetected instead of being treated as expired or absent.
-    let stored = self
-      .locks
-      .get(&key)
-      .map_err(FjallStoreError::from)?
-      .map(|value| decode_lock(value.as_ref()))
-      .transpose()?;
-    let lock = compute_acquire(
-      session_id,
-      owner_pid,
-      stored.as_ref(),
-      now,
-      chrono::Duration::minutes(15),
-    )?;
-    self.commit_lock_record(&key, &lock)?;
-    drop(writable);
-    Ok(lock)
+    Ok(lock_plan.map(|plan| plan.authority))
   }
 
   /// Read and decode the stored lock record for one session (§21).
@@ -957,154 +1120,35 @@ impl FjallEventStore {
     &self,
     session_id: &str,
   ) -> Result<Option<SessionLock>, FjallStoreError> {
-    let key = session_key_prefix(session_id);
     let _writable = self
       .writer
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
+    self.load_lock_record(session_id)
+  }
+
+  fn load_lock_record(&self, session_id: &str) -> Result<Option<SessionLock>, FjallStoreError> {
     self
       .locks
-      .get(&key)
-      .map_err(FjallStoreError::from)?
+      .get(session_key_prefix(session_id))?
       .map(|value| decode_lock(value.as_ref()))
       .transpose()
   }
 
-  /// Refresh the session lock held by the caller's snapshot (§21).
-  ///
-  /// §21 owner authority: the stored record must still carry `expected`'s exact
-  /// `owner_token`; a mismatch fails with
-  /// [`FjallStoreError::SessionLockOwnerMismatch`]. The compare-and-set epoch
-  /// must still match (`SessionLockCasConflict`), and the lock must not have
-  /// expired during the command (`SessionLockExpiredDuringCommand`, §8A.3). On
-  /// success the epoch is bumped and the expiry extended by `ttl`.
-  ///
-  /// # Errors
-  ///
-  /// [`FjallStoreError::SessionLockRefreshFailed`] when no lock is held,
-  /// `SessionLockOwnerMismatch` on a token mismatch, `SessionLockCasConflict`
-  /// on an epoch mismatch, `SessionLockExpiredDuringCommand` when the lock
-  /// expired, or a storage error on read/write failure.
-  pub fn refresh_session_lock(
+  fn plan_lock(
     &self,
     session_id: &str,
-    expected: &SessionLock,
-    ttl: chrono::Duration,
-  ) -> Result<SessionLock, FjallStoreError> {
-    let key = session_key_prefix(session_id);
-    let writable = self
-      .writer
-      .lock()
-      .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    let now = Utc::now();
-    let stored = self
-      .locks
-      .get(&key)
-      .map_err(FjallStoreError::from)?
-      .map(|value| decode_lock(value.as_ref()))
-      .transpose()?;
-    let mut lock = Self::validate_lock_refresh(
-      session_id,
-      &expected.owner_token,
-      expected.epoch,
-      stored.as_ref(),
-      now,
-    )?;
-    lock.expires_at = (now + ttl).to_rfc3339();
-    lock.refreshed_at = Some(now.to_rfc3339());
-    lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
-    self.commit_lock_record(&key, &lock)?;
-    drop(writable);
-    Ok(lock)
-  }
-
-  /// §21: validate a refresh mutation against the stored record and return the
-  /// mutated lock (epoch bumped, ready to be written). Shared by the standalone
-  /// refresh and the atomic decision batch so both enforce identical authority.
-  fn validate_lock_refresh(
-    session_id: &str,
-    owner_token: &str,
-    expected_epoch: u64,
-    stored: Option<&SessionLock>,
-    now: chrono::DateTime<Utc>,
-  ) -> Result<SessionLock, FjallStoreError> {
-    let Some(existing) = stored else {
-      return Err(FjallStoreError::SessionLockRefreshFailed {
-        session_id: session_id.to_string(),
-        owner_token: owner_token.to_string(),
-        reason: "no lock is held".to_string(),
-      });
-    };
-    // §21 owner authority: the token is the sole authority.
-    if existing.owner_token != owner_token {
-      return Err(FjallStoreError::SessionLockOwnerMismatch {
-        session_id: session_id.to_string(),
-        attempted_owner_token: owner_token.to_string(),
-      });
-    }
-    // §21 CAS: the stored epoch must still match the snapshot the mutation was
-    // built on; a concurrent writer bumped it, so this commit is rejected.
-    if existing.epoch != expected_epoch {
-      return Err(FjallStoreError::SessionLockCasConflict {
-        session_id: session_id.to_string(),
-        expected_epoch,
-        actual_epoch: existing.epoch,
-      });
-    }
-    // §8A.3: the lock expired during the command; fail closed, mutate nothing.
-    if lock_expired(existing, now) {
-      return Err(FjallStoreError::SessionLockExpiredDuringCommand {
-        session_id: session_id.to_string(),
-        owner_token: owner_token.to_string(),
-        expired_at: existing.expires_at.clone(),
-      });
-    }
-    let mut lock = existing.clone();
-    lock.epoch = existing.epoch.saturating_add(1);
-    Ok(lock)
-  }
-
-  /// §21: apply a lock mutation against the stored record and return the new
-  /// lock record to commit, or `None` for a release (delete). Shared by the
-  /// atomic decision batch so the batch enforces identical owner-token authority
-  /// and CAS semantics as the standalone lock methods.
-  fn apply_lock_mutation(
-    session_id: &str,
-    mutation: &LockMutation,
-    stored: Option<&SessionLock>,
-    now: chrono::DateTime<Utc>,
-  ) -> Result<Option<SessionLock>, FjallStoreError> {
-    match mutation {
-      LockMutation::Acquire { owner_pid, ttl } => Ok(Some(compute_acquire(
-        session_id, *owner_pid, stored, now, *ttl,
-      )?)),
-      LockMutation::Refresh {
-        owner_token,
-        expected_epoch,
-        ttl,
-      } => {
-        let token = owner_token.to_string();
-        let mut lock =
-          Self::validate_lock_refresh(session_id, &token, *expected_epoch, stored, now)?;
-        lock.expires_at = (now + *ttl).to_rfc3339();
-        lock.refreshed_at = Some(now.to_rfc3339());
-        lock.schema_version = LOCK_SCHEMA_VERSION.to_string();
-        Ok(Some(lock))
-      }
-      LockMutation::Release { owner_token } => {
-        // §21 owner authority: only the token holder may release. Idempotent
-        // when no lock is held.
-        if let Some(existing) = stored {
-          if existing.owner_token != owner_token.to_string() {
-            return Err(FjallStoreError::SessionLockOwnerMismatch {
-              session_id: session_id.to_string(),
-              attempted_owner_token: owner_token.to_string(),
-            });
-          }
-        }
-        Ok(None)
-      }
-    }
+    mutation: LockMutation,
+    now: DateTime<Utc>,
+  ) -> Result<SessionLockPlan, FjallStoreError> {
+    let previous = self.load_lock_record(session_id)?;
+    let authority = mutation.plan(session_id, previous.as_ref(), now)?;
+    Ok(SessionLockPlan {
+      mutation,
+      previous,
+      authority,
+      observed_at: now,
+    })
   }
 
   /// Release the session lock held by the caller's snapshot (§21).
@@ -1118,86 +1162,31 @@ impl FjallEventStore {
   ///
   /// [`FjallStoreError::SessionLockOwnerMismatch`] on a token mismatch, or a
   /// storage error when the lock cannot be removed.
-  pub fn release_session_lock(
-    &self,
-    session_id: &str,
-    expected: &SessionLock,
-  ) -> Result<(), FjallStoreError> {
+  fn release_session_lock(&self, expected: &SessionLock) -> Result<(), FjallStoreError> {
+    let session_id = &expected.session_id;
     let key = session_key_prefix(session_id);
-    let _writable = self
+    let mut writable = self
       .writer
       .lock()
       .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    // §21 owner authority: only the token holder may release. Idempotent when
-    // no lock is held.
-    if let Some(existing) = self
+    if !*writable {
+      return Err(FjallStoreError::WriterUnavailable);
+    }
+    // An expired owner may clean up its own record, but cannot remove a
+    // replacement owner or any newer epoch.
+    let Some(existing) = self.load_lock_record(session_id)? else {
+      return Ok(());
+    };
+    check_owner(session_id, &existing, expected.owner_token, expected.epoch)?;
+    if let Err(error) = self
       .locks
-      .get(&key)
-      .map_err(FjallStoreError::from)?
-      .map(|value| decode_lock(value.as_ref()))
-      .transpose()?
+      .remove(&key)
+      .and_then(|()| self.db.persist(fjall::PersistMode::SyncAll))
     {
-      if existing.owner_token != expected.owner_token {
-        return Err(FjallStoreError::SessionLockOwnerMismatch {
-          session_id: session_id.to_string(),
-          attempted_owner_token: expected.owner_token.clone(),
-        });
-      }
+      *writable = false;
+      drop(writable);
+      return Err(error.into());
     }
-    self.locks.remove(&key).map_err(FjallStoreError::from)?;
-    // §18A.3: persist the removal so a crash cannot resurrect the lock.
-    self
-      .db
-      .persist(fjall::PersistMode::SyncAll)
-      .map_err(FjallStoreError::from)?;
-    Ok(())
-  }
-
-  /// §21 end-of-command cleanup release: remove the session lock regardless of
-  /// owner token. Used by command shells that acquired the lock via
-  /// [`FjallEventStore::acquire_session_lock`] in `reducer_gate` and release it
-  /// unconditionally once the command completes (single-writer lifecycle).
-  ///
-  /// # Errors
-  ///
-  /// A storage error when the lock cannot be removed.
-  pub fn release_session_lock_force(&self, session_id: &str) -> Result<(), FjallStoreError> {
-    let key = session_key_prefix(session_id);
-    let _writable = self
-      .writer
-      .lock()
-      .map_err(|_| FjallStoreError::WriterUnavailable)?;
-    self.locks.remove(&key).map_err(FjallStoreError::from)?;
-    self
-      .db
-      .persist(fjall::PersistMode::SyncAll)
-      .map_err(FjallStoreError::from)?;
-    Ok(())
-  }
-
-  /// §18A.1/§21: serialize a lock record, enforce the 16 `KiB` locks keyspace
-  /// cap, write it to the `locks` keyspace, and persist with `SyncAll`. The
-  /// caller must hold the writer mutex.
-  fn commit_lock_record(&self, key: &[u8], lock: &SessionLock) -> Result<(), FjallStoreError> {
-    let value = serde_json::to_vec(lock).map_err(|error| FjallStoreError::Serialization {
-      message: error.to_string(),
-    })?;
-    // §18A.1 locks keyspace cap: reject an oversized lock record.
-    if value.len() > MAX_LOCK_VALUE_BYTES {
-      return Err(FjallStoreError::LockValueTooLarge {
-        size_bytes: value.len(),
-      });
-    }
-    self
-      .locks
-      .insert(key, value)
-      .map_err(FjallStoreError::from)?;
-    // §18A.3: lock mutation is a SyncAll durability category. Persist the lock
-    // so a crash cannot leave it held with no durable record.
-    self
-      .db
-      .persist(fjall::PersistMode::SyncAll)
-      .map_err(FjallStoreError::from)?;
     Ok(())
   }
 
@@ -1882,6 +1871,7 @@ fn events_schema_hash() -> String {
 /// current one. Sessions written under a prior revision remain loadable; the
 /// payload validator still runs against the current schema at load.
 static PRIOR_EVENT_SCHEMA_HASHES: &[&str] = &[
+  "sha256:cd2511ce9c762ad7e7510c44cc8da0c9b8403fef1ca892108111d1409dd475a9",
   "sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd",
   "sha256:849b8a3c5a941182036a3940d756021fc7786db5c602b69ca4e2b5dd8d102a87",
 ];
@@ -2090,6 +2080,8 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
       optional_str(object, "revision_of")?;
       optional_u64(object, "source_seq")?;
       optional_str(object, "changed_question")?;
+      optional_str_array(object, "repair_questions")?;
+      optional_str(object, "repair_question_id")?;
     }
     "answer" => {
       reject_unknown_keys(object, ANSWER_PAYLOAD_KEYS)?;
@@ -2186,7 +2178,12 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
     }
     "lock" => {
       optional_str(object, "owner_token_hash")?;
+      optional_str(object, "acquired_at")?;
+      optional_str(object, "refreshed_at")?;
+      optional_str(object, "released_at")?;
       optional_str(object, "expires_at")?;
+      optional_sha256(object, "hostname_hash")?;
+      optional_u64(object, "pid_hint")?;
       optional_enum(object, "compare_and_set_result", &["accepted", "rejected"])?;
     }
     "bd-create-requested" => {
@@ -2456,10 +2453,12 @@ mod tests {
     // `session_id` is stored verbatim (only the diagnostic hostname is capped),
     // so the oversized record trips the locks-keyspace cap at write time.
     let big_sid = "s".repeat(MAX_LOCK_VALUE_BYTES + 256);
-    let err = store
-      .acquire_session_lock(&big_sid, 4242)
-      .expect_err("oversized lock must be rejected");
-    assert!(matches!(err, FjallStoreError::LockValueTooLarge { .. }));
+    let result = store.append_acquiring_lock_sync_all(&[lock_test_event(&big_sid, 1)], &[]);
+    assert!(matches!(
+      result,
+      Err(FjallStoreError::LockValueTooLarge { .. })
+    ));
+    assert!(store.load_events(&big_sid).expect("load").is_empty());
   }
 
   #[test]
@@ -2807,174 +2806,263 @@ mod tests {
       .locks
       .insert(&key, b"not-valid-json".to_vec())
       .expect("inject corrupt lock");
-    let err = store
-      .acquire_session_lock("corrupt-lock", 4242)
-      .expect_err("corrupt lock must fail the mutating command");
+    let result = store.append_acquiring_lock_sync_all(&[lock_test_event("corrupt-lock", 1)], &[]);
     assert!(matches!(
-      err,
-      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+      result,
+      Err(FjallStoreError::StorageCorruptionDetected { seq: 0, .. })
     ));
   }
 
-  // §21 lock protocol completion (cl-168p): owner-token authority, CAS
-  // lost-update prevention, expiry-during-command, release-on-error, and the
-  // atomic lock+events+derived decision batch.
-
-  /// §21 owner authority: a non-owner presenting a different `owner_token`
-  /// must not release the lock; the stored record is untouched and the owner
-  /// can still release it.
-  #[test]
-  fn release_with_wrong_owner_token_is_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = FjallEventStore::open(dir.path()).expect("open");
-    let sid = "owner-release";
-    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
-    let mut imposter = lock.clone();
-    imposter.owner_token = Uuid::new_v4().to_string();
-    let err = store
-      .release_session_lock(sid, &imposter)
-      .expect_err("non-owner must not release");
-    assert!(matches!(
-      err,
-      FjallStoreError::SessionLockOwnerMismatch { .. }
-    ));
-    // The live lock is still held by the original owner.
-    let stored = store
-      .read_session_lock(sid)
-      .expect("read")
-      .expect("still held");
-    assert_eq!(stored.owner_token, lock.owner_token);
-    // The owner releases successfully.
-    store
-      .release_session_lock(sid, &lock)
-      .expect("owner release");
-    assert!(store.read_session_lock(sid).expect("read").is_none());
+  fn lock_test_event(sid: &str, seq: u64) -> EventEnvelope {
+    EventEnvelope {
+      session_id: sid.into(),
+      seq,
+      event_id: format!("{sid}-{seq}"),
+      idempotency_key: format!("{sid}:{seq}"),
+      ..fixture()
+    }
   }
 
-  /// §21 owner authority: a refresh presented by a non-owner token is rejected
-  /// before any mutation is applied.
-  #[test]
-  fn refresh_with_wrong_owner_token_is_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = FjallEventStore::open(dir.path()).expect("open");
-    let sid = "owner-refresh";
-    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
-    let mut imposter = lock.clone();
-    imposter.owner_token = Uuid::new_v4().to_string();
-    let err = store
-      .refresh_session_lock(sid, &imposter, chrono::Duration::minutes(15))
-      .expect_err("non-owner must not refresh");
-    assert!(matches!(
-      err,
-      FjallStoreError::SessionLockOwnerMismatch { .. }
-    ));
-    // The stored record is unchanged (epoch not bumped).
-    let stored = store.read_session_lock(sid).expect("read").expect("held");
-    assert_eq!(stored.epoch, lock.epoch);
-  }
-
-  /// §8A.3: a lock that expired during the command fails closed with
-  /// `SessionLockExpiredDuringCommand` instead of being refreshed.
-  #[test]
-  fn refresh_expired_lock_fails_with_expired_during_command() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = FjallEventStore::open(dir.path()).expect("open");
-    let sid = "expired-refresh";
-    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
-    // Simulate the lock expiring mid-command: rewrite the stored record with a
-    // past expiry while keeping owner_token and epoch so authority and CAS pass.
-    let key = session_key_prefix(sid);
-    let mut expired = lock.clone();
-    expired.expires_at = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-    let value = serde_json::to_vec(&expired).expect("serialize");
+  fn overwrite_lock(store: &FjallEventStore, lock: &SessionLock) {
     store
       .locks
-      .insert(&key, value)
-      .expect("inject expired lock");
-    let err = store
-      .refresh_session_lock(sid, &lock, chrono::Duration::minutes(15))
-      .expect_err("expired lock must fail the command");
-    assert!(matches!(
-      err,
-      FjallStoreError::SessionLockExpiredDuringCommand { .. }
-    ));
+      .insert(
+        session_key_prefix(&lock.session_id),
+        serde_json::to_vec(lock).expect("serialize lock"),
+      )
+      .expect("write test lock");
   }
 
-  /// §21 CAS lost-update prevention: a refresh built on a stale epoch is
-  /// rejected when a concurrent writer bumped the stored epoch in the meantime.
   #[test]
-  fn refresh_stale_epoch_is_rejected_cas() {
+  fn lock_refresh_and_cleanup_reject_a_foreign_owner() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "owner-authority";
+    let mut guard = store
+      .append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])
+      .expect("acquire");
+    let mut foreign = guard.lock.clone();
+    foreign.owner_token = Uuid::nil();
+    overwrite_lock(&store, &foreign);
+
+    let err = guard
+      .append_refreshing(&[lock_test_event(sid, 2)], &[])
+      .expect_err("foreign lock");
+    assert!(
+      matches!(err, FjallStoreError::SessionLockOwnerMismatch { session_id, .. } if session_id == sid)
+    );
+    drop(guard);
+    assert_eq!(store.read_session_lock(sid).expect("read"), Some(foreign));
+    assert_eq!(store.load_events(sid).expect("load").len(), 1);
+  }
+
+  #[test]
+  fn stale_epoch_cannot_refresh_or_release_newer_record() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FjallEventStore::open(dir.path()).expect("open");
     let sid = "cas-refresh";
-    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
-    let stale_epoch = lock.epoch;
-    // Simulate a concurrent writer bumping the epoch between our read and commit.
-    let key = session_key_prefix(sid);
-    let mut concurrent = lock.clone();
-    concurrent.epoch = stale_epoch + 1;
-    let value = serde_json::to_vec(&concurrent).expect("serialize");
-    store
-      .locks
-      .insert(&key, value)
-      .expect("inject concurrent epoch bump");
-    let err = store
-      .refresh_session_lock(sid, &lock, chrono::Duration::minutes(15))
-      .expect_err("stale epoch must be rejected");
+    let mut guard = store
+      .append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])
+      .expect("acquire");
+    let newer = SessionLock {
+      epoch: guard.lock.epoch + 1,
+      ..guard.lock.clone()
+    };
+    overwrite_lock(&store, &newer);
+
+    let err = guard
+      .append_refreshing(&[lock_test_event(sid, 2)], &[])
+      .expect_err("stale lock");
+    assert!(
+      matches!(err, FjallStoreError::SessionLockRefreshFailed { reason, .. } if reason == "stale lock epoch: expected 1, found 2")
+    );
+    drop(guard);
+    assert_eq!(store.read_session_lock(sid).expect("read"), Some(newer));
+    assert_eq!(store.load_events(sid).expect("load").len(), 1);
+  }
+
+  #[test]
+  fn expired_owner_cannot_refresh_or_remove_a_successor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "expired-acquire";
+    let mut first = store
+      .append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])
+      .expect("acquire");
+    let expired = SessionLock {
+      expires_at: first.lock.acquired_at.clone(),
+      ..first.lock.clone()
+    };
+    overwrite_lock(&store, &expired);
+
+    let next = lock_test_event(sid, 2);
+    let err = first
+      .append_refreshing(std::slice::from_ref(&next), &[])
+      .expect_err("expired lock");
+    assert!(
+      matches!(err, FjallStoreError::SessionLockExpiredDuringCommand { expired_at, .. } if expired_at == expired.expires_at)
+    );
+    let mut successor = store
+      .append_acquiring_lock_sync_all(&[next], &[])
+      .expect("steal expired lock");
+    assert_ne!(successor.lock.owner_token, expired.owner_token);
+    assert_eq!(successor.lock.epoch, expired.epoch + 1);
+
+    let third = lock_test_event(sid, 3);
+    let err = first
+      .append_refreshing(std::slice::from_ref(&third), &[])
+      .expect_err("old owner");
     assert!(matches!(
       err,
-      FjallStoreError::SessionLockCasConflict {
-        expected_epoch,
-        actual_epoch,
-        ..
-      } if expected_epoch == stale_epoch && actual_epoch == stale_epoch + 1
+      FjallStoreError::SessionLockOwnerMismatch { .. }
     ));
+    drop(first);
+    assert_eq!(
+      store.read_session_lock(sid).expect("read").as_ref(),
+      Some(&successor.lock)
+    );
+    successor
+      .append_refreshing(&[third], &[])
+      .expect("new owner can refresh");
+    assert_eq!(store.load_events(sid).expect("load").len(), 3);
   }
 
-  /// §21 owner refresh happy path: the epoch bumps, `refreshed_at` is stamped,
-  /// and the expiry is extended.
   #[test]
-  fn refresh_owner_bumps_epoch_and_extends_expiry() {
+  fn clock_regression_prevents_stale_lock_steal_and_event_commit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FjallEventStore::open(dir.path()).expect("open");
-    let sid = "refresh-happy";
-    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
-    let original_epoch = lock.epoch;
-    let refreshed = store
-      .refresh_session_lock(sid, &lock, chrono::Duration::minutes(30))
-      .expect("owner refresh");
-    assert_eq!(refreshed.epoch, original_epoch + 1);
-    assert!(refreshed.refreshed_at.is_some());
-    let original_expiry =
-      chrono::DateTime::parse_from_rfc3339(&lock.expires_at).expect("parse original");
-    let new_expiry =
-      chrono::DateTime::parse_from_rfc3339(&refreshed.expires_at).expect("parse refreshed");
-    assert!(new_expiry > original_expiry);
-    let stored = store.read_session_lock(sid).expect("read").expect("held");
-    assert_eq!(stored.epoch, original_epoch + 1);
+    let sid = "clock-backwards";
+    let old = store
+      .append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])
+      .expect("acquire");
+    let deadline = old
+      .lock
+      .expires_at
+      .parse::<DateTime<Utc>>()
+      .expect("deadline");
+    let commit_time = deadline - TimeDelta::milliseconds(1);
+    let reading = std::cell::Cell::new(deadline);
+    let result = store.append_with_sync(
+      &[lock_test_event(sid, 2)],
+      &[],
+      Some(&LockMutation::Acquire {
+        owner_pid: 1111,
+        ttl: DEFAULT_LOCK_TTL,
+      }),
+      || reading.replace(commit_time),
+      |db| db.persist(fjall::PersistMode::SyncAll),
+    );
+    assert!(
+      matches!(result, Err(FjallStoreError::ClockMovedBackwards { previous_observed_at, observed_at })
+      if previous_observed_at == deadline.to_rfc3339() && observed_at == commit_time.to_rfc3339())
+    );
+    assert_eq!(
+      store.read_session_lock(sid).expect("read").as_ref(),
+      Some(&old.lock)
+    );
+    assert_eq!(store.load_events(sid).expect("load").len(), 1);
   }
 
-  /// §21 release-on-error: a command that acquires the lock then fails
-  /// mid-flight releases the lock via the guard's `Drop` even though no
-  /// explicit release runs on the error path.
   #[test]
-  fn guard_releases_lock_on_error_path() {
+  fn refresh_live_at_planning_but_expired_at_commit_is_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = FjallEventStore::open(dir.path()).expect("open");
-    let sid = "guard-error";
-    let lock = store.acquire_session_lock(sid, 1111).expect("acquire");
-    assert!(store.read_session_lock(sid).expect("read").is_some());
-    let outcome: Result<(), FjallStoreError> = {
-      let _guard = SessionLockGuard::new(&store, lock);
-      // Mid-flight failure: the command returns Err without an explicit release.
-      Err(FjallStoreError::StorageCorruptionDetected {
-        seq: 0,
-        reason: "injected mid-flight failure".to_string(),
+    let sid = "refresh-commit-expiry";
+    let old = store
+      .append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])
+      .expect("acquire");
+    let deadline = old
+      .lock
+      .expires_at
+      .parse::<DateTime<Utc>>()
+      .expect("deadline");
+    let reading = std::cell::Cell::new(deadline - TimeDelta::milliseconds(1));
+    let result = store.append_with_sync(
+      &[lock_test_event(sid, 2)],
+      &[],
+      Some(&LockMutation::Refresh {
+        owner_token: old.lock.owner_token,
+        expected_epoch: old.lock.epoch,
+        ttl: DEFAULT_LOCK_TTL,
+      }),
+      || reading.replace(deadline),
+      |db| db.persist(fjall::PersistMode::SyncAll),
+    );
+    assert!(
+      matches!(result, Err(FjallStoreError::SessionLockExpiredDuringCommand { expired_at, .. }) if expired_at == old.lock.expires_at)
+    );
+    assert_eq!(
+      store.read_session_lock(sid).expect("read").as_ref(),
+      Some(&old.lock)
+    );
+    assert_eq!(store.load_events(sid).expect("load").len(), 1);
+  }
+
+  #[test]
+  fn epoch_overflow_prevents_refresh_and_takeover() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "lock-epoch-overflow";
+    let mut old = store
+      .append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])
+      .expect("acquire");
+    old.lock.epoch = u64::MAX;
+    overwrite_lock(&store, &old.lock);
+    let next = lock_test_event(sid, 2);
+    let err = old
+      .append_refreshing(std::slice::from_ref(&next), &[])
+      .expect_err("epoch exhausted");
+    assert!(
+      matches!(err, FjallStoreError::StorageCorruptionDetected { reason, .. } if reason == "session lock epoch overflow")
+    );
+    old.lock.expires_at.clone_from(&old.lock.acquired_at);
+    overwrite_lock(&store, &old.lock);
+    let result = store.append_acquiring_lock_sync_all(&[next], &[]);
+    assert!(
+      matches!(result, Err(FjallStoreError::StorageCorruptionDetected { reason, .. }) if reason == "session lock epoch overflow")
+    );
+    assert_eq!(
+      store.read_session_lock(sid).expect("read").as_ref(),
+      Some(&old.lock)
+    );
+    assert_eq!(store.load_events(sid).expect("load").len(), 1);
+  }
+
+  #[test]
+  fn guard_does_not_clear_lock_after_uncertain_refresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FjallEventStore::open(dir.path()).expect("open");
+    let sid = "guard-unknown-refresh";
+    let guard = store
+      .append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])
+      .expect("acquire");
+    let result = store.append_with_sync(
+      &[lock_test_event(sid, 2)],
+      &[],
+      Some(&LockMutation::Refresh {
+        owner_token: guard.lock.owner_token,
+        expected_epoch: guard.lock.epoch,
+        ttl: DEFAULT_LOCK_TTL,
+      }),
+      Utc::now,
+      |_| Err(std::io::Error::other("injected sync failure").into()),
+    );
+    assert!(matches!(
+      result,
+      Err(FjallStoreError::CommitOutcomeUnknown {
+        previous: 1,
+        attempted: 2,
+        ..
       })
-    };
-    assert!(outcome.is_err());
-    // The guard released the lock on drop despite the error path.
-    assert!(store.read_session_lock(sid).expect("read").is_none());
+    ));
+    let seen = store
+      .read_session_lock(sid)
+      .expect("read")
+      .expect("refreshed lock");
+    assert_eq!(seen.epoch, guard.lock.epoch + 1);
+    drop(guard);
+    assert_eq!(store.read_session_lock(sid).expect("read"), Some(seen));
+    assert_eq!(store.load_events(sid).expect("load").len(), 2);
   }
 
   /// §21 atomic batch: a lock acquire, its decision events and derived-index
@@ -3016,7 +3104,7 @@ mod tests {
       .expect("read")
       .expect("lock committed");
     assert_eq!(lock.session_id, sid);
-    assert!(!lock.owner_token.is_empty());
+    assert!(!lock.owner_token.is_nil());
     let events = store.load_events(sid).expect("load events");
     assert_eq!(events.len(), 1);
     let derived_key = derived_index_key(sid, event.seq, &derived[0]);
@@ -3051,28 +3139,182 @@ mod tests {
       .locks
       .insert(&key, serde_json::to_vec(&corrupt).expect("serialize"))
       .expect("inject corrupt expires_at");
-    let err = store
-      .acquire_session_lock(sid, 1111)
-      .expect_err("corrupt expires_at must fail closed");
+    let result = store.append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[]);
     assert!(matches!(
-      err,
-      FjallStoreError::StorageCorruptionDetected { seq: 0, .. }
+      result,
+      Err(FjallStoreError::StorageCorruptionDetected { seq: 0, .. })
     ));
   }
 
-  /// §21 owner authority on acquire: a live lock held under a different
-  /// `owner_token` rejects a second acquirer with `SessionLockConflict`
-  /// regardless of pid or hostname.
   #[test]
-  fn acquire_live_lock_held_by_other_token_is_rejected() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let store = FjallEventStore::open(dir.path()).expect("open");
-    let sid = "conflict-acquire";
-    let _lock = store.acquire_session_lock(sid, 1111).expect("acquire");
+  fn start_lock_audit_binds_to_committed_owner_and_expiry() -> Result<(), Box<dyn std::error::Error>>
+  {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let sid = "batch-lock-audit";
+    let events = [
+      EventEnvelope {
+        event_type: "SessionLockAcquired".into(),
+        ..lock_test_event(sid, 1)
+      },
+      lock_test_event(sid, 2),
+    ];
+    let guard = store.append_acquiring_lock_sync_all(&events, &[])?;
+    let held = store.read_session_lock(sid)?.ok_or("missing lock")?;
+    let committed = store.load_events(sid)?;
+    assert_eq!(committed.len(), 2);
+    let audit = &committed[0];
+    assert_eq!(
+      audit.payload["owner_token_hash"],
+      canonical_sha256(held.owner_token.as_bytes())
+    );
+    assert_eq!(audit.payload["expires_at"], held.expires_at);
+    assert_eq!(audit.payload["acquired_at"], held.acquired_at);
+    assert_eq!(
+      audit.payload["hostname_hash"],
+      canonical_sha256(held.hostname.as_bytes())
+    );
+    assert_eq!(audit.payload["pid_hint"], held.owner_pid);
+    assert_eq!(audit.payload["compare_and_set_result"], "accepted");
+    assert!(!audit
+      .payload
+      .to_string()
+      .contains(&held.owner_token.to_string()));
+    assert_eq!(committed[1].prev_event_hash, audit.event_hash);
+    let result = store.append_acquiring_lock_sync_all(&[lock_test_event(sid, 5)], &[]);
+    assert!(
+      matches!(result, Err(FjallStoreError::SessionLockAlreadyHeld { session_id, holder, expires_at })
+      if session_id == sid && holder.starts_with(&format!("pid {} ", held.owner_pid)) && expires_at == held.expires_at)
+    );
+    assert_eq!(store.load_events(sid)?, committed);
+    drop(guard);
+    assert_eq!(store.read_session_lock(sid)?, None);
+    Ok(())
+  }
+
+  #[test]
+  fn failed_decision_batch_leaves_no_lock_behind() -> Result<(), FjallStoreError> {
+    let dir = tempfile::tempdir().map_err(|error| FjallStoreError::Fjall {
+      message: error.to_string(),
+    })?;
+    let store = FjallEventStore::open(dir.path())?;
+    let sid = "batch-lock-sequence-failure";
+    let mut event = fixture();
+    event.session_id = sid.into();
+    event.seq = 5;
+    event.event_id = "batch-lock-sequence-failure-5".into();
+    event.idempotency_key = "batch-lock-sequence-failure-event".into();
     let err = store
-      .acquire_session_lock(sid, 2222)
-      .expect_err("live lock must reject a second acquirer");
-    assert!(matches!(err, FjallStoreError::SessionLockConflict { .. }));
+      .append_lock_decision_batch_sync_all(
+        &LockMutation::Acquire {
+          owner_pid: 1111,
+          ttl: chrono::Duration::minutes(15),
+        },
+        std::slice::from_ref(&event),
+        &[],
+      )
+      .expect_err("out-of-sequence batch must be rejected");
+    assert!(matches!(
+      err,
+      FjallStoreError::SequenceConflict { received: 5 }
+    ));
+    assert!(store.read_session_lock(sid)?.is_none());
+    assert!(store.load_events(sid)?.is_empty());
+    let guard = store.append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])?;
+    assert_eq!(store.load_events(sid)?.len(), 1);
+    drop(guard);
+    Ok(())
+  }
+  #[test]
+  fn failed_batch_with_derived_entry_leaves_no_derived_index(
+  ) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let sid = "batch-derived-sequence-failure";
+    let mut event = fixture();
+    event.session_id = sid.into();
+    event.seq = 5;
+    event.event_id = "batch-derived-sequence-failure-5".into();
+    event.idempotency_key = "batch-derived-sequence-failure-event".into();
+    let entry = DerivedIndexEntry {
+      index: "session_state".into(),
+      key: "base".into(),
+      value: "interviewing".into(),
+    };
+    let derived_key = derived_index_key(sid, event.seq, &entry);
+
+    let err = store
+      .append_lock_decision_batch_sync_all(
+        &LockMutation::Acquire {
+          owner_pid: 1111,
+          ttl: chrono::Duration::minutes(15),
+        },
+        std::slice::from_ref(&event),
+        std::slice::from_ref(&entry),
+      )
+      .expect_err("out-of-sequence batch must be rejected");
+    assert!(matches!(
+      err,
+      FjallStoreError::SequenceConflict { received: 5 }
+    ));
+    assert!(store.read_session_lock(sid)?.is_none());
+    assert!(store.load_events(sid)?.is_empty());
+    assert!(store.derived_index.get(&derived_key)?.is_none());
+
+    event.seq = 1;
+    event.event_id = "batch-derived-sequence-success-1".into();
+    event.idempotency_key = "batch-derived-sequence-success-event".into();
+    let _guard = store
+      .append_acquiring_lock_sync_all(std::slice::from_ref(&event), std::slice::from_ref(&entry))?;
+    let record = store
+      .derived_index
+      .get(derived_index_key(sid, event.seq, &entry))?
+      .expect("derived record from successful batch");
+    let record: serde_json::Value = serde_json::from_slice(record.as_ref())?;
+    assert_eq!(record["value"], serde_json::json!("interviewing"));
+    assert_eq!(record["source_seq"], serde_json::json!(1));
+    Ok(())
+  }
+
+  #[test]
+  fn abort_batch_does_not_replace_live_lock_and_removes_expired_lock(
+  ) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let sid = "batch-lock-release";
+    let old = store.append_acquiring_lock_sync_all(&[lock_test_event(sid, 1)], &[])?;
+    let abort = [
+      EventEnvelope {
+        event_type: "InterviewAborted".into(),
+        ..lock_test_event(sid, 2)
+      },
+      EventEnvelope {
+        event_type: "SessionLockReleased".into(),
+        ..lock_test_event(sid, 3)
+      },
+    ];
+    assert!(matches!(
+      store.append_abort_sync_all(&abort, &[]),
+      Err(FjallStoreError::SessionLockAlreadyHeld { .. })
+    ));
+    assert_eq!(store.load_events(sid)?.len(), 1);
+    let expired = SessionLock {
+      expires_at: old.lock.acquired_at.clone(),
+      ..old.lock.clone()
+    };
+    overwrite_lock(&store, &expired);
+    store.append_abort_sync_all(&abort, &[])?;
+    let events = store.load_events(sid)?;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1].event_type, "InterviewAborted");
+    assert_eq!(events[2].event_type, "SessionLockReleased");
+    assert_eq!(events[2].payload["compare_and_set_result"], "accepted");
+    assert_ne!(
+      events[2].payload["owner_token_hash"],
+      old.lock.owner_token_hash
+    );
+    assert_eq!(store.read_session_lock(sid)?, None);
+    Ok(())
   }
 
   #[test]
@@ -3118,7 +3360,7 @@ mod tests {
     let dir = tempfile::tempdir()?;
     let store = FjallEventStore::open(dir.path())?;
     let event = fixture();
-    let result = store.append_with_sync(std::slice::from_ref(&event), &[], None, |_| {
+    let result = store.append_with_sync(std::slice::from_ref(&event), &[], None, Utc::now, |_| {
       Err(std::io::Error::other("injected sync failure").into())
     });
     let sealed = seal_event(&event, None)?;
@@ -3247,7 +3489,7 @@ mod tests {
       key: "base".into(),
       value: "interviewing".into(),
     };
-    store.append_decision_batch_sync_all(
+    let _guard = store.append_acquiring_lock_sync_all(
       std::slice::from_ref(&fixture()),
       std::slice::from_ref(&entry),
     )?;
