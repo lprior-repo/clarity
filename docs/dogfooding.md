@@ -102,7 +102,7 @@ The task maps one scenario to success and failure tests, research questions, imp
 
 The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires a confirmed access decision, nonblank fixtures for both paths and no open clarifications. Each of the three required EARS lists must contain at least one requirement. Test names and instructions describe proposed work. They provide no proof that a test exists or passed.
 
-To file the validated task from a `SpecComplete` session, check that `bd` points to the intended Beads database and run `clarity-web beads emit SESSION_ID --privacy-consent`. Without this flag the command exits 9 and creates nothing. An unchanged retry checks for the same issue key and content and skips a matching issue. If `interview status` warns that creation is unconfirmed, retry in the same Beads database. If the issue is already there and its content hash matches, Clarity confirms the original request without creating a duplicate.
+To file the validated task from a `SpecComplete` session, check that `bd` points to the intended Beads database and run `clarity-web beads emit SESSION_ID --privacy-consent`. Without this flag the command exits 9 and creates nothing. An unchanged retry checks for the same issue key and content and skips a matching issue. If `interview status` warns that creation is unconfirmed, retry in the same Beads database. Clarity resolves the original request: it confirms a matching issue if one already exists, or creates the issue if it is still missing.
 
 ## Verify locally
 
@@ -113,7 +113,7 @@ moon run clarity-web:quick
 
 The Rust integration tests run through Moon and use temporary sessions to check interruption, revision, scoring, evidence, packaging and CUE validation. Run the integration tests with CUE on PATH. Packaging rebuilds the committed HEAD in a clean checkout. Commit intended changes before running `tests/local-kit.sh` with `CUE_ARCHIVE` set.
 
-With `bd` on PATH, run the opt-in emission checks against temporary Beads databases: `moon run clarity-web:test -- --exclude e2e-tests --test dogfood -- --ignored beads_issue`. These cover ordinary retries and recovery when Beads creates an issue but Clarity does not receive the confirmation.
+With `bd` on PATH, run the opt-in emission checks against temporary Beads databases: `moon run clarity-web:test -- --exclude e2e-tests --test dogfood -- --ignored beads_issue`. These cover ordinary retries and recovery both when creation fails before writing an issue and when the issue exists but Clarity did not receive the confirmation.
 
 Run the focused checks or build and verify a relocatable Linux archive with the following commands. The archive test runs the same Rust test against the extracted files with a minimal PATH.
 

@@ -685,26 +685,12 @@ fn check_bd_mapping_conflict(
   Ok(())
 }
 
-/// §23 steps 5-7: no existing bd issue for the key, so request then create.
 fn bd_create_branch(
   ctx: &mut EmitCtx<'_>,
   state_str: &str,
   bundle: &BeadBundle,
-  consent_event_id: &str,
+  request_id: &str,
 ) -> Result<EmitCounts, CliFailure> {
-  let requested = ctx.append(
-    "BdCreateRequested",
-    state_str,
-    json!({
-      "kind": "bd-create-requested",
-      "local_bead_id": bundle.local_bead_id,
-      "canonical_task_id": TASK,
-      "content_hash": bundle.content_hash,
-      "schema_hash": bundle.schema_hash,
-      "privacy_consent_event_id": consent_event_id,
-      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
-    }),
-  )?;
   let title = bundle
     .bead
     .get("title")
@@ -742,12 +728,7 @@ fn bd_create_branch(
   .and_then(|issue: BdIssue| confirm_bd_create(ctx.id, bundle, issue));
   match created {
     Ok(bd_id) => {
-      ctx.record_issue(
-        state_str,
-        bundle,
-        &bd_id,
-        BdReceipt::Created(&requested.event_id),
-      )?;
+      ctx.record_issue(state_str, bundle, &bd_id, BdReceipt::Created(request_id))?;
       counts
         .created
         .push(json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id}));
@@ -853,14 +834,35 @@ fn reconcile_bd_issue(
   history: &[EventEnvelope],
 ) -> Result<EmitCounts, CliFailure> {
   let matches = scan_bd_by_key(ctx.id, &bundle.local_bead_id)?;
+  let key = (bundle.local_bead_id.as_str(), bundle.content_hash.as_str());
+  let pending = pending_creates(history).get(&key).copied();
   match matches.as_slice() {
-    [] => bd_create_branch(ctx, state, bundle, &consent.event_id),
+    [] => {
+      let request;
+      let request_id = if let Some(request_id) = pending {
+        request_id
+      } else {
+        request = ctx
+          .append(
+            "BdCreateRequested",
+            state,
+            json!({
+              "kind": "bd-create-requested",
+              "local_bead_id": bundle.local_bead_id,
+              "canonical_task_id": TASK,
+              "content_hash": bundle.content_hash,
+              "schema_hash": bundle.schema_hash,
+              "privacy_consent_event_id": consent.event_id,
+              "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+            }),
+          )?
+          .event_id;
+        request.as_str()
+      };
+      bd_create_branch(ctx, state, bundle, request_id)
+    }
     [issue] => {
-      let key = (bundle.local_bead_id.as_str(), bundle.content_hash.as_str());
-      let receipt = pending_creates(history)
-        .get(&key)
-        .copied()
-        .map_or(BdReceipt::Existing(&started.event_id), BdReceipt::Created);
+      let receipt = pending.map_or(BdReceipt::Existing(&started.event_id), BdReceipt::Created);
       bd_existing_branch(ctx, state, bundle, issue, receipt)
     }
     many => Err(failure(

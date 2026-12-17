@@ -1281,25 +1281,33 @@ async fn emits_and_reconciles_real_beads_issue() -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn hide_create_reply(root: &Path) -> Result<std::path::PathBuf> {
+enum CreateFailure {
+  BeforeWrite,
+  AfterWrite,
+}
+
+#[cfg(unix)]
+async fn fail_beads_create(root: &Path, failure: CreateFailure) -> Result<std::path::PathBuf> {
   use std::os::unix::fs::PermissionsExt;
 
   let bin = root.join("bin");
   tokio::fs::create_dir(&bin).await?;
   let shim = bin.join("bd");
-  tokio::fs::write(
-    &shim,
+  let action = match failure {
+    CreateFailure::BeforeWrite => "",
+    CreateFailure::AfterWrite => "  bd \"$@\" --sandbox >/dev/null\n",
+  };
+  let script = format!(
     r#"#!/bin/sh
 set -eu
-export PATH="${PATH#*:}"
+export PATH="${{PATH#*:}}"
 if [ "$1" = create ]; then
-  bd "$@" --sandbox >/dev/null
-  exit 1
+{action}  exit 1
 fi
 exec bd "$@" --sandbox
 "#,
-  )
-  .await?;
+  );
+  tokio::fs::write(&shim, script).await?;
   tokio::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).await?;
   Ok(shim)
 }
@@ -1344,6 +1352,58 @@ async fn set_tracker_content_hash(root: &Path, row: &Value, hash: &str) -> Resul
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a locally installed Beads CLI"]
+async fn retries_uncreated_beads_issue_with_original_request() -> Result<()> {
+  let temp = tempfile::tempdir()?;
+  let root = temp.path();
+  init_tracker(root).await?;
+  let store = root.join("sessions");
+  let db = Workspace(&store);
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  fill(&db, sid).await?;
+  assert_eq!(
+    db.ok(&["spec", "compile", sid]).await?["state"],
+    "SpecComplete"
+  );
+  let emit = ["--json", "beads", "emit", sid, "--privacy-consent"];
+  let shim = fail_beads_create(root, CreateFailure::BeforeWrite).await?;
+  let partial = isolated_tracker_json(root, CLI, &emit, 10).await?;
+  assert_eq!(partial["error"]["error_code"], "BdEmissionPartialFailure");
+  assert!(list_tracker(root).await?.is_empty());
+  assert_create_warning(&db, sid, true).await?;
+  let before = db.events(sid)?;
+  let pending = before
+    .iter()
+    .find(|event| event.event_type == "BdCreateRequested")
+    .context("original create request")?;
+  assert!(!before
+    .iter()
+    .any(|event| event.event_type == "BdBeadCreated"));
+  tokio::fs::remove_file(shim).await?;
+
+  let receipt = isolated_tracker_json(root, CLI, &emit, 0).await?;
+  let issues = list_tracker(root).await?;
+  let [issue] = issues.as_slice() else {
+    anyhow::bail!("expected exactly one issue created on retry");
+  };
+  assert_created_receipt(&db, sid, issue, &receipt)?;
+  assert_create_warning(&db, sid, false).await?;
+  let log = db.events(sid)?;
+  assert_eq!(
+    log
+      .iter()
+      .filter(|event| event.event_type == "BdCreateRequested")
+      .collect::<Vec<_>>(),
+    [pending]
+  );
+  Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a locally installed Beads CLI"]
 async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()> {
   let temp = tempfile::tempdir()?;
   let root = temp.path();
@@ -1361,7 +1421,7 @@ async fn reconciles_committed_beads_issue_after_lost_create_reply() -> Result<()
   );
   assert_create_warning(&db, sid, false).await?;
   let emit = ["--json", "beads", "emit", sid, "--privacy-consent"];
-  let shim = hide_create_reply(root).await?;
+  let shim = fail_beads_create(root, CreateFailure::AfterWrite).await?;
   let partial = isolated_tracker_json(root, CLI, &emit, 10).await?;
   assert_eq!(partial["error"]["error_code"], "BdEmissionPartialFailure");
   tokio::fs::remove_file(shim).await?;
