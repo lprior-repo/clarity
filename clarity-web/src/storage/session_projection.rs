@@ -209,13 +209,21 @@ enum Mode {
   RawExport,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+  #[error(transparent)]
+  BeforePublish(#[from] io::Error),
+  #[error("could not sync the published file's directory: {0}")]
+  AfterPublish(#[source] io::Error),
+}
+
 pub fn write_export<'a>(
   path: &crate::domain::paths::SafeExportPath,
   id: &str,
   source_hash: &str,
   events: impl IntoIterator<Item = &'a EventEnvelope>,
   raw: bool,
-) -> io::Result<FileReceipt> {
+) -> Result<FileReceipt, PublishError> {
   let mode = if raw {
     Mode::RawExport
   } else {
@@ -230,17 +238,15 @@ fn publish<'a>(
   source_hash: &str,
   events: impl IntoIterator<Item = &'a EventEnvelope>,
   mode: Mode,
-) -> io::Result<FileReceipt> {
+) -> Result<FileReceipt, PublishError> {
   if mode == Mode::Projection {
     match fs::symlink_metadata(path) {
       Ok(meta) if !meta.is_file() => {
-        return Err(io::Error::other(
-          "projection destination is not a regular file",
-        ))
+        return Err(io::Error::other("projection destination is not a regular file").into());
       }
       Ok(_) => {}
       Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-      Err(err) => return Err(err),
+      Err(err) => return Err(err.into()),
     }
   }
   let parent = path
@@ -248,7 +254,7 @@ fn publish<'a>(
     .ok_or_else(|| io::Error::other("projection path has no parent"))?;
   let root = project_root(parent).map_err(io::Error::other)?;
   if root.as_path() != parent {
-    return Err(io::Error::other("transcript root is no longer canonical"));
+    return Err(io::Error::other("transcript root is no longer canonical").into());
   }
   let name = path
     .file_stem()
@@ -270,11 +276,14 @@ fn publish<'a>(
     .set_permissions(Permissions::from_mode(0o600))?;
   let receipt = stage(file.as_file_mut(), events, mode == Mode::RawExport)?;
   if mode == Mode::Projection {
-    file.persist(path)?;
+    file.persist(path)
   } else {
-    file.persist_noclobber(path)?;
+    file.persist_noclobber(path)
   }
-  File::open(root.as_path())?.sync_all()?;
+  .map_err(|error| error.error)?;
+  File::open(root.as_path())
+    .and_then(|dir| dir.sync_all())
+    .map_err(PublishError::AfterPublish)?;
   Ok(receipt)
 }
 
@@ -289,7 +298,7 @@ pub enum ProjectionError {
   #[error("no committed projection source")]
   MissingSource,
   #[error("could not publish the sanitized JSONL projection: {0}")]
-  Write(#[source] io::Error),
+  Write(#[source] PublishError),
 }
 
 struct Source<'a> {

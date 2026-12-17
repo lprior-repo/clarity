@@ -1882,6 +1882,7 @@ fn events_schema_hash() -> String {
 /// current one. Sessions written under a prior revision remain loadable; the
 /// payload validator still runs against the current schema at load.
 static PRIOR_EVENT_SCHEMA_HASHES: &[&str] = &[
+  "sha256:552983610dd574619889c833eb7bf98cb295b2554c3a493255b30a7b4b33b67c",
   "sha256:5bfcea046309eaf3e49bad5595705494ed2f40420c2dd81c82fd871fd99fd48b",
   "sha256:cd2511ce9c762ad7e7510c44cc8da0c9b8403fef1ca892108111d1409dd475a9",
   "sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd",
@@ -2020,6 +2021,7 @@ static EVENT_TYPE_KINDS: &[(&str, &str)] = &[
   ("RawExportRequested", "projection"),
   ("PrivacyConsentRecorded", "projection"),
   ("RawExportWritten", "projection"),
+  ("RawExportFailed", "projection"),
   ("SanitizedExportWritten", "projection"),
   ("BdCreateRequested", "bd-create-requested"),
   ("BdBeadCreated", "bd-terminal"),

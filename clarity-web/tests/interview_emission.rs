@@ -4,8 +4,8 @@
 //! These tests drive the real CLI against an isolated store root and assert
 //! the emitted label, so a regression to the legacy `AnswerRecorded` name
 //! fails here before event validation is wired against the schema.
-use clarity_web::storage::FjallEventStore;
-use serde_json::Value;
+use clarity_web::storage::{canonical_sha256, FjallEventStore};
+use serde_json::{json, Value};
 use std::{
   error::Error,
   io::Write,
@@ -206,6 +206,11 @@ fn raw_export_with_consent_commits_reducer_events_and_writes_payloads() -> TestR
   );
   assert_eq!(written.payload["size_bytes"], bytes.len());
   assert!(audits.next().is_none());
+  let status = run(root.path(), &["interview", "status", &sid], "")?;
+  assert_eq!(
+    json_output(&status)?["data"]["pending_raw_exports"],
+    json!([])
+  );
 
   let answer_line = export_answer_line(export_path)?;
   assert_eq!(answer_line["payload"]["answer"], FIRST_ANSWER);
@@ -232,6 +237,74 @@ fn raw_export_without_consent_is_rejected_with_named_error() -> TestResult {
   assert!(!events
     .iter()
     .any(|e| e.event_type == "RawExportRequested" || e.event_type == "RawExportWritten"));
+  Ok(())
+}
+
+#[test]
+fn unresolved_raw_export_is_visible_after_reopen_and_later_exports() -> TestResult {
+  let root = tempfile::tempdir()?;
+  let sid = started_with_answer(root.path(), FIRST_ANSWER)?;
+  let status = || -> Result<Value, Box<dyn Error>> {
+    json_output(&run(root.path(), &["interview", "status", &sid], "")?)
+  };
+  let before = status()?;
+  let request = {
+    let store = FjallEventStore::open(root.path())?;
+    let events = store.load_events(&sid)?;
+    let head = events.last().ok_or("missing source event")?;
+    let mut request = head.clone();
+    request.seq = head.seq.checked_add(1).ok_or("invalid sequence")?;
+    request.event_id = uuid::Uuid::now_v7().to_string();
+    request.idempotency_key = format!("interview export:{sid}:{}", request.seq);
+    request.event_type = "RawExportRequested".into();
+    request.prev_event_hash = None;
+    request.event_hash = None;
+    let path = root.path().join("clarity-export-interrupted.jsonl");
+    request.payload = json!({
+      "kind": "projection", "mode": "raw", "consent_granted": true,
+      "destination_path_hash": canonical_sha256(path.as_os_str().as_encoded_bytes()),
+      "source_seq": head.seq, "source_event_prefix_hash": head.event_hash,
+      "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
+    });
+    drop(store.append_acquiring_lock_sync_all(std::slice::from_ref(&request), &[])?);
+    request
+  };
+  let expected = json!([{
+    "request_event_id": request.event_id,
+    "destination_path_hash": request.payload["destination_path_hash"],
+    "source_seq": request.payload["source_seq"],
+  }]);
+  let pending = status()?;
+  assert_eq!(pending["data"]["pending_raw_exports"], expected);
+  assert_eq!(pending["last_seq"], before["last_seq"]);
+  assert_eq!(pending["data"]["question"], before["data"]["question"]);
+  assert!(pending["warnings"]
+    .to_string()
+    .contains("Raw export is unconfirmed"));
+
+  let denied = Command::new(CLI)
+    .env("CLARITY_FJALL_ROOT", root.path())
+    .args(["--json", "interview", "export", &sid, "--raw"])
+    .output()?;
+  assert_eq!(denied.status.code(), Some(9));
+  let rejected: Value = serde_json::from_slice(&denied.stderr)?;
+  assert_eq!(
+    rejected["error"]["error_code"],
+    "RawExportRequiresExplicitConsent"
+  );
+
+  run(root.path(), &["interview", "export", &sid], "")?;
+  let other = run(
+    root.path(),
+    &["interview", "export", &sid, "--raw", "--export-consent"],
+    "",
+  )?;
+  let report = json_output(&other)?;
+  let path = report["data"]["export_path"]
+    .as_str()
+    .ok_or("missing export path")?;
+  assert_eq!(export_answer_line(path)?["payload"]["answer"], FIRST_ANSWER);
+  assert_eq!(status()?["data"]["pending_raw_exports"], expected);
   Ok(())
 }
 

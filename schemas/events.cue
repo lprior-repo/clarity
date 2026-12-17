@@ -56,6 +56,7 @@ package schema
 	"RawExportRequested" |
 	"PrivacyConsentRecorded" |
 	"RawExportWritten" |
+	"RawExportFailed" |
 	"SanitizedExportWritten" |
 	"BdEmitStarted" |
 	"BdCreateRequested" |
@@ -144,6 +145,7 @@ package schema
 	"RawExportRequested" |
 	"PrivacyConsentRecorded" |
 	"RawExportWritten" |
+	"RawExportFailed" |
 	"SanitizedExportWritten"
 
 #BdTerminalEventType:

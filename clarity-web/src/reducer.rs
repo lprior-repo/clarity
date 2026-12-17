@@ -125,6 +125,7 @@ impl SessionState {
       | "ArtifactCompileRequested"
       | "RawExportRequested"
       | "RawExportWritten"
+      | "RawExportFailed"
       | "SanitizedExportWritten"
       | "JsonlProjectionWritten"
       | "JsonlProjectionFailed"
@@ -817,6 +818,7 @@ const ADMINISTRATIVE_DERIVATION_EVENTS: &[&str] = &[
   "ArtifactCompileRequested",
   "RawExportRequested",
   "RawExportWritten",
+  "RawExportFailed",
   "SanitizedExportWritten",
   "JsonlProjectionWritten",
   "JsonlProjectionFailed",
@@ -3122,6 +3124,7 @@ mod tests {
       "ArtifactCompileRequested",
       "RawExportRequested",
       "RawExportWritten",
+      "RawExportFailed",
       "SanitizedExportWritten",
       "JsonlProjectionWritten",
       "JsonlProjectionFailed",

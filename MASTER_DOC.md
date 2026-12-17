@@ -455,7 +455,7 @@ Errors printed in either human or JSON form shall include:
 | 4 | Hard gate failure | `GateScoreBelowThreshold`, missing required evidence |
 | 5 | Schema/artifact validation failure | CUE validation failed, KIRK16 invalid |
 | 6 | Lock/concurrency failure | `SessionLockAlreadyHeld`, `SessionLockOwnerMismatch` |
-| 7 | Storage/event or local tool setup failure | Fjall commit failure, event sequence conflict, `CueUnavailable` |
+| 7 | Storage/event, export, or local tool setup failure | Fjall commit failure, event sequence conflict, `ExportOutcomeUnknown`, `CueUnavailable` |
 | 8 | AI/provider failure | provider unavailable, invalid AI response after retries |
 | 9 | Security/privacy failure | secret detected, unsafe export path, raw consent missing |
 | 10 | `bd` emission failure | `BdUnavailable`, partial emission, key collision |
@@ -506,7 +506,7 @@ Unknown fields may be added only in minor-compatible schema versions. Required f
 |---|---|---|---|---|
 | `clarity interview start --profile <profile>` | Session id, profile, first question | `session_id`, `profile`, `state`, `question`, `lock_expires_at` | validation/lock/schema error + remediation | 0,2,5,6,7,9 |
 | `clarity interview resume <session_id>` | Current question or next required action | `state`, `next_action`, `gate_summary`, `lock_expires_at` | state/lock/recovery error | 0,3,6,7,11 |
-| `clarity interview status <session_id>` | State, gates, counts, artifacts, projection | `state`, `question_counts`, `gates`, `artifacts`, `projection_status`, `lock` | session/storage error | 0,7 |
+| `clarity interview status <session_id>` | State, gates, counts, artifacts, projection, unconfirmed effects | `state`, `question_counts`, `gates`, `artifacts`, `projection_status`, `lock`, `pending_raw_exports` | session/storage error | 0,7 |
 | `clarity interview answer <session_id> --expected-seq <seq>` | Next question or completion summary | `session_id`, `profile`, `state`, `question`, `question_counts`, `next_action`, `last_seq` | `ExpectedSequenceRequired`, `InvalidAnswer`, `StaleQuestion`, storage error | 0,2,3,7 |
 | `clarity interview revise <session_id> --question <index> --expected-seq <seq>` | New session id with the replaced answer | `revision_of`, `session_id`, `state`, `question_counts`, `last_seq` | `InvalidQuestion`, `InvalidAnswer`, `StaleQuestion`, storage error | 0,2,3,7 |
 | `clarity interview export <session_id>` | Export path and redaction summary | `export_path`, `raw`, `redaction_summary`, `source_seq` | privacy/path/projection error | 0,7,9,11 |
@@ -660,7 +660,7 @@ The reducer shall not transition to `SpecComplete` unless all SpecComplete accep
 | `beads generate` | artifact-ready states, not degraded | `BeadGenerationRequested` | generate local enhanced bead artifacts | `EnhancedBeadsGenerated`, `EnhancedBeadsValidated` | `SpecComplete` only if all gates/reviewers/artifacts pass | `SchemaValidationFailed`, `ArtifactGenerationIncomplete`, `CueUnavailable` |
 | `beads emit` | `SpecComplete` | `BdEmitStarted`, `BdCreateRequested` per missing bead before each create | `bd create` shell command | `BdBeadCreated`, `BdBeadSkippedExisting`, `BdEmitPartial`, `BdEmitCompleted`, `BdEmitFailed` | `SpecComplete` | `RawExportRequiresExplicitConsent`, `BdKeyCollision`, `BdUnavailable` |
 | `interview abort` | any non-terminal | `InterviewAborted`, `SessionLockReleased` | none | none | `Aborted` | `SessionLockOwnerMismatch` |
-| `interview export` | any state with committed events | `RawExportRequested` for raw export; none for sanitized unless export audit enabled | write export file | `RawExportWritten` or `SanitizedExportWritten` | unchanged | `RawExportRequiresExplicitConsent`, `UnsafePathRejected` |
+| `interview export` | any state with committed events | `RawExportRequested` for raw export; none for sanitized unless export audit enabled | write export file | `RawExportWritten`, `SanitizedExportWritten`, or `RawExportFailed` for a known failure before publication | unchanged | `RawExportRequiresExplicitConsent`, `UnsafePathRejected`, `ExportWriteFailed`, `ExportOutcomeUnknown` |
 
 ### 8A.3 Stuck-Case Rules
 
@@ -1563,6 +1563,8 @@ Silent redb reuse is forbidden.
 
 `RawExportWritten`
 
+`RawExportFailed`
+
 `SanitizedExportWritten`
 
 ### bd Events
@@ -1728,7 +1730,7 @@ Recovery shall be deterministic from Fjall canonical state. The system shall nev
 | After `EnhancedBeadsGenerated` before `EnhancedBeadsValidated` | generated artifacts without validation | run schema validation; append pass/fail | no `SpecComplete` until validated |
 | After Fjall canonical commit before JSONL projection | canonical seq ahead of projection | mark projection out of sync; offer rebuild | canonical state preserved |
 | During sanitized export file write | export temp file may exist | delete or ignore temp file; retry export from canonical state | unchanged |
-| During raw export after consent | consent event exists, no raw export terminal event | require re-confirmation unless export destination is identical and temp file is absent | unchanged |
+| During raw export after consent | `RawExportRequested` without matching `RawExportWritten` or `RawExportFailed` | report the unconfirmed attempt in status; inspect existing private files before starting another export, which requires fresh consent | unchanged |
 | After `BdCreateRequested` before `bd create` starts | request exists, no terminal event | scan bd by `Clarity-Bead-Key`; create if absent; terminal event records outcome | `SpecComplete` preserved |
 | During `bd create` | request exists, no terminal event | scan bd before retry; never blindly create duplicate | `SpecComplete` preserved; emission may be partial |
 | After `bd create` succeeds before terminal event commit | bd issue may exist, no mapping | scan by key/content hash; append `BdBeadCreated` or collision error | `SpecComplete` preserved |
@@ -2030,6 +2032,10 @@ The Rust error enum should include at least these variants.
 ### Security and Export Errors
 
 `RawExportRequiresExplicitConsent { session_id }`
+
+`ExportWriteFailed`: no final export file was published by this attempt.
+
+`ExportOutcomeUnknown`: the export file was published but directory sync or the completion receipt was not confirmed. Inspect the destination and current status before retrying.
 
 `RedactionPolicyViolation { export_event_id, detector, match_count }`
 

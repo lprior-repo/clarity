@@ -12,6 +12,7 @@ use bead::validate_requirement;
 use clarity_web::domain::assessment::{self, round_score, Assessment};
 use clarity_web::domain::error::ClarityError;
 use clarity_web::domain::newtypes::SessionId;
+use clarity_web::domain::paths::SafeExportPath;
 use clarity_web::domain::pme_adapter::{self, PmeEvidence};
 use clarity_web::domain::HolePunchingResults;
 use clarity_web::input::read_answer_line;
@@ -22,6 +23,7 @@ use clarity_web::server::Phase;
 use clarity_web::storage::canonical_sha256;
 use clarity_web::storage::safe_paths::{export_path, project_root};
 use clarity_web::storage::{session_projection, SessionLockGuard};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -224,6 +226,7 @@ fn validate_interview_suffix(
                 | "JsonlProjectionFailed"
                 | "RawExportRequested"
                 | "RawExportWritten"
+                | "RawExportFailed"
                 | "SanitizedExportWritten"
             )
           })
@@ -291,6 +294,7 @@ fn is_loadable_artifact(event_type: &str) -> bool {
       | "SessionLockRefreshed"
       | "RawExportRequested"
       | "RawExportWritten"
+      | "RawExportFailed"
       | "SanitizedExportWritten"
       | "JsonlProjectionWritten"
       | "JsonlProjectionFailed"
@@ -533,19 +537,11 @@ pub fn summary(
     ),
     _ => format!("Run clarity spec compile {id} to view your private draft."),
   };
-  let mut human = format!(
+  let human = format!(
     "{id}  {state}  {count}/{} answered\n{action}",
     QUESTIONS.len()
   );
-  if cmd == "interview status" {
-    let _ = write!(human, "\nSanitized JSONL: {projection_label}");
-    if !bead::pending_creates(events).is_empty() {
-      warnings.push(format!(
-        "Beads creation is unconfirmed. Retry 'clarity beads emit {id} --privacy-consent' in the same Beads database."
-      ));
-    }
-  }
-  Ok(CliOutput {
+  let mut out = CliOutput {
     command: cmd,
     session_id: Some(id.into()),
     state: Some(state),
@@ -565,7 +561,21 @@ pub fn summary(
     }),
     warnings,
     human,
-  })
+  };
+  if cmd == "interview status" {
+    let _ = write!(out.human, "\nSanitized JSONL: {projection_label}");
+    if !bead::pending_creates(events).is_empty() {
+      out.warnings.push(format!(
+        "Beads creation is unconfirmed. Retry 'clarity beads emit {id} --privacy-consent' in the same Beads database."
+      ));
+    }
+    let pending = pending_raw_exports(events);
+    if !pending.is_empty() {
+      out.warnings.push("Raw export is unconfirmed. Inspect existing clarity-export-*.jsonl files in the session database directory before creating another private copy.".into());
+    }
+    out.data["pending_raw_exports"] = Value::Array(pending);
+  }
+  Ok(out)
 }
 
 fn read_answer(
@@ -1049,12 +1059,12 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
       .join(format!("clarity-export-{}.jsonl", Uuid::new_v4())),
   )
   .map_err(|e| unsafe_path_failure(EXPORT, id, &e))?;
-  let (redaction, mut meta) = export_metadata(id, &all, &events, &path, raw)?;
+  let (redaction, meta) = export_metadata(id, &all, &events, &path, raw)?;
   let source_seq = meta["source_seq"].clone();
   publish_export(
     &store,
     decision,
-    &mut meta,
+    meta,
     || {
       let digest = all
         .last()
@@ -1062,7 +1072,7 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
         .ok_or_else(|| std::io::Error::other("missing export source digest"))?;
       session_projection::write_export(&path, id, digest, events.iter().copied(), raw)
     },
-    id,
+    &path,
   )?;
   let committed = load(&store, EXPORT, id)?;
   let mut out = summary_with_live_lock(&store, EXPORT, id, &committed)?;
@@ -1084,13 +1094,13 @@ fn export_metadata(
   id: &str,
   all: &[EventEnvelope],
   events: &[&EventEnvelope],
-  path: &clarity_web::domain::paths::SafeExportPath,
+  path: &SafeExportPath,
   raw: bool,
 ) -> Result<(Value, Value), CliFailure> {
   let head = all
     .last()
     .ok_or_else(|| failure(EXPORT, id, 7, "InvalidHistory", "Missing export source"))?;
-  let mut by_class: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+  let mut by_class = BTreeMap::new();
   for event in events {
     tally_export_secrets(&event.payload, &mut by_class);
   }
@@ -1111,7 +1121,7 @@ fn export_metadata(
   ))
 }
 
-fn tally_export_secrets(value: &Value, tally: &mut std::collections::BTreeMap<u8, usize>) {
+fn tally_export_secrets(value: &Value, tally: &mut BTreeMap<u8, usize>) {
   match value {
     Value::String(text) => {
       for finding in clarity_web::redaction::scan(text) {
@@ -1128,44 +1138,133 @@ fn tally_export_secrets(value: &Value, tally: &mut std::collections::BTreeMap<u8
   }
 }
 
+fn pending_raw_exports(events: &[EventEnvelope]) -> Vec<Value> {
+  let mut pending = BTreeMap::new();
+  for event in events {
+    let requested = match event.event_type.as_str() {
+      "RawExportRequested" => true,
+      "RawExportWritten" | "RawExportFailed" => false,
+      _ => continue,
+    };
+    let (Some(destination), Some(source)) = (
+      event.payload["destination_path_hash"].as_str(),
+      event.payload["source_event_prefix_hash"].as_str(),
+    ) else {
+      continue;
+    };
+    let key = (destination, source);
+    if requested {
+      pending.insert(key, event);
+    } else {
+      pending.remove(&key);
+    }
+  }
+  pending
+    .into_values()
+    .map(|request| {
+      json!({
+        "request_event_id": request.event_id,
+        "destination_path_hash": request.payload["destination_path_hash"],
+        "source_seq": request.payload["source_seq"],
+      })
+    })
+    .collect()
+}
+
+struct ExportReceipt<'a> {
+  request: &'a EventEnvelope,
+  event: EventEnvelope,
+  path: &'a SafeExportPath,
+  state: &'static str,
+}
+
+impl ExportReceipt<'_> {
+  fn failure(&self, code: &'static str, message: &str) -> CliFailure {
+    let mut error = failure(EXPORT, &self.request.session_id, 7, code, message);
+    error.state = Some(self.state);
+    error.last_seq = self.request.seq;
+    error.evidence_event_ids.push(self.request.event_id.clone());
+    error
+  }
+
+  fn unconfirmed(&self, source: impl std::fmt::Display) -> CliFailure {
+    let mut error = self.failure(
+      "ExportOutcomeUnknown",
+      &format!(
+        "Export to {:?} may already exist, but completion was not confirmed: {source}",
+        self.path.as_str()
+      ),
+    );
+    error.remediation = Some("Inspect the destination and interview status before creating another export. Treat any existing raw file as private.".into());
+    error
+  }
+
+  fn append(&mut self, lock: &mut SessionLockGuard<'_>) -> Result<(), FjallStoreError> {
+    self.event.created_at = chrono::Utc::now().to_rfc3339();
+    lock.append_refreshing(std::slice::from_ref(&self.event), &[])
+  }
+
+  fn write_failed(mut self, lock: &mut SessionLockGuard<'_>, error: &std::io::Error) -> CliFailure {
+    let mut failure = self.failure(
+      "ExportWriteFailed",
+      &format!("No final file was published by this export: {error}"),
+    );
+    failure.remediation = Some("Check free space and permissions in the session database directory before retrying. A new raw export requires explicit consent.".into());
+    if self.request.event_type == "RawExportRequested" {
+      self.event.event_type = "RawExportFailed".into();
+      if let Err(audit_error) = self.append(lock) {
+        failure.remediation = Some(format!("Could not record the failed raw export: {audit_error}. Check interview status before retrying; a new raw export requires explicit consent."));
+      }
+    }
+    failure
+  }
+
+  fn record(
+    mut self,
+    lock: &mut SessionLockGuard<'_>,
+    outcome: Result<session_projection::FileReceipt, session_projection::PublishError>,
+  ) -> Result<(), CliFailure> {
+    use session_projection::PublishError;
+    match outcome {
+      Ok(file) => {
+        self.event.payload["content_hash"] = json!(file.content_hash);
+        self.event.payload["size_bytes"] = json!(file.size_bytes);
+        self.append(lock).map_err(|error| self.unconfirmed(error))
+      }
+      Err(error @ PublishError::AfterPublish(_)) => Err(self.unconfirmed(error)),
+      Err(PublishError::BeforePublish(error)) => Err(self.write_failed(lock, &error)),
+    }
+  }
+}
+
 fn publish_export(
   store: &FjallEventStore,
-  mut decision: clarity_web::reducer::ReducerDecision,
-  meta: &mut Value,
-  write: impl FnOnce() -> std::io::Result<session_projection::FileReceipt>,
-  id: &str,
+  mut decision: ReducerDecision,
+  meta: Value,
+  write: impl FnOnce() -> Result<session_projection::FileReceipt, session_projection::PublishError>,
+  path: &SafeExportPath,
 ) -> Result<(), CliFailure> {
-  let mut written = decision.post_effect_events.pop().ok_or_else(|| {
-    storage_failure(
-      EXPORT,
-      Some(id.into()),
-      "Missing export receipt plan".into(),
-    )
-  })?;
-  if let Some(request) = decision
-    .pre_effect_events
-    .iter_mut()
-    .find(|event| event.event_type == "RawExportRequested")
-  {
+  let invalid_plan = || storage_failure(EXPORT, None, "Invalid export audit plan".into());
+  let [request] = decision.pre_effect_events.as_mut_slice() else {
+    return Err(invalid_plan());
+  };
+  let mut event = decision.post_effect_events.pop().ok_or_else(invalid_plan)?;
+  if request.event_type == "RawExportRequested" {
     request.payload = meta.clone();
     request.payload["consent_granted"] = json!(true);
   }
+  event.payload = meta;
+  let id = &request.session_id;
   let mut lock = store
-    .append_acquiring_lock_sync_all(&decision.pre_effect_events, &[])
+    .append_acquiring_lock_sync_all(std::slice::from_ref(request), &[])
     .map_err(|e| super::write_failure(EXPORT, id, &e))?;
-  let result = write().map_err(|e| {
-    let mut error = storage_failure(EXPORT, Some(id.into()), e.to_string());
-    error.state = Some(decision.result_state.as_str());
-    error.last_seq = decision.pre_effect_events.last().map_or(0, |request| request.seq);
-    error.remediation = Some("Check free space and permissions under CLARITY_FJALL_ROOT and retry the export. For raw export, explicitly grant consent again.".into());
-    error
-  }).and_then(|file| {
-    written.created_at = chrono::Utc::now().to_rfc3339();
-    meta["content_hash"] = json!(file.content_hash);
-    meta["size_bytes"] = json!(file.size_bytes);
-    written.payload = std::mem::take(meta);
-    lock.append_refreshing(&[written], &[]).map_err(|e| super::write_failure(EXPORT, id, &e))
-  });
+  let receipt = ExportReceipt {
+    request,
+    event,
+    path,
+    state: decision.result_state.as_str(),
+  };
+  let result = receipt.record(&mut lock, write());
   refresh_projection(store, id, Some(&mut lock));
   result
 }
@@ -3045,7 +3144,7 @@ mod tests {
   }
 
   #[test]
-  fn failed_export_publication_keeps_raw_request_without_claiming_success(
+  fn failed_export_publication_closes_raw_request_without_claiming_success(
   ) -> Result<(), Box<dyn std::error::Error>> {
     use clarity_web::reducer::{Command, ValidatedInput};
     let dir = tempfile::tempdir()?;
@@ -3061,7 +3160,7 @@ mod tests {
       .ok_or("missing sealed source hash")?;
     let root = project_root(dir.path())?;
     let target = export_path(&root, root.as_path().join("clarity-export-blocked.jsonl"))?;
-    let mut meta = export_metadata(id, &all, &[&all[0]], &target, true)
+    let meta = export_metadata(id, &all, &[&all[0]], &target, true)
       .unwrap()
       .1;
     let (_, decision) = accepted_decision(
@@ -3080,7 +3179,7 @@ mod tests {
     let error = publish_export(
       &store,
       decision,
-      &mut meta,
+      meta,
       || {
         let log = store.load_events(id).unwrap();
         let request = log.last().expect("committed request before I/O");
@@ -3089,13 +3188,28 @@ mod tests {
         std::fs::create_dir(target.as_path())?;
         session_projection::write_export(&target, id, source_hash, &all, true)
       },
-      id,
+      &target,
     )
     .unwrap_err();
     assert_eq!(error.exit_code, 7);
+    assert_eq!(error.error_code, "ExportWriteFailed");
     assert_eq!(error.state, Some("Interviewing"));
     let log = store.load_events(id)?;
     assert!(log.iter().all(|e| e.event_type != "RawExportWritten"));
+    let request = log
+      .iter()
+      .find(|e| e.event_type == "RawExportRequested")
+      .ok_or("missing request")?;
+    let failed = log
+      .iter()
+      .find(|e| e.event_type == "RawExportFailed")
+      .ok_or("missing failure receipt")?;
+    assert_eq!(
+      failed.payload["destination_path_hash"],
+      request.payload["destination_path_hash"]
+    );
+    assert!(failed.payload.get("content_hash").is_none());
+    assert!(pending_raw_exports(&log).is_empty());
     assert!(
       target.as_path().is_dir(),
       "unrelated destination is not clobbered"
