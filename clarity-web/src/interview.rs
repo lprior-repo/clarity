@@ -359,10 +359,14 @@ pub fn refresh_projection(
   }
 }
 
+fn shell_arg(value: &str) -> String {
+  format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn rebuild_command(id: &str) -> String {
   format!(
-    "clarity interview resume '{}' --rebuild-projection",
-    id.replace('\'', "'\\''")
+    "clarity interview resume {} --rebuild-projection",
+    shell_arg(id)
   )
 }
 
@@ -942,28 +946,20 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
 }
 
 /// List sessions one page at a time, ordered by recency, with an opaque cursor.
-///
-/// # Pagination caveat (F11)
-///
-/// The cursor is a snapshot-less offset over the recency-ordered head log: a
-/// session whose head advances between two `sessions list` calls can cross the
-/// page boundary and vanish from the listing until it is re-fetched. This is
-/// inherent to cursor pagination without a stable snapshot; re-listing from the
-/// start converges.
 pub fn list(limit: usize, after: Option<&str>) -> Output {
   const CMD: &str = "sessions list";
   let store = open_store(CMD, None)?;
   let page = if after.is_some_and(|token| {
-    !token
-      .split_once("/clarity-")
-      .is_some_and(|(_, id)| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
+    token
+      .split_once('/')
+      .is_none_or(|(_, id)| id.parse::<SessionId>().is_err())
   }) {
-    Err(super::FjallStoreError::InvalidPage)
+    Err(FjallStoreError::InvalidPage)
   } else {
     store.session_page(limit, after)
   };
   let (heads, next) = page.map_err(|e| {
-    if matches!(e, super::FjallStoreError::InvalidPage) {
+    if matches!(e, FjallStoreError::InvalidPage) {
       let mut err = failure(
         CMD,
         "",
@@ -1001,7 +997,8 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
   if let Some(cursor) = &next {
     let _ = write!(
       human,
-      "More sessions: clarity sessions list --limit {limit} --after {cursor}"
+      "More sessions: clarity sessions list --limit {limit} --after {}",
+      shell_arg(cursor),
     );
   } else {
     human.truncate(human.trim_end().len());

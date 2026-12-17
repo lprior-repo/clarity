@@ -18,7 +18,7 @@ use std::{
   sync::{LazyLock, Mutex},
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -88,18 +88,22 @@ pub fn artifact_kind_for_event(event_type: &str) -> Option<u8> {
 const MAX_SNAPSHOT_VALUE_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_SCHEMA_VERSION: &str = "1.0.0";
 
-fn valid_cursor(cursor: &str) -> bool {
-  let Some((stamp, id)) = cursor.split_once('/') else {
-    return false;
-  };
-  cursor.len() <= 512
-    && !id.is_empty()
-    && !id.contains('/')
-    && !id.chars().any(char::is_whitespace)
-    && chrono::DateTime::parse_from_rfc3339(stamp).is_ok_and(|instant| {
+fn parse_cursor(cursor: &str) -> Result<(DateTime<Utc>, &str), FjallStoreError> {
+  if cursor.len() > 512 {
+    return Err(FjallStoreError::InvalidPage);
+  }
+  let (stamp, id) = cursor
+    .split_once('/')
+    .filter(|(_, id)| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .ok_or(FjallStoreError::InvalidPage)?;
+  let instant = DateTime::parse_from_rfc3339(stamp)
+    .ok()
+    .filter(|instant| {
       instant.offset().local_minus_utc() == 0
-        && instant.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, stamp.ends_with('Z')) == stamp
+        && instant.to_rfc3339_opts(SecondsFormat::AutoSi, stamp.ends_with('Z')) == stamp
     })
+    .ok_or(FjallStoreError::InvalidPage)?;
+  Ok((instant.to_utc(), id))
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -1598,9 +1602,10 @@ impl FjallEventStore {
     limit: usize,
     after: Option<&str>,
   ) -> Result<(Vec<EventEnvelope>, Option<String>), FjallStoreError> {
-    if !(1..=1000).contains(&limit) || after.is_some_and(|s| !valid_cursor(s)) {
+    if !(1..=1000).contains(&limit) {
       return Err(FjallStoreError::InvalidPage);
     }
+    let after = after.map(parse_cursor).transpose()?;
     // Keys group each session by hash, then sequence. Walking backwards selects
     // the latest event once. Keep only one page in memory, never the transcripts.
     let mut page = BTreeMap::new();
@@ -1616,12 +1621,17 @@ impl FjallEventStore {
         continue;
       }
       previous = Some(event.session_id.clone());
-      let cursor = format!("{}/{}", event.created_at, event.session_id);
-      if after.is_some_and(|upper| cursor.as_str() >= upper) {
+      let at = DateTime::parse_from_rfc3339(&event.created_at)
+        .map_err(|_| FjallStoreError::StorageCorruptionDetected {
+          seq: event.seq,
+          reason: "invalid session head timestamp".into(),
+        })?
+        .to_utc();
+      if after.is_some_and(|upper| (at, event.session_id.as_str()) >= upper) {
         continue;
       }
       event.payload = serde_json::Value::Null;
-      page.insert(cursor, event);
+      page.insert((at, std::mem::take(&mut event.session_id)), event);
       if page.len() > limit {
         more = true;
         page.pop_first();
@@ -1630,8 +1640,16 @@ impl FjallEventStore {
     let next = page
       .first_key_value()
       .filter(|_| more)
-      .map(|(cursor, _)| cursor.clone());
-    Ok((page.into_values().rev().collect(), next))
+      .map(|((at, id), _)| format!("{}/{id}", at.to_rfc3339_opts(SecondsFormat::AutoSi, true)));
+    let heads = page
+      .into_iter()
+      .rev()
+      .map(|((_, id), mut event)| {
+        event.session_id = id;
+        event
+      })
+      .collect();
+    Ok((heads, next))
   }
 
   /// Load all events for a session and verify the tamper-evident invariants.

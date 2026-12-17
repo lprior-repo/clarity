@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::{error::Error, path::Path, process::Command, sync::Barrier};
 
 type TestResult = Result<(), Box<dyn Error>>;
+const CLI: &str = env!("CARGO_BIN_EXE_clarity-web");
 const SESSION: &str = "clarity-recovery-test";
 
 fn event(seq: u64, id: &str) -> Result<EventEnvelope, FjallStoreError> {
@@ -36,9 +37,114 @@ fn seal_chain(events: Vec<EventEnvelope>) -> Result<Vec<EventEnvelope>, FjallSto
 }
 
 fn cli(root: &Path) -> Command {
-  let mut child = Command::new(env!("CARGO_BIN_EXE_clarity-web"));
+  let mut child = Command::new(CLI);
   child.env("CLARITY_FJALL_ROOT", root).arg("--json");
   child
+}
+
+fn listing_store(sessions: &[(&str, &str)]) -> Result<tempfile::TempDir, Box<dyn Error>> {
+  let root = tempfile::tempdir()?;
+  {
+    let store = FjallEventStore::open(root.path())?;
+    for &(id, stamp) in sessions {
+      store.append_event_sync_all(&EventEnvelope {
+        session_id: id.into(),
+        created_at: stamp.into(),
+        idempotency_key: format!("interview start:{id}:1"),
+        ..event(1, "start")?
+      })?;
+    }
+  }
+  Ok(root)
+}
+
+fn list_page(root: &Path, limit: &str, after: Option<&str>) -> Result<Value, Box<dyn Error>> {
+  let mut command = cli(root);
+  command.args(["sessions", "list", "--limit", limit]);
+  if let Some(after) = after {
+    command.args(["--after", after]);
+  }
+  let output = command.output()?;
+  assert_eq!(
+    output.status.code(),
+    Some(0),
+    "{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[test]
+fn listing_pages_by_instant_then_session_id() -> TestResult {
+  const FRACTIONAL: &str = "clarity-00000000-0000-4000-8000-000000000001";
+  const WHOLE_A: &str = "clarity-00000000-0000-4000-8000-000000000002";
+  const WHOLE_B: &str = "clarity-00000000-0000-4000-8000-000000000003";
+  const EARLIER: &str = "clarity-00000000-0000-4000-8000-000000000004";
+  let expected = [
+    (FRACTIONAL, "2026-06-21T00:00:00.125Z"),
+    (WHOLE_B, "2026-06-20T23:00:00-01:00"),
+    (WHOLE_A, "2026-06-21T00:00:00Z"),
+    (EARLIER, "2026-06-21T00:59:59.999+01:00"),
+  ];
+  let root = listing_store(&[expected[2], expected[3], expected[0], expected[1]])?;
+  let mut cursor = None;
+  for (index, &(id, stamp)) in expected.iter().enumerate() {
+    let output = list_page(root.path(), "1", cursor.as_deref())?;
+    let data = &output["data"];
+    assert_eq!(
+      data["sessions"],
+      json!([{
+        "session_id": id, "state": "Interviewing", "last_seq": 1, "updated_at": stamp,
+      }])
+    );
+    cursor = data["next_cursor"].as_str().map(str::to_owned);
+    assert_eq!(cursor.is_some(), index + 1 < expected.len());
+  }
+
+  let legacy_cursor = format!("2026-06-21T00:00:00+00:00/{WHOLE_B}");
+  let page = list_page(root.path(), "1", Some(&legacy_cursor))?;
+  assert_eq!(page["data"]["sessions"][0]["session_id"], WHOLE_A);
+  Ok(())
+}
+
+#[test]
+fn printed_listing_cursor_round_trips_a_non_uuid_session() -> TestResult {
+  const LEGACY: &str = "clarity-legacy's/backup";
+  let root = listing_store(&[
+    (LEGACY, "2026-06-21T00:00:00Z"),
+    (SESSION, "2026-06-20T00:00:00Z"),
+  ])?;
+  let listed = list_page(root.path(), "1", None)?;
+  assert_eq!(listed["data"]["sessions"][0]["session_id"], LEGACY);
+  let cursor = listed["data"]["next_cursor"]
+    .as_str()
+    .ok_or("missing next cursor")?;
+
+  let text = Command::new(CLI)
+    .env("CLARITY_FJALL_ROOT", root.path())
+    .args(["sessions", "list", "--limit", "1"])
+    .output()?;
+  assert_eq!(text.status.code(), Some(0));
+  let command = std::str::from_utf8(&text.stdout)?
+    .lines()
+    .find_map(|line| line.strip_prefix("More sessions: "))
+    .ok_or("missing continuation command")?;
+  let args = shlex::split(command).ok_or("invalid shell quoting")?;
+  assert_eq!(
+    args,
+    ["clarity", "sessions", "list", "--limit", "1", "--after", cursor]
+  );
+  let continued = cli(root.path()).args(&args[1..]).output()?;
+  assert_eq!(
+    continued.status.code(),
+    Some(0),
+    "{}",
+    String::from_utf8_lossy(&continued.stderr)
+  );
+  let page: Value = serde_json::from_slice(&continued.stdout)?;
+  assert_eq!(page["data"]["sessions"][0]["session_id"], SESSION);
+  assert!(page["data"]["next_cursor"].is_null());
+  Ok(())
 }
 
 #[test]

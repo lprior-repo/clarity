@@ -41,7 +41,7 @@ scripts/clarity-plan --resume SESSION_ID --output "$HOME/continued-plan"
 
 The printed resume command includes your output path. At an answer prompt, `/pause` exits 0, end of input before a complete line exits 3 without saving a partial answer, and Ctrl-C exits 130. LF and CRLF line endings don't count against the 64 KiB limit. If a write returns `CommitOutcomeUnknown` (exit 7), check `interview status SESSION_ID` before retrying. The new answer may already be present.
 
-Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Pass the returned `next_cursor` unchanged to `--after` for the next page. A malformed cursor returns `InvalidPage` and exit code 2.
+Session listings show the 100 most recently updated sessions by default. Use `sessions list --limit 25` to change the page size (1 to 1000). Copy the printed continuation command or pass the JSON `next_cursor` unchanged to `--after`. A malformed cursor returns `InvalidPage` and exit code 2. Listings use the latest saved state on each call; start again without `--after` to see sessions updated while you were paging.
 
 If you see a stale question warning, resume before answering again. A second terminal may have saved an answer. The runner checks the displayed sequence number before appending. A mismatched sequence returns `StaleQuestion` with exit code 3. Scripts using the binary directly must pass `--expected-seq` with the `last_seq` from `--json interview resume`.
 

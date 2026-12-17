@@ -46,10 +46,6 @@ const SESSION_POOL: [&str; 8] = [
   "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
 ];
 
-/// Stamps that round-trip through `chrono::DateTime::parse_from_rfc3339` +
-/// `to_rfc3339_opts(AutoSi, true)` unchanged (required by `valid_cursor`,
-/// `fjall_event_store.rs:22-33`), same length so lexicographic order equals
-/// chronological order for `session_page` cursor comparison.
 const STAMP_POOL: [&str; 5] = [
   "2026-01-01T00:00:00Z",
   "2026-02-01T00:00:00Z",
