@@ -225,7 +225,7 @@ fn run_cli(cli: Cli, interrupt: &CancellationToken) -> Result<CliOutput, CliFail
     Commands::Interview { command } => run_interview(command, interrupt),
     Commands::Gates { command } => run_gates(command),
     Commands::Spec { command } => run_spec(command),
-    Commands::Beads { command } => run_beads(command),
+    Commands::Beads { command } => run_beads(command, interrupt),
     Commands::Sessions { command } => run_sessions(command),
   }
 }
@@ -345,13 +345,16 @@ fn run_spec(command: SpecCommand) -> Result<CliOutput, CliFailure> {
   }
 }
 
-fn run_beads(command: BeadsCommand) -> Result<CliOutput, CliFailure> {
+fn run_beads(
+  command: BeadsCommand,
+  interrupt: &CancellationToken,
+) -> Result<CliOutput, CliFailure> {
   match command {
     BeadsCommand::Generate { session_id } => interview::bead::generate(&session_id),
     BeadsCommand::Emit {
       session_id,
       privacy_consent,
-    } => interview::bead::emit(&session_id, privacy_consent),
+    } => interview::bead::emit(&session_id, privacy_consent, interrupt),
   }
 }
 

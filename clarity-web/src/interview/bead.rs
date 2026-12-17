@@ -4,9 +4,14 @@ use super::{
   Output, Value,
 };
 use std::collections::BTreeMap;
+use tokio_util::sync::CancellationToken;
+
+mod process;
 
 const CMD: &str = "beads generate";
 const EMIT: &str = "beads emit";
+const RETRY_SAME_TRACKER: &str =
+  "Retry in the same Beads database. Clarity checks the issue key before creating again.";
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
 const TASK: &str = "scenario";
 const TEST: &str = "moon run clarity-web:test";
@@ -408,24 +413,24 @@ fn parse_bd<T: serde::de::DeserializeOwned>(
 }
 
 fn run_bd<T: serde::de::DeserializeOwned>(
-  id: &str,
+  ctx: &EmitCtx<'_>,
   operation: &str,
   args: &[&str],
 ) -> Result<T, CliFailure> {
-  let output = std::process::Command::new("bd")
-    .arg(operation)
-    .args(args)
-    .arg("--json")
-    .output()
-    .map_err(|error| bd_unavailable(id, operation, &format!("could not start: {error}")))?;
-  if !output.status.success() {
+  let (status, stdout) = tokio::runtime::Handle::current().block_on(process::run(
+    ctx.id,
+    operation,
+    args,
+    ctx.interrupt,
+  ))?;
+  if !status.success() {
     return Err(bd_unavailable(
-      id,
+      ctx.id,
       operation,
-      &format!("process failed ({})", output.status),
+      &format!("process failed ({status})"),
     ));
   }
-  parse_bd(id, operation, &output.stdout)
+  parse_bd(ctx.id, operation, &stdout)
 }
 
 /// Append one bd-emission event envelope with the §19A.6 payload and a
@@ -441,15 +446,19 @@ fn bd_event(id: &str, seq: u64, event_type: &str, state: &str, payload: Value) -
   event
 }
 
-fn scan_bd_by_key(id: &str, local_bead_id: &str) -> Result<Vec<BdIssue>, CliFailure> {
+fn scan_bd_by_key(ctx: &EmitCtx<'_>, local_bead_id: &str) -> Result<Vec<BdIssue>, CliFailure> {
   let mut matches: Vec<BdIssue> = run_bd(
-    id,
+    ctx,
     "list",
     &["--all", "--limit", "0", "--desc-contains", local_bead_id],
   )?;
   matches.retain(|issue| issue.has_key(local_bead_id));
   if matches.iter().any(|issue| !issue.has_id()) {
-    return Err(bd_unavailable(id, "list", "matching issue has no valid ID"));
+    return Err(bd_unavailable(
+      ctx.id,
+      "list",
+      "matching issue has no valid ID",
+    ));
   }
   Ok(matches)
 }
@@ -604,6 +613,7 @@ struct EmitCtx<'a> {
   guard: clarity_web::storage::fjall_event_store::SessionLockGuard<'a>,
   id: &'a str,
   seq: u64,
+  interrupt: &'a CancellationToken,
 }
 
 impl EmitCtx<'_> {
@@ -706,7 +716,7 @@ fn bd_create_branch(
     failed: Vec::new(),
   };
   let created = run_bd(
-    ctx.id,
+    ctx,
     "create",
     &[
       title,
@@ -728,6 +738,7 @@ fn bd_create_branch(
         .created
         .push(json!({"bd_id": bd_id, "local_bead_id": bundle.local_bead_id}));
     }
+    Err(error) if error.exit_code == 130 => return Err(error),
     Err(e) => {
       counts.failed.push(
         json!({"error": e.error_code, "message": e.message, "local_bead_id": bundle.local_bead_id}),
@@ -828,7 +839,8 @@ fn reconcile_bd_issue(
   [consent, started]: &[EventEnvelope; 2],
   history: &[EventEnvelope],
 ) -> Result<EmitCounts, CliFailure> {
-  let matches = scan_bd_by_key(ctx.id, &bundle.local_bead_id)?;
+  let matches = scan_bd_by_key(ctx, &bundle.local_bead_id)?;
+  process::checkpoint(ctx.id, ctx.interrupt)?;
   let key = (bundle.local_bead_id.as_str(), bundle.content_hash.as_str());
   let pending = pending_creates(history).get(&key).copied();
   match matches.as_slice() {
@@ -900,18 +912,35 @@ fn finish_bd_emission(
   }
 }
 
-pub fn emit(id: &str, consent: bool) -> Output {
-  emit_at(&super::trusted_schema_root(), id, consent)
+fn interrupted_checkpoint(
+  mut failure: CliFailure,
+  state: &'static str,
+  events: &[EventEnvelope],
+) -> CliFailure {
+  failure.state = Some(state);
+  failure.last_seq = events.last().map_or(0, |event| event.seq);
+  failure
+}
+
+pub fn emit(id: &str, consent: bool, interrupt: &CancellationToken) -> Output {
+  emit_at(&super::trusted_schema_root(), id, consent, interrupt)
 }
 
 /// Body of [`emit`] with the trust root injected so tests can stage a regressed
 /// schema. The manifest check runs before consent, session lookup, or any bd call.
-fn emit_at(root: &super::SchemaRoot, id: &str, consent: bool) -> Output {
+fn emit_at(
+  root: &super::SchemaRoot,
+  id: &str,
+  consent: bool,
+  interrupt: &CancellationToken,
+) -> Output {
   super::verify_schema_manifest_at(root, EMIT, id)?;
   let all = complete_answers(EMIT, id)?;
   let events = super::repair::effective_interview(&all);
   let state_str = emit_consent_gate(id, &all, consent)?;
   let bundle = validated_bundle(EMIT, id, &events)?;
+  process::checkpoint(id, interrupt)
+    .map_err(|error| interrupted_checkpoint(error, state_str, &all))?;
   let store = super::open_store(EMIT, Some(id.to_string()))?;
   // §18A.1: bd_mappings conflict blocking. A corrupt durable mapping record
   // blocks the emit fail-closed; a mapping whose content hash disagrees with
@@ -946,11 +975,13 @@ fn emit_at(root: &super::SchemaRoot, id: &str, consent: bool) -> Output {
     guard: lock_guard,
     id,
     seq: seq0 + 2,
+    interrupt,
   };
   let result = finish_bd_emission(&mut ctx, state_str, &bundle, &pair, &all);
   super::refresh_projection(&store, id, Some(&mut ctx.guard));
   drop(ctx);
   let (counts, mut data) = result.map_err(|error| match store.load_events(id) {
+    Ok(committed) if error.exit_code == 130 => interrupted_checkpoint(error, state_str, &committed),
     Ok(committed) => super::bind_failure(error, &committed),
     Err(_) => error,
   })?;
@@ -984,10 +1015,7 @@ fn emit_at(root: &super::SchemaRoot, id: &str, consent: bool) -> Output {
       "BdEmissionPartialFailure",
       &format!("Issue creation was not confirmed: {detail}."),
     );
-    error.remediation = Some(
-      "Retry in the same Beads database. Clarity checks the issue key before creating again."
-        .into(),
-    );
+    error.remediation = Some(RETRY_SAME_TRACKER.into());
     return Err(super::bind_failure(error, &committed));
   }
   let mut out = super::summary_with_live_lock(&store, EMIT, id, &committed)?;
@@ -1047,7 +1075,7 @@ mod tests {
   fn beads_emit_fails_closed_on_regressed_schema_before_consent_or_bd() {
     let dir = regressed_enhanced_bead_repo();
     let root = super::super::SchemaRoot::Checkout(dir.path().into());
-    let err = emit_at(&root, "no-such-session", true)
+    let err = emit_at(&root, "no-such-session", true, &CancellationToken::new())
       .err()
       .expect("regressed enhanced-bead schema must fail closed");
     assert_eq!(err.error_code, "SchemaTrustManifestMismatch");

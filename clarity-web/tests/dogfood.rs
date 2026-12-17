@@ -11,6 +11,9 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 #[cfg(target_os = "linux")]
+#[path = "dogfood/beads_interrupt.rs"]
+mod beads_interrupt;
+#[cfg(target_os = "linux")]
 #[path = "dogfood/plan_interrupt.rs"]
 mod plan_interrupt;
 
@@ -1066,7 +1069,7 @@ async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
   Ok(())
 }
 
-async fn isolated_tracker_command(root: &Path, program: &str, args: &[&str]) -> Result<Output> {
+fn isolated_tracker_process(root: &Path, program: &str, args: &[&str]) -> Result<Command> {
   let path = std::env::var_os("PATH").context("PATH")?;
   let sandbox_path =
     std::env::join_paths(std::iter::once(root.join("bin")).chain(std::env::split_paths(&path)))?;
@@ -1085,6 +1088,11 @@ async fn isolated_tracker_command(root: &Path, program: &str, args: &[&str]) -> 
     .env("CLARITY_FJALL_ROOT", root.join("sessions"))
     .stdin(Stdio::null())
     .kill_on_drop(true);
+  Ok(cmd)
+}
+
+async fn isolated_tracker_command(root: &Path, program: &str, args: &[&str]) -> Result<Output> {
+  let mut cmd = isolated_tracker_process(root, program, args)?;
   Ok(timeout(Duration::from_secs(15), cmd.output()).await??)
 }
 
@@ -1166,8 +1174,14 @@ fn assert_created_history(
     .context("request event")?;
   let consent = log
     .iter()
-    .find(|e| e.event_type == "PrivacyConsentRecorded")
-    .context("consent event")?;
+    .rev()
+    .find(|e| {
+      e.seq < request.seq
+        && e.event_type == "PrivacyConsentRecorded"
+        && e.payload["consent_kind"] == "bd_privacy"
+    })
+    .context("last Beads consent before the create request")?;
+  assert_eq!(consent.payload["granted"], true);
   assert!(consent.seq < request.seq && request.seq < created.seq);
   assert_eq!(
     request.payload["privacy_consent_event_id"],
