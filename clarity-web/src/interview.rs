@@ -455,6 +455,35 @@ impl<'a> InterviewPrompt<'a> {
       head,
     }
   }
+
+  fn answer_question(
+    &self,
+    cmd: &'static str,
+    id: &str,
+    expected_seq: u64,
+  ) -> Result<&Question<'a>, CliFailure> {
+    if self.head.is_none_or(|event| event.seq != expected_seq) {
+      let mut error = failure(
+        cmd,
+        id,
+        3,
+        "StaleQuestion",
+        "Question changed. Resume the session to see the current prompt.",
+      );
+      error.state = Some(self.state.as_str());
+      error.last_seq = self.head.map_or(0, |event| event.seq);
+      return Err(error);
+    }
+    self.question.as_ref().ok_or_else(|| {
+      failure(
+        cmd,
+        id,
+        3,
+        "CommandNotAllowedInState",
+        "No question is pending. Check interview status for the next action.",
+      )
+    })
+  }
 }
 
 fn normal_answers(events: &[EventEnvelope]) -> impl Iterator<Item = &EventEnvelope> {
@@ -635,37 +664,19 @@ pub fn answer(id: &str, expected_seq: Option<u64>, interrupt: &CancellationToken
       "Pass --expected-seq with the last_seq of the prompt you answered.",
     )
   })?;
+  let text = {
+    let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
+    let view = InterviewPrompt::from_events(&events);
+    view.answer_question(CMD, id, expected_seq)?;
+    read_answer(CMD, id, &view, interrupt)?
+  };
   let store = open_store(CMD, Some(id.into()))?;
   let events = load(&store, CMD, id)?;
-  drop(store);
   let view = InterviewPrompt::from_events(&events);
-  let state = view.state.as_str();
-  // Reject a stale question before reading stdin; administrative events do
-  // not change a prompt's sequence, but committing a new repair request does.
-  if view.head.map(|event| event.seq) != Some(expected_seq) {
-    let mut error = failure(
-      CMD,
-      id,
-      3,
-      "StaleQuestion",
-      "Question changed. Resume the session to see the current prompt.",
-    );
-    error.state = Some(state);
-    error.last_seq = view.head.map_or(0, |event| event.seq);
-    return Err(error);
-  }
-  let prompt = view.question.as_ref().ok_or_else(|| {
-    failure(
-      CMD,
-      id,
-      3,
-      "CommandNotAllowedInState",
-      "No question is pending. Check interview status for the next action.",
-    )
-  })?;
-  let text = read_answer(CMD, id, &view, interrupt)?;
+  let prompt = view.answer_question(CMD, id, expected_seq)?;
   let answer_input = answer_input(id, prompt, text)?;
   let result_state = reducer_gate(
+    &store,
     &events,
     &ReducerCall {
       cmd: CMD,
@@ -676,7 +687,6 @@ pub fn answer(id: &str, expected_seq: Option<u64>, interrupt: &CancellationToken
     },
   )?;
   // Reload so the summary reflects the reducer-committed log and hash chain.
-  let store = open_store(CMD, Some(id.into()))?;
   let events = load(&store, CMD, id)?;
   let mut out = summary_with_live_lock(&store, CMD, id, &events)?;
   out.state = Some(result_state.as_str());
@@ -726,10 +736,12 @@ fn answer_input(
 
 pub fn resume(id: &str, rebuild: bool) -> Output {
   const CMD: &str = "interview resume";
-  let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
+  let store = open_store(CMD, Some(id.into()))?;
+  let mut events = load(&store, CMD, id)?;
   let state = reducer_current_state(&events);
   if !rebuild || state != clarity_web::reducer::SessionState::Aborted {
     reducer_gate(
+      &store,
       &events,
       &ReducerCall {
         cmd: CMD,
@@ -742,9 +754,8 @@ pub fn resume(id: &str, rebuild: bool) -> Output {
         artifacts: None,
       },
     )?;
+    events = load(&store, CMD, id)?;
   }
-  let store = open_store(CMD, Some(id.into()))?;
-  let mut events = load(&store, CMD, id)?;
   if rebuild
     && session_projection::inspect(&store, id, &events).status
       != session_projection::Status::Written
@@ -800,27 +811,19 @@ fn acquire_effect_lock<'a>(
 /// from the canonical path.
 pub fn abort(id: &str) -> Output {
   const CMD: &str = "interview abort";
-  // Scoped so the handle drops before the reducer opens its own (§18 single-writer).
-  let events = {
-    let store = open_store(CMD, Some(id.into()))?;
-    match load(&store, CMD, id) {
-      Ok(events) => events,
-      // §6A.2: a session with no committed history fails abort as history, not
-      // as usage: exit 7 `InvalidHistory` instead of the boundary check's exit 2
-      // `InvalidSessionId`.
-      Err(mut failure) => {
-        failure.exit_code = 7;
-        failure.error_code = "InvalidHistory";
-        failure.message = format!("Session {id:?} has no committed interview history");
-        return Err(failure);
-      }
-    }
-  };
+  let store = open_store(CMD, Some(id.into()))?;
+  let events = load(&store, CMD, id).map_err(|mut failure| {
+    failure.exit_code = 7;
+    failure.error_code = "InvalidHistory";
+    failure.message = format!("Session {id:?} has no committed interview history");
+    failure
+  })?;
   let input = clarity_web::reducer::ValidatedInput {
     session_id: id.to_string(),
     ..clarity_web::reducer::ValidatedInput::default()
   };
   let result_state = reducer_gate(
+    &store,
     &events,
     &ReducerCall {
       cmd: CMD,
@@ -830,7 +833,6 @@ pub fn abort(id: &str) -> Output {
       artifacts: None,
     },
   )?;
-  let store = open_store(CMD, Some(id.into()))?;
   let events = load(&store, CMD, id)?;
   let mut out = summary_with_live_lock(&store, CMD, id, &events)?;
   out.state = Some(result_state.as_str());
@@ -1279,7 +1281,16 @@ fn publish_export(
 fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, CliFailure> {
   let store = open_store(cmd, Some(id.into()))?;
   let events = load(&store, cmd, id)?;
-  let answered = normal_answers(&events).count();
+  require_complete_answers(cmd, id, &events)?;
+  Ok(events)
+}
+
+fn require_complete_answers(
+  cmd: &'static str,
+  id: &str,
+  events: &[EventEnvelope],
+) -> Result<(), CliFailure> {
+  let answered = normal_answers(events).count();
   if answered < QUESTIONS.len() {
     return Err(failure(
       cmd,
@@ -1289,7 +1300,7 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
       "Missing answers. Use interview resume to see the next question.",
     ));
   }
-  let stripped = repair::effective_interview(&events);
+  let stripped = repair::effective_interview(events);
   let scores = Assessment::from_events(&stripped);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &stripped)));
   // MASTER_DOC line 383: the draft gate set is interview-coverage,
@@ -1314,7 +1325,7 @@ fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, C
       "Draft checks failed. Inspect interview status for evidence.",
     ));
   }
-  Ok(events)
+  Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -2077,7 +2088,9 @@ fn compile_lattice_report(events: &[EventEnvelope]) -> Value {
 }
 pub fn gates(id: &str, draft: bool) -> Output {
   const CMD: &str = "gates run";
-  let all = complete_answers(CMD, id)?;
+  let store = open_store(CMD, Some(id.into()))?;
+  let all = load(&store, CMD, id)?;
+  require_complete_answers(CMD, id, &all)?;
   let events = repair::effective_interview(&all);
   // §8A.0: gate `gates run` through the pure reducer (rejected only from a
   // terminal/degraded state); the reducer owns state derivation.
@@ -2087,6 +2100,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
     ..clarity_web::reducer::ValidatedInput::default()
   };
   let gates_state = reducer_gate(
+    &store,
     &all,
     &ReducerCall {
       cmd: CMD,
@@ -2099,8 +2113,9 @@ pub fn gates(id: &str, draft: bool) -> Output {
   let scores = Assessment::from_events(&events);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
   let gates = draft_gates(&events, &scores, &evidence);
+  let committed = load(&store, CMD, id)?;
   if !draft {
-    let out = latest_summary(CMD, id)?;
+    let out = summary_with_live_lock(&store, CMD, id, &committed)?;
     let mut pending = failure(
       CMD,
       id,
@@ -2121,28 +2136,33 @@ pub fn gates(id: &str, draft: bool) -> Output {
     pending.warnings = out.warnings;
     return Err(pending);
   }
-  draft_gate_report(CMD, id, gates_state.as_str(), &scores, &gates)
+  let head = InterviewPrompt::from_events(&committed)
+    .head
+    .ok_or_else(|| failure(CMD, id, 7, "SessionNotFound", "Missing session"))?;
+  Ok(draft_gate_report(
+    CMD,
+    head,
+    gates_state.as_str(),
+    &scores,
+    &gates,
+  ))
 }
 
 fn draft_gate_report(
   cmd: &'static str,
-  id: &str,
+  head: &EventEnvelope,
   state: &'static str,
   assessment: &Assessment,
   gates: &[DraftGate<'_>],
-) -> Output {
-  let committed = load(&open_store(cmd, Some(id.into()))?, cmd, id)?;
-  let head = InterviewPrompt::from_events(&committed)
-    .head
-    .ok_or_else(|| failure(cmd, id, 7, "SessionNotFound", "Missing session"))?;
+) -> CliOutput {
   let failed: Vec<_> = gates
     .iter()
     .filter(|g| !g.passed)
     .map(|g| g.gate_id)
     .collect();
-  Ok(CliOutput {
+  CliOutput {
     command: cmd,
-    session_id: Some(id.into()),
+    session_id: Some(head.session_id.clone()),
     state: Some(state),
     last_seq: head.seq,
     data: json!({
@@ -2156,7 +2176,7 @@ fn draft_gate_report(
       "Further scoring and independent review pending.".into(),
     ],
     human: render_gate_table(gates),
-  })
+  }
 }
 
 /// Derive the current session state from the committed prefix via the reducer's
@@ -2279,7 +2299,7 @@ fn run_artifact_command<T>(
       &call,
       accepted,
       bead_receipt.as_ref(),
-      Some(&mut guard),
+      DecisionWriter::Locked(&mut guard),
     )
     .map(|state| (state, value))
   })();
@@ -2359,11 +2379,17 @@ fn accepted_decision(
 }
 
 fn reducer_gate(
+  store: &FjallEventStore,
   full: &[EventEnvelope],
   call: &ReducerCall<'_>,
 ) -> Result<clarity_web::reducer::SessionState, CliFailure> {
   let accepted = accepted_decision(call.cmd, call.id, full, call.command, &call.input)?;
-  commit_decision(full, call, accepted, None, None)
+  commit_decision(full, call, accepted, None, DecisionWriter::Store(store))
+}
+
+enum DecisionWriter<'guard, 'store> {
+  Store(&'store FjallEventStore),
+  Locked(&'guard mut SessionLockGuard<'store>),
 }
 
 fn commit_decision(
@@ -2371,7 +2397,7 @@ fn commit_decision(
   call: &ReducerCall<'_>,
   (current, decision): (clarity_web::reducer::SessionState, ReducerDecision),
   bead_receipt: Option<&Value>,
-  guard: Option<&mut SessionLockGuard<'_>>,
+  writer: DecisionWriter<'_, '_>,
 ) -> Result<clarity_web::reducer::SessionState, CliFailure> {
   let seq_base = next_seq(full)?;
   let mut seq = seq_base;
@@ -2463,7 +2489,7 @@ fn commit_decision(
   // evidence. Keep it last so the delivered receipt identifies that record.
   order_terminal_events(&mut gate_events, call, seq_base);
   if !gate_events.is_empty() {
-    append_decision(call, &gate_events, &derived, decision.lock_action, guard).map_err(
+    append_decision(writer, call, &gate_events, &derived, decision.lock_action).map_err(
       |error| {
         if error.exit_code == 6 {
           bind_failure(error, full)
@@ -2483,17 +2509,19 @@ fn commit_decision(
 }
 
 fn append_decision(
+  writer: DecisionWriter<'_, '_>,
   call: &ReducerCall<'_>,
   events: &[EventEnvelope],
   derived: &[clarity_web::storage::fjall_event_store::DerivedIndexEntry],
   lock_action: clarity_web::reducer::LockAction,
-  guard: Option<&mut SessionLockGuard<'_>>,
 ) -> Result<(), CliFailure> {
   let on_error = |error| super::write_failure(call.cmd, call.id, &error);
-  if let Some(guard) = guard {
-    return guard.append_refreshing(events, derived).map_err(on_error);
-  }
-  let store = open_store(call.cmd, Some(call.id.into()))?;
+  let store = match writer {
+    DecisionWriter::Store(store) => store,
+    DecisionWriter::Locked(guard) => {
+      return guard.append_refreshing(events, derived).map_err(on_error)
+    }
+  };
   let mut guard = if lock_action == clarity_web::reducer::LockAction::Release {
     store
       .append_abort_sync_all(events, derived)
@@ -2506,7 +2534,7 @@ fn append_decision(
         .map_err(on_error)?,
     )
   };
-  refresh_projection(&store, call.id, guard.as_mut());
+  refresh_projection(store, call.id, guard.as_mut());
   Ok(())
 }
 
@@ -3244,7 +3272,7 @@ mod tests {
       input: clarity_web::reducer::ValidatedInput::default(),
       artifacts: None,
     };
-    let err = reducer_gate(&events, &call).unwrap_err();
+    let err = accepted_decision(call.cmd, call.id, &events, call.command, &call.input).unwrap_err();
     assert_eq!(err.exit_code, 11);
     assert_eq!(err.error_code, "RecoveredDegraded");
     assert_eq!(err.state, Some("RecoveredDegraded"));

@@ -3,12 +3,17 @@ use clarity_web::storage::{EventEnvelope, FjallEventStore};
 use serde_json::{json, Value};
 use std::{
   fs,
+  io::{PipeWriter, Write},
   os::unix::fs::{symlink, PermissionsExt},
   path::{Path, PathBuf},
   process::Stdio,
   time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{
+  io::AsyncWriteExt,
+  process::{Child, Command},
+  time::timeout,
+};
 
 const CLI: &str = env!("CARGO_BIN_EXE_clarity-web");
 const ANSWER: &str = "Ship the project planner without copying private answer text.";
@@ -36,16 +41,16 @@ async fn cli(root: &Path, args: &[&str], input: &str, code: i32) -> Result<Value
     .context("CLI stdin")?
     .write_all(input.as_bytes())
     .await?;
+  cli_result(child, code).await
+}
+
+async fn cli_result(child: Child, code: i32) -> Result<Value> {
   let output = timeout(Duration::from_secs(12), child.wait_with_output()).await??;
-  assert_eq!(
-    output.status.code(),
-    Some(code),
-    "{args:?}: {}",
-    String::from_utf8_lossy(&output.stderr)
-  );
+  assert_eq!(output.status.code(), Some(code), "{output:?}");
   Ok(serde_json::from_slice(if code == 0 {
     &output.stdout
   } else {
+    assert!(output.stdout.is_empty(), "{output:?}");
     &output.stderr
   })?)
 }
@@ -102,9 +107,49 @@ impl Session {
     .await
   }
 
+  async fn pending_answer(&self, fragment: &str) -> Result<(Child, PipeWriter)> {
+    let seq = self.start["last_seq"].as_u64().context("prompt sequence")?;
+    let (reader, mut writer) = std::io::pipe()?;
+    writer.write_all(fragment.as_bytes())?;
+    let probe = reader.try_clone()?;
+    let child = Command::new(CLI)
+      .env("CLARITY_FJALL_ROOT", self.root.path())
+      .args([
+        "--json",
+        "interview",
+        "answer",
+        &self.id,
+        "--expected-seq",
+        &seq.to_string(),
+      ])
+      .kill_on_drop(true)
+      .stdin(Stdio::from(reader))
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()?;
+    timeout(Duration::from_secs(5), async {
+      while rustix::io::ioctl_fionread(&probe)? != 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      Ok::<_, rustix::io::Errno>(())
+    })
+    .await
+    .context("answer did not read the partial line")??;
+    Ok((child, writer))
+  }
+
   fn log(&self) -> Result<Vec<EventEnvelope>> {
     Ok(FjallEventStore::open(self.root.path())?.load_events(&self.id)?)
   }
+}
+
+async fn finish_pending_answer(
+  (child, mut input): (Child, PipeWriter),
+  code: i32,
+) -> Result<Value> {
+  input.write_all(b"\n")?;
+  drop(input);
+  cli_result(child, code).await
 }
 
 #[tokio::test]
@@ -212,6 +257,54 @@ async fn modified_or_missing_projection_rebuilds_without_invalidating_prompt() -
   assert_eq!(
     s.answer(&s.start).await?["data"]["question_counts"]["answered"],
     1
+  );
+  Ok(())
+}
+
+#[tokio::test]
+async fn pending_answer_can_commit_after_projection_rebuild() -> Result<()> {
+  let s = Session::start().await?;
+  let pending = s.pending_answer(ANSWER).await?;
+  fs::remove_file(&s.projection)?;
+  let rebuilt = s.interview("resume", &["--rebuild-projection"], 0).await?;
+  assert_eq!(rebuilt["data"]["projection_status"]["status"], "written");
+  assert_eq!(rebuilt["last_seq"], s.start["last_seq"]);
+  assert_eq!(rebuilt["data"]["question"], s.start["data"]["question"]);
+  let rebuilt_log = s.log()?;
+
+  let saved = finish_pending_answer(pending, 0).await?;
+  assert_eq!(saved["data"]["question_counts"]["answered"], 1);
+  let log = s.log()?;
+  assert!(log.starts_with(&rebuilt_log));
+  let mut answers = log
+    .iter()
+    .filter(|event| event.event_type == "UserAnswerRecorded");
+  let committed = answers.next().context("missing answer")?;
+  assert_eq!(committed.payload["answer"], ANSWER);
+  assert_eq!(saved["last_seq"], committed.seq);
+  assert!(answers.next().is_none());
+  Ok(())
+}
+
+#[tokio::test]
+async fn pending_answer_rejects_a_changed_prompt_at_the_winning_checkpoint() -> Result<()> {
+  let s = Session::start().await?;
+  let pending = s
+    .pending_answer("This line must not replace the winning answer.")
+    .await?;
+  let winner = s.answer(&s.start).await?;
+  assert_ne!(winner["data"]["question"], s.start["data"]["question"]);
+  let committed = s.log()?;
+
+  let rejected = finish_pending_answer(pending, 3).await?;
+  assert_eq!(rejected["error"]["error_code"], "StaleQuestion");
+  for field in ["session_id", "state", "last_seq"] {
+    assert_eq!(rejected[field], winner[field], "{field}");
+  }
+  assert_eq!(
+    s.log()?,
+    committed,
+    "no event may be appended for stale input"
   );
   Ok(())
 }
