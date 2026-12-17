@@ -10,6 +10,7 @@ mod draft;
 mod tests;
 
 use clap::Parser;
+use clarity_web::input::{read_answer_line, InputError};
 use command::Runner;
 use serde::Deserialize;
 use std::{
@@ -51,6 +52,8 @@ enum Failure {
   Retry,
   #[error("Paused")]
   Pause,
+  #[error(transparent)]
+  Input(#[from] InputError),
 }
 
 #[derive(Deserialize)]
@@ -108,33 +111,34 @@ fn resume_hint(id: &str, output: Option<&Path>) -> Result<String, Failure> {
 }
 
 fn read_line(source: impl BufRead) -> Result<String, Failure> {
-  let mut text = String::new();
-  if source.take(8195).read_line(&mut text)? == 0 {
-    return Err(Failure::Message(
-      "Input ended before completion. Resume the saved session to continue.",
-    ));
-  }
-  let answer = text.trim_end_matches(['\r', '\n']);
-  if answer.len() > 8192 {
-    return Err(Failure::Message(
-      "Answer exceeds 8192 bytes. Resume to retry.",
-    ));
-  }
+  let answer = read_answer_line(source)?;
   if answer.trim() == "/pause" {
     return Err(Failure::Pause);
   }
-  Ok(answer.to_owned())
+  Ok(answer)
 }
 
-fn prompt(label: &str) -> Result<String, Failure> {
+fn prompt(state: &State, label: &str) -> Result<String, Failure> {
   print!("{label}");
   io::stdout().flush()?;
-  read_line(io::stdin().lock())
+  match read_line(io::stdin().lock()) {
+    Err(Failure::Input(error)) => {
+      eprintln!(
+        "{}: {error}. Resume session {} ({}, last_seq {}).",
+        error.code(),
+        state.session_id,
+        state.phase,
+        state.last_seq
+      );
+      Err(Failure::Child(error.exit_code()))
+    }
+    result => result,
+  }
 }
 
-fn submit(cli: &Runner, args: &[&str]) -> Result<State, Failure> {
+fn submit(cli: &Runner, state: &State, args: &[&str]) -> Result<State, Failure> {
   for _ in 0..128 {
-    let answer = prompt("> ")?;
+    let answer = prompt(state, "> ")?;
     match cli.json(args, Some(&answer)) {
       Err(Failure::Retry) => {}
       response => return response,
@@ -154,7 +158,7 @@ fn revise(cli: &Runner, state: &State, number: usize) -> Result<State, Failure> 
     for (i, q) in (1..).zip(questions) {
       println!("{i:2}. {}", q.title);
     }
-    prompt("Question number to revise > ")?
+    prompt(state, "Question number to revise > ")?
       .trim()
       .parse()
       .map_err(|_| Failure::Message("Enter a question number."))?
@@ -169,6 +173,7 @@ fn revise(cli: &Runner, state: &State, number: usize) -> Result<State, Failure> 
   println!("Enter a replacement to create a separate session. Type /pause to cancel.");
   let changed = submit(
     cli,
+    state,
     &[
       "interview",
       "revise",
@@ -253,6 +258,7 @@ fn ask_pending_questions(cli: &Runner, mut state: State) -> Result<State, Failur
     println!("\n{current}/{}  {question}", counts.total);
     state = submit(
       cli,
+      &state,
       &[
         "interview",
         "answer",

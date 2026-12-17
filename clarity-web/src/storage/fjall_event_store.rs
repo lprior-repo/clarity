@@ -14,7 +14,7 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
-  path::Path,
+  path::{Path, PathBuf},
   sync::{LazyLock, Mutex},
 };
 
@@ -383,6 +383,7 @@ pub struct DerivedIndexEntry {
 }
 
 pub struct FjallEventStore {
+  root: PathBuf,
   writer: Mutex<bool>,
   db: fjall::Database,
   events: fjall::Keyspace,
@@ -811,7 +812,13 @@ impl FjallEventStore {
         },
         other => FjallStoreError::from(other),
       })?;
+    let root = path_ref
+      .canonicalize()
+      .map_err(|error| FjallStoreError::Fjall {
+        message: error.to_string(),
+      })?;
     Ok(Self {
+      root,
       writer: Mutex::new(true),
       events: open_keyspace(&db, "events")?,
       idempotency: open_keyspace(&db, "idempotency")?,
@@ -824,6 +831,10 @@ impl FjallEventStore {
       derived_index: open_keyspace(&db, "derived_index")?,
       db,
     })
+  }
+
+  pub(crate) fn root(&self) -> &Path {
+    &self.root
   }
 
   /// Append one event and persist it with `SyncAll` durability.
@@ -1871,6 +1882,7 @@ fn events_schema_hash() -> String {
 /// current one. Sessions written under a prior revision remain loadable; the
 /// payload validator still runs against the current schema at load.
 static PRIOR_EVENT_SCHEMA_HASHES: &[&str] = &[
+  "sha256:5bfcea046309eaf3e49bad5595705494ed2f40420c2dd81c82fd871fd99fd48b",
   "sha256:cd2511ce9c762ad7e7510c44cc8da0c9b8403fef1ca892108111d1409dd475a9",
   "sha256:fbc39ca1cea78468c4a583759d0857d5388abe527e45001c94900f70431af0cd",
   "sha256:849b8a3c5a941182036a3940d756021fc7786db5c602b69ca4e2b5dd8d102a87",
@@ -2175,6 +2187,11 @@ fn validate_event_payload(event_type: &str, payload: &serde_json::Value) -> Resu
       optional_u64(object, "source_seq")?;
       optional_sha256(object, "source_event_prefix_hash")?;
       optional_enum(object, "mode", &["raw", "sanitized"])?;
+      optional_sha256(object, "content_hash")?;
+      optional_u64(object, "size_bytes")?;
+      optional_u64(object, "secrets_detected")?;
+      optional_u64(object, "secrets_redacted")?;
+      optional_bool(object, "consent_granted")?;
     }
     "lock" => {
       optional_str(object, "owner_token_hash")?;

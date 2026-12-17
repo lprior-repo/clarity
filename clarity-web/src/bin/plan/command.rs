@@ -60,8 +60,6 @@ impl Runner {
             .stdin
             .take()
             .ok_or(Failure::Message("Missing child stdin"))?;
-          // §6A.5: clarity-web requires the answer line newline-terminated;
-          // read_line trims the terminator off, so restore it here.
           input.write_all(text.as_bytes()).await?;
           input.write_all(b"\n").await?;
         }

@@ -1,7 +1,7 @@
 //! Compile one private, reviewable task from the interview's single EARS scenario.
 use super::{
-  canonical_sha256, complete_answers, failure, json, persisted_projection_status, summary,
-  CliFailure, EventEnvelope, Output, Value,
+  canonical_sha256, complete_answers, failure, json, latest_summary, CliFailure, EventEnvelope,
+  Output, Value,
 };
 use std::path::Path;
 
@@ -257,7 +257,7 @@ fn hash(value: &Value) -> Result<String, CliFailure> {
 /// The enhanced bead compiled from the interview answers, plus the identity
 /// hashes `MASTER_DOC` §23 requires for bd emission. Shared by `beads generate`
 /// and `beads emit` so both derive byte-identical content from the same prefix.
-struct BeadBundle {
+pub(super) struct BeadBundle {
   bead: Value,
   name: String,
   schema_hash: String,
@@ -266,9 +266,45 @@ struct BeadBundle {
   findings: Vec<clarity_web::redaction::Finding>,
 }
 
-fn invalid_bead(id: &str) -> CliFailure {
+impl BeadBundle {
+  pub(super) fn receipt(&self, source_hash: &str) -> Result<Value, CliFailure> {
+    Ok(json!({
+      "kind": "artifact",
+      "artifact_kind": "enhanced-beads",
+      "artifact_id": self.name,
+      "schema_hash": self.schema_hash,
+      "payload_hash": hash(&self.bead)?,
+      "source_event_prefix_hash": source_hash,
+      "validated": true,
+    }))
+  }
+
+  fn validate(&self, cmd: &'static str, id: &str) -> Result<(), CliFailure> {
+    super::cue_vet(&self.bead, SCHEMA, "#ClarityEnhancedBead").map_err(|detail| {
+      failure(
+        cmd,
+        id,
+        5,
+        "SchemaValidationFailed",
+        &format!("enhanced bead failed CUE validation: {detail}"),
+      )
+    })
+  }
+}
+
+pub(super) fn validated_bundle(
+  cmd: &'static str,
+  id: &str,
+  events: &[EventEnvelope],
+) -> Result<BeadBundle, CliFailure> {
+  let bundle = build_bead_bundle(cmd, id, events)?;
+  bundle.validate(cmd, id)?;
+  Ok(bundle)
+}
+
+fn invalid_bead(cmd: &'static str, id: &str) -> CliFailure {
   failure(
-    CMD,
+    cmd,
     id,
     5,
     "ArtifactGenerationIncomplete",
@@ -279,10 +315,14 @@ fn invalid_bead(id: &str) -> CliFailure {
 /// Compile and redact the enhanced bead deterministically from the answer prefix
 /// (§22A.4). Fails closed with `RedactionPolicyViolation` if a raw secret
 /// survives redaction.
-fn build_bead_bundle(id: &str, events: &[EventEnvelope]) -> Result<BeadBundle, CliFailure> {
-  let s = scenario(events).ok_or_else(|| invalid_bead(id))?;
+fn build_bead_bundle(
+  cmd: &'static str,
+  id: &str,
+  events: &[EventEnvelope],
+) -> Result<BeadBundle, CliFailure> {
+  let s = scenario(events).ok_or_else(|| invalid_bead(cmd, id))?;
   let ids: Vec<_> = events.iter().skip(1).map(|e| e.event_id.as_str()).collect();
-  let mut bead = payload(&s, &ids).ok_or_else(|| invalid_bead(id))?;
+  let mut bead = payload(&s, &ids).ok_or_else(|| invalid_bead(cmd, id))?;
   let findings = clarity_web::redaction::redact_value(&mut bead);
   let redacted_blob = serde_json::to_string(&bead).unwrap_or_default();
   if findings
@@ -290,7 +330,7 @@ fn build_bead_bundle(id: &str, events: &[EventEnvelope]) -> Result<BeadBundle, C
     .any(|f| redacted_blob.contains(f.value.as_str()))
   {
     return Err(failure(
-      CMD,
+      cmd,
       id,
       5,
       "RedactionPolicyViolation",
@@ -305,11 +345,11 @@ fn build_bead_bundle(id: &str, events: &[EventEnvelope]) -> Result<BeadBundle, C
   let suffix = local_bead_id
     .strip_prefix("sha256:")
     .and_then(|s| s.get(..12))
-    .ok_or_else(|| invalid_bead(id))?;
+    .ok_or_else(|| invalid_bead(cmd, id))?;
   let name = format!("{id}-{TASK}-{suffix}");
   bead
     .as_object_mut()
-    .ok_or_else(|| invalid_bead(id))?
+    .ok_or_else(|| invalid_bead(cmd, id))?
     .insert("id".into(), json!(name));
   let content_hash = hash(&json!({"bead": bead, "schema_hash": schema_hash}))?;
   Ok(BeadBundle {
@@ -403,58 +443,32 @@ pub fn generate(id: &str) -> Output {
 fn generate_at(repo_root: &Path, id: &str) -> Output {
   super::verify_schema_manifest_at(repo_root, CMD, id)?;
   let all = complete_answers(CMD, id)?;
-  // Exclude compile/export artifacts so `bead_evidence` cites exactly the
-  // interview answers (matching the interview-coverage gate) even when
-  // `spec compile` ran first.
   let events = super::repair::effective_interview(&all);
-  let mut out = summary(CMD, id, &all, persisted_projection_status(CMD, id))?;
-  // §23/§26.10: validate the enhanced bead against `schemas/enhanced-bead.cue`
-  // with a real `cue vet` before any bead event is committed (the §8A.3 mirror
-  // of `spec compile`). Fail closed with exit 5 on rejection so an unvalidated
-  // bead never reaches readiness or bd.
-  let bundle = build_bead_bundle(id, &events)?;
-  let bead_validation = super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead");
-  if let Err(detail) = &bead_validation {
-    return Err(failure(
-      CMD,
-      id,
-      5,
-      "SchemaValidationFailed",
-      &format!("enhanced bead failed CUE validation: {detail}"),
-    ));
-  }
-  // §26.10: derive readiness evidence from the real cue vet result.
-  let artifacts_validated = bead_validation.is_ok();
-  // §8A.0: gate `beads generate` through the pure reducer; it rejects only
-  // terminal/degraded states.
-  // Carry the canonical per-gate results into the reducer so §8A.4 readiness
-  // can keep the terminal `SpecComplete` state when `beads generate` runs after
-  // `spec compile`. Without this, the empty default gate set fails readiness and
-  // the trailing `EnhancedBeadsValidated` event regresses the state head.
-  let bead_gates =
-    super::canonical_gate_results(&events, &super::ArtifactGates::from_committed(&all));
-  // §26.12/§26.13: beads-generate runs readiness after `spec compile`, so it
-  // must verify snapshot currency and projection state against the committed log
-  // exactly like the compile path; otherwise the trailing terminal chain would
-  // regress the head from `SpecComplete` to `Reviewing`.
-  let bead_input = clarity_web::reducer::ValidatedInput {
-    session_id: id.to_string(),
-    artifacts_validated,
-    gates: bead_gates,
-    projection_out_of_sync: !all.iter().any(|e| e.event_type == "JsonlProjectionWritten"),
-    snapshot_prefix_matches: super::snapshot_prefix_matches_for(CMD, id, &all),
-    ..clarity_web::reducer::ValidatedInput::default()
-  };
-  let state = super::reducer_gate(
+  let (state, bundle) = super::run_artifact_command(
     &all,
-    &super::ReducerCall {
+    super::ReducerCall {
       cmd: CMD,
       id,
       command: clarity_web::reducer::Command::BeadsGenerate,
-      input: bead_input,
+      input: clarity_web::reducer::ValidatedInput {
+        session_id: id.into(),
+        gates: super::canonical_gate_results(&events, &super::ArtifactGates::from_committed(&all)),
+        ..clarity_web::reducer::ValidatedInput::default()
+      },
       artifacts: None,
     },
+    |effects| {
+      let bundle = build_bead_bundle(CMD, id, &events)?;
+      let receipt = if effects.contains(&super::ShellEffect::BeadGeneration) {
+        bundle.validate(CMD, id)?;
+        Some(bundle.receipt(&super::interview_evidence_hash(&all)?)?)
+      } else {
+        None
+      };
+      Ok((bundle, receipt))
+    },
   )?;
+  let mut out = latest_summary(CMD, id)?;
   out.state = Some(state.as_str());
   let bead = bundle.bead;
   let redaction_by_class: std::collections::BTreeMap<u8, usize> =
@@ -466,7 +480,7 @@ fn generate_at(repo_root: &Path, id: &str) -> Output {
         acc
       });
   let redact_str = |t: &str| clarity_web::redaction::redact(t).text;
-  let s = scenario(&events).ok_or_else(|| invalid_bead(id))?;
+  let s = scenario(&events).ok_or_else(|| invalid_bead(CMD, id))?;
   out.data = json!({"draft":true,"count":1,"schema_hash":bundle.schema_hash,"bead_artifact_ids":[bundle.name],
     "local_bead_id":bundle.local_bead_id,"content_hash":bundle.content_hash,"beads":[bead],
     "redaction":{"policy_version":clarity_web::redaction::REDACTION_POLICY_VERSION,
@@ -809,20 +823,8 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
   super::verify_schema_manifest_at(repo_root, EMIT, id)?;
   let all = complete_answers(EMIT, id)?;
   let events = super::repair::effective_interview(&all);
-  let mut out = summary(EMIT, id, &all, persisted_projection_status(EMIT, id))?;
   let state_str = emit_consent_gate(id, &all, consent)?;
-  let bundle = build_bead_bundle(id, &events)?;
-  // §23: emit only locally validated beads. Run the same §8A.3 CUE validation
-  // and fail closed with exit 5 before any bd side effect.
-  if let Err(detail) = super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead") {
-    return Err(failure(
-      EMIT,
-      id,
-      5,
-      "SchemaValidationFailed",
-      &format!("enhanced bead failed CUE validation: {detail}"),
-    ));
-  }
+  let bundle = validated_bundle(EMIT, id, &events)?;
   let store = super::open_store(EMIT, Some(id.to_string()))?;
   // §18A.1: bd_mappings conflict blocking. A corrupt durable mapping record
   // blocks the emit fail-closed; a mapping whose content hash disagrees with
@@ -859,14 +861,19 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
     id,
     seq: seq0 + 2,
   };
-  // §23 steps 1-4: scan by key, then create, skip, or fail.
-  let matches = scan_bd_by_key(id, &bundle.local_bead_id)?;
-  let counts = if matches.is_empty() {
-    bd_create_branch(&mut ctx, state_str, &bundle, &pair[0].event_id)?
-  } else {
-    bd_existing_branch(&mut ctx, state_str, &bundle, &matches)?
-  };
-  let mut data = emit_terminal(&mut ctx, state_str, &counts)?;
+  let result = (|| {
+    let matches = scan_bd_by_key(id, &bundle.local_bead_id)?;
+    let counts = if matches.is_empty() {
+      bd_create_branch(&mut ctx, state_str, &bundle, &pair[0].event_id)?
+    } else {
+      bd_existing_branch(&mut ctx, state_str, &bundle, &matches)?
+    };
+    let data = emit_terminal(&mut ctx, state_str, &counts)?;
+    Ok::<_, CliFailure>((counts, data))
+  })();
+  super::refresh_projection(&store, id, Some(&mut ctx.guard));
+  drop(ctx);
+  let (counts, mut data) = result?;
   if let Some(m) = data.as_object_mut() {
     m.insert("local_bead_id".into(), json!(bundle.local_bead_id));
     m.insert("content_hash".into(), json!(bundle.content_hash));
@@ -897,6 +904,8 @@ fn emit_at(repo_root: &Path, id: &str, consent: bool) -> Output {
       ),
     ));
   }
+  let committed = super::load(&store, EMIT, id)?;
+  let mut out = super::summary_with_live_lock(&store, EMIT, id, &committed)?;
   out.state = Some(state_str);
   out.data = data;
   out.human = if counts.skipped.is_empty() {
@@ -1086,18 +1095,14 @@ mod tests {
     assert!(payload(&s, &["event-15"]).is_some(), "payload must build");
   }
 
-  /// §23/§26.10: the enhanced bead produced from valid answers must pass the
-  /// real `cue vet` against `#DraftBead`, which is what `generate` now relies on
-  /// to derive `artifacts_validated` instead of hardcoding it.
   #[test]
-  fn generated_bead_passes_draft_bead_cue_validation() {
-    // Production session ids are `clarity-{uuid}` (interview start), which is
-    // the shape `#DraftBead`'s id pattern requires.
+  fn generated_bead_passes_canonical_cue_validation() {
     let events = envelopes(&VALID_ANSWERS);
-    let bundle = build_bead_bundle("clarity-550e8400-e29b-41d4-a716-446655440000", &events)
+    let bundle = build_bead_bundle(CMD, "clarity-550e8400-e29b-41d4-a716-446655440000", &events)
       .expect("bundle must build");
-    super::super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead")
-      .expect("generated bead must validate against schemas/enhanced-bead.cue");
+    assert!(bundle
+      .validate(CMD, "clarity-550e8400-e29b-41d4-a716-446655440000")
+      .is_ok());
   }
 
   /// §23 fail-closed: a bead whose id violates the schema pattern must be
@@ -1106,14 +1111,16 @@ mod tests {
   #[test]
   fn malformed_bead_is_rejected_by_cue_validation() {
     let events = envelopes(&VALID_ANSWERS);
-    let mut bundle = build_bead_bundle("session-a", &events).expect("bundle must build");
+    let mut bundle = build_bead_bundle(CMD, "session-a", &events).expect("bundle must build");
     // Replace the schema-valid id with one that breaks the id pattern.
     bundle
       .bead
       .as_object_mut()
       .expect("bead must be a JSON object")
       .insert("id".into(), json!("NotAValidClarityId"));
-    super::super::cue_vet(&bundle.bead, SCHEMA, "#DraftBead")
+    let error = bundle
+      .validate(CMD, "session-a")
       .expect_err("a malformed bead id must fail CUE validation");
+    assert_eq!(error.error_code, "SchemaValidationFailed");
   }
 }

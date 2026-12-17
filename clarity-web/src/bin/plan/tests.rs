@@ -8,8 +8,13 @@ fn quoted_resume_command_keeps_spaces_and_apostrophes() {
 
 #[test]
 fn rejects_eof_but_accepts_explicit_pause() {
-  assert!(matches!(read_line(&b""[..]), Err(Failure::Message(_))));
-  assert!(matches!(read_line(&b"/pause\n"[..]), Err(Failure::Pause)));
+  for bytes in [b"".as_slice(), b"/pause"] {
+    assert!(matches!(
+      read_line(bytes),
+      Err(Failure::Input(InputError::Closed))
+    ));
+  }
+  assert!(matches!(read_line(&b"/pause\r\n"[..]), Err(Failure::Pause)));
 }
 
 #[test]

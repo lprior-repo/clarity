@@ -14,13 +14,15 @@ use clarity_web::domain::error::ClarityError;
 use clarity_web::domain::newtypes::SessionId;
 use clarity_web::domain::pme_adapter::{self, PmeEvidence};
 use clarity_web::domain::HolePunchingResults;
+use clarity_web::input::read_answer_line;
 use clarity_web::kirk::progressive_discover::KirkContract16;
 use clarity_web::providers::pme_input;
+use clarity_web::reducer::{ArtifactValidation, ReducerDecision, ShellEffect};
 use clarity_web::server::Phase;
 use clarity_web::storage::canonical_sha256;
 use clarity_web::storage::safe_paths::{export_path, project_root};
+use clarity_web::storage::{session_projection, SessionLockGuard};
 use std::fmt::Write as _;
-use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 type Output = Result<CliOutput, CliFailure>;
@@ -211,14 +213,17 @@ fn validate_interview_suffix(
         answers_so_far += 1;
       }
       "InterviewAborted" => {
-        // The abort appends SessionLockReleased immediately after, and the
-        // projection audit may follow the lock release; anything else trailing
-        // the abort is invalid history.
         if events.get(index + 1..).is_some_and(|tail| {
           tail.iter().any(|e| {
             !matches!(
               e.event_type.as_str(),
-              "SessionLockReleased" | "JsonlProjectionWritten" | "JsonlProjectionFailed"
+              "SessionLockReleased"
+                | "SessionLockAcquired"
+                | "JsonlProjectionWritten"
+                | "JsonlProjectionFailed"
+                | "RawExportRequested"
+                | "RawExportWritten"
+                | "SanitizedExportWritten"
             )
           })
         }) {
@@ -234,7 +239,7 @@ fn validate_interview_suffix(
         // state; a second abort is rejected by the reducer's terminal check.
         if !matches!(
           cmd,
-          "interview status" | "interview export" | "interview abort"
+          "interview status" | "interview export" | "interview abort" | "interview resume"
         ) {
           return Err(failure(
             cmd,
@@ -339,26 +344,27 @@ pub fn next_seq(events: &[EventEnvelope]) -> Result<u64, CliFailure> {
     .ok_or_else(|| storage_failure("interview", None, "Invalid sequence".into()))
 }
 
-/// §18A.1: read the durable `projection_status` record for a session so the
-/// summary consumes the keyspace snapshot instead of always deriving
-/// `pending` from the event log. `None` when no record exists or the store
-/// cannot be opened; a corrupt record surfaces as `{"status":"unknown"}`
-/// (§18A.1 corrupt-record behavior) rather than trusting the cache.
-pub fn persisted_projection_status(cmd: &'static str, id: &str) -> Option<Value> {
-  let store = open_store(cmd, Some(id.to_string())).ok()?;
-  projection_status(&store, id)
+pub fn refresh_projection(
+  store: &FjallEventStore,
+  id: &str,
+  guard: Option<&mut SessionLockGuard<'_>>,
+) {
+  if let Err(error) = session_projection::refresh(store, id, guard) {
+    tracing::debug!(session = id, %error, "projection is not verified");
+  }
 }
 
-pub fn projection_status(store: &FjallEventStore, id: &str) -> Option<Value> {
-  match store.read_projection_status(id) {
-    Ok(Some(stored)) => Some(json!({
-      "status": stored.status,
-      "last_seq": stored.last_seq,
-      "written_at": stored.written_at.or(Some(stored.updated_at)),
-    })),
-    Ok(None) => None,
-    Err(_) => Some(json!({"status": "unknown"})),
-  }
+fn rebuild_command(id: &str) -> String {
+  format!(
+    "clarity interview resume '{}' --rebuild-projection",
+    id.replace('\'', "'\\''")
+  )
+}
+
+fn latest_summary(cmd: &'static str, id: &str) -> Output {
+  let store = open_store(cmd, Some(id.into()))?;
+  let events = load(&store, cmd, id)?;
+  summary_with_live_lock(&store, cmd, id, &events)
 }
 
 /// Status and resume must report the stored lock, not infer authority from
@@ -369,7 +375,7 @@ pub fn summary_with_live_lock(
   id: &str,
   events: &[EventEnvelope],
 ) -> Output {
-  let mut out = summary(cmd, id, events, projection_status(store, id))?;
+  let mut out = summary(store, cmd, id, events)?;
   let now = chrono::Utc::now();
   let lock = store
     .read_session_lock(id)
@@ -452,10 +458,10 @@ fn normal_answers(events: &[EventEnvelope]) -> impl Iterator<Item = &EventEnvelo
 // inherently long.
 #[allow(clippy::too_many_lines)]
 pub fn summary(
+  store: &FjallEventStore,
   cmd: &'static str,
   id: &str,
   events: &[EventEnvelope],
-  durable_projection_status: Option<Value>,
 ) -> Output {
   let view = InterviewPrompt::from_events(events);
   let head = view
@@ -493,20 +499,21 @@ pub fn summary(
     .and_then(|e| e.payload.get("expires_at"))
     .cloned();
   let lock = json!({"held":false,"expires_at":null});
-  // §18A.1: prefer the durable `projection_status` keyspace record so summary
-  // consumes the persisted projection outcome instead of always reporting
-  // `pending`; fall back to the committed-log scan, and mark the projection
-  // unknown when the durable record is corrupt.
-  let projection_status = durable_projection_status.unwrap_or_else(|| {
-    events
-      .iter()
-      .rev()
-      .find(|e| e.event_type == "JsonlProjectionWritten")
-      .map_or_else(
-        || json!({"status":"pending"}),
-        |e| json!({"status":"written","last_seq":e.seq,"written_at":e.created_at}),
-      )
-  });
+  let projection = session_projection::inspect(store, id, events);
+  let mut projection_status = json!(&projection);
+  let mut warnings = vec![
+    "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).".to_string(),
+  ];
+  let projection_label = match projection.status {
+    session_projection::Status::Written => "current",
+    session_projection::Status::OutOfSync => "out of sync",
+    session_projection::Status::Unknown => "unverified",
+  };
+  if projection.status != session_projection::Status::Written {
+    let rebuild = rebuild_command(id);
+    warnings.push(format!("Sanitized JSONL is {projection_label}; the Fjall event log remains authoritative. Rebuild with {rebuild}."));
+    projection_status["rebuild_command"] = json!(rebuild);
+  }
   let artifacts = artifact_inventory(events);
   let gate_summary = json!({
     "total":gates.len(),
@@ -527,6 +534,13 @@ pub fn summary(
     ),
     _ => format!("Run clarity spec compile {id} to view your private draft."),
   };
+  let mut human = format!(
+    "{id}  {state}  {count}/{} answered\n{action}",
+    QUESTIONS.len()
+  );
+  if cmd == "interview status" {
+    let _ = write!(human, "\nSanitized JSONL: {projection_label}");
+  }
   Ok(CliOutput {
     command: cmd,
     session_id: Some(id.into()),
@@ -545,74 +559,33 @@ pub fn summary(
       "pme_evidence":{"vorp_scored":pme_vorp_scored,"failure_categories_mapped":pme_failure_categories_mapped,
         "valid":evidence.is_valid(),"invalid_sections":evidence.invalid_sections()}
     }),
-    warnings: vec![
-      "Raw transcripts and the event log are stored unencrypted in the local Fjall database. Protect the host with full-disk encryption; the database root is created owner-only (0700).".to_string(),
-    ],
-    human: format!(
-      "{id}  {state}  {count}/{} answered\n{action}",
-      QUESTIONS.len()
-    ),
+    warnings,
+    human,
   })
 }
 
-fn read_answer(cmd: &'static str, id: &str, state: &'static str) -> Result<String, CliFailure> {
-  // MASTER_DOC §6A.5: max single answer is 64 KiB after UTF-8 decoding; EOF
-  // before an answer yields StdinClosed (exit 3) with no partial answer; bad
-  // UTF-8 yields InputEncodingInvalid (exit 2). Every failure carries the
-  // session state so the §6A.3 error envelope can report it.
-  const MAX_ANSWER_BYTES: usize = 64 * 1024;
-  let with_state = |mut f: CliFailure| {
-    f.state = Some(state);
-    f
+fn read_answer(
+  cmd: &'static str,
+  id: &str,
+  view: &InterviewPrompt<'_>,
+) -> Result<String, CliFailure> {
+  let rejected = |exit_code, code, message: &str| {
+    let mut error = failure(cmd, id, exit_code, code, message);
+    error.state = Some(view.state.as_str());
+    error.last_seq = view.head.map_or(0, |event| event.seq);
+    error
   };
-  // §6A.5: read one newline-delimited line as raw bytes, size-check before
-  // UTF-8 decoding, require a newline terminator, then decode.
-  let mut raw = Vec::new();
-  let bytes_read = std::io::stdin()
-    .lock()
-    .take((MAX_ANSWER_BYTES + 1) as u64)
-    .read_until(b'\n', &mut raw)
-    .map_err(|e| with_state(failure(cmd, id, 2, "InputEncodingInvalid", &e.to_string())))?;
-  if bytes_read == 0 {
-    return Err(with_state(failure(
-      cmd,
-      id,
-      3,
-      "StdinClosed",
-      "stdin reached EOF before an answer was provided; no partial answer was recorded",
-    )));
-  }
-  if raw.len() > MAX_ANSWER_BYTES {
-    return Err(with_state(failure(
-      cmd,
-      id,
-      2,
-      "InputTooLarge",
-      &format!("Answer exceeds {MAX_ANSWER_BYTES} bytes after UTF-8 decoding"),
-    )));
-  }
-  if raw.last() != Some(&b'\n') {
-    return Err(with_state(failure(
-      cmd,
-      id,
-      2,
-      "InputFramingInvalid",
-      "Answer line was not terminated by a newline",
-    )));
-  }
-  let text = String::from_utf8(raw)
-    .map_err(|e| with_state(failure(cmd, id, 2, "InputEncodingInvalid", &e.to_string())))?;
+  let text = read_answer_line(std::io::stdin().lock())
+    .map_err(|error| rejected(error.exit_code(), error.code(), &error.to_string()))?;
   let trimmed = text.trim();
-  if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-    return Err(with_state(failure(
-      cmd,
-      id,
-      2,
-      "InvalidAnswer",
-      "Enter one nonempty line without control characters",
-    )));
+  if trimmed.is_empty() {
+    return Err(rejected(2, "InvalidAnswer", "Enter one nonempty line"));
   }
-  Ok(trimmed.to_owned())
+  if trimmed.len() == text.len() {
+    Ok(text)
+  } else {
+    Ok(trimmed.to_owned())
+  }
 }
 
 fn validate_answer(
@@ -658,7 +631,7 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
     error.last_seq = view.head.map_or(0, |event| event.seq);
     return Err(error);
   }
-  let prompt = view.question.ok_or_else(|| {
+  let prompt = view.question.as_ref().ok_or_else(|| {
     failure(
       CMD,
       id,
@@ -667,8 +640,8 @@ pub fn answer(id: &str, expected_seq: Option<u64>) -> Output {
       "No question is pending. Check interview status for the next action.",
     )
   })?;
-  let text = read_answer(CMD, id, state)?;
-  let answer_input = answer_input(id, &prompt, text)?;
+  let text = read_answer(CMD, id, &view)?;
+  let answer_input = answer_input(id, prompt, text)?;
   let result_state = reducer_gate(
     &events,
     &ReducerCall {
@@ -728,46 +701,75 @@ fn answer_input(
   })
 }
 
-/// §8A.2 resume row: rebuild the projection state through the reducer,
-/// rejecting invalid states and out-of-sync projections.
-pub fn resume(id: &str) -> Output {
+pub fn resume(id: &str, rebuild: bool) -> Output {
   const CMD: &str = "interview resume";
-  // Scoped so the handle drops before the reducer opens its own (§18 single-writer).
-  let events = {
-    let store = open_store(CMD, Some(id.into()))?;
-    load(&store, CMD, id)?
-  };
-  // §8A.3: a committed projection failure marks the projection out of sync and
-  // blocks resume until rebuilt. The shell has no JSONL projection writer yet, so
-  // the marker is the only source of truth here.
-  let projection_out_of_sync = events
-    .iter()
-    .any(|e| e.event_type == "JsonlProjectionFailed");
-  let input = clarity_web::reducer::ValidatedInput {
-    session_id: id.to_string(),
-    projection_out_of_sync,
-    ..clarity_web::reducer::ValidatedInput::default()
-  };
-  // Resume is idempotent for an already-complete session: a plan --resume
-  // --output pass over a SpecComplete interview returns the terminal state
-  // instead of being rejected, so artifact export can proceed.
-  if reducer_current_state(&events) == clarity_web::reducer::SessionState::SpecComplete {
-    let store = open_store(CMD, Some(id.into()))?;
-    return summary_with_live_lock(&store, CMD, id, &events);
+  let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
+  let state = reducer_current_state(&events);
+  if !rebuild || state != clarity_web::reducer::SessionState::Aborted {
+    reducer_gate(
+      &events,
+      &ReducerCall {
+        cmd: CMD,
+        id,
+        command: clarity_web::reducer::Command::InterviewResume,
+        input: clarity_web::reducer::ValidatedInput {
+          session_id: id.to_string(),
+          ..clarity_web::reducer::ValidatedInput::default()
+        },
+        artifacts: None,
+      },
+    )?;
   }
-  reducer_gate(
-    &events,
-    &ReducerCall {
-      cmd: CMD,
-      id,
-      command: clarity_web::reducer::Command::InterviewResume,
-      input,
-      artifacts: None,
-    },
-  )?;
   let store = open_store(CMD, Some(id.into()))?;
-  let events = load(&store, CMD, id)?;
+  let mut events = load(&store, CMD, id)?;
+  if rebuild
+    && session_projection::inspect(&store, id, &events).status
+      != session_projection::Status::Written
+  {
+    let mut guard = acquire_effect_lock(&store, CMD, id, &events)?;
+    let result = session_projection::refresh(&store, id, Some(&mut guard));
+    drop(guard);
+    events = load(&store, CMD, id)?;
+    if session_projection::inspect(&store, id, &events).status
+      != session_projection::Status::Written
+    {
+      let reason = match result {
+        Ok(()) => "could not verify the rebuilt file against the committed audit".into(),
+        Err(error) => error.to_string(),
+      };
+      let mut error = bind_failure(
+        failure(
+          CMD,
+          id,
+          7,
+          "ProjectionOutOfSync",
+          &format!(
+            "Sanitized JSONL remains out of sync: {reason}. The committed interview is unchanged."
+          ),
+        ),
+        &events,
+      );
+      error.remediation = Some(format!(
+        "Check the projection destination under CLARITY_FJALL_ROOT, then retry {}",
+        rebuild_command(id)
+      ));
+      return Err(error);
+    }
+  }
   summary_with_live_lock(&store, CMD, id, &events)
+}
+
+fn acquire_effect_lock<'a>(
+  store: &'a FjallEventStore,
+  cmd: &'static str,
+  id: &str,
+  events: &[EventEnvelope],
+) -> Result<SessionLockGuard<'a>, CliFailure> {
+  let state = reducer_current_state(events).as_str();
+  let acquire = session_event(id, next_seq(events)?, "SessionLockAcquired", cmd, state);
+  store
+    .append_acquiring_lock_sync_all(&[acquire], &[])
+    .map_err(|error| super::write_failure(cmd, id, &error))
 }
 
 /// §8A.2 abort row: drive the abort through the reducer so terminal sessions are
@@ -805,10 +807,15 @@ pub fn abort(id: &str) -> Output {
       artifacts: None,
     },
   )?;
-  let events = load(&open_store(CMD, Some(id.into()))?, CMD, id)?;
-  let mut out = summary(CMD, id, &events, persisted_projection_status(CMD, id))?;
+  let store = open_store(CMD, Some(id.into()))?;
+  let events = load(&store, CMD, id)?;
+  let mut out = summary_with_live_lock(&store, CMD, id, &events)?;
   out.state = Some(result_state.as_str());
-  out.last_seq = events.last().map_or(0, |e| e.seq);
+  out.last_seq = events
+    .iter()
+    .rev()
+    .find(|event| event.event_type == "SessionLockReleased")
+    .map_or(0, |event| event.seq);
   // §6A.4 row 11: surface the abort timestamp from the committed log so the
   // abort envelope is self-describing without a second read.
   let aborted_at = events
@@ -821,8 +828,8 @@ pub fn abort(id: &str) -> Output {
     "state": result_state.as_str(),
     "last_seq": out.last_seq,
     "aborted_at": aborted_at,
+    "projection_status": out.data["projection_status"],
   });
-  out.human = "Session aborted.".to_string();
   Ok(out)
 }
 
@@ -844,7 +851,7 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
       "The source session changed. Resume it before revising.",
     ));
   }
-  let text = read_answer(CMD, id, view.state.as_str())?;
+  let text = read_answer(CMD, id, &view)?;
   let source = repair::effective_interview(&journal);
   let index = question
     .checked_sub(1)
@@ -911,19 +918,13 @@ pub fn revise(id: &str, question: usize, expected_seq: u64) -> Output {
     .collect();
   // §21: the copied prefix acquires the new session's lock in the same batch as
   // its events. The guard borrows `store`, so it must drop before the handle.
-  let guard = store
+  let mut guard = store
     .append_acquiring_lock_sync_all(&events, &[])
     .map_err(|e| super::write_failure(CMD, &new_id, &e))?;
+  refresh_projection(&store, &new_id, Some(&mut guard));
   drop(guard);
-  // §18 single-writer: drop the source handle so the summary's projection
-  // status read opens a fresh handle without tripping Fjall's exclusive flock.
-  drop(store);
-  summary(
-    CMD,
-    &new_id,
-    &events,
-    persisted_projection_status(CMD, &new_id),
-  )
+  let committed = load(&store, CMD, &new_id)?;
+  summary_with_live_lock(&store, CMD, &new_id, &committed)
 }
 
 /// List sessions one page at a time, ordered by recency, with an opaque cursor.
@@ -1006,98 +1007,24 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
   })
 }
 
-/// One line of the export file: envelope fields plus the projected payload.
-/// Borrowing keeps raw export from copying payloads.
-#[derive(serde::Serialize)]
-struct ExportLine<'a> {
-  session_id: &'a str,
-  seq: u64,
-  event_id: &'a str,
-  event_type: &'a str,
-  created_at: &'a str,
-  /// §6: the default sanitized export is metadata-only (payload removed). The
-  /// payload is emitted only for an explicit `--raw` export.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  payload: Option<&'a Value>,
-}
-
-/// Export payloads after projection, with the redaction counts they carry.
-struct ExportProjection<'a> {
-  payloads: Vec<std::borrow::Cow<'a, Value>>,
-  secrets_detected: usize,
-  by_class: std::collections::BTreeMap<u8, usize>,
-}
-
-/// Raw exports borrow each payload as recorded and only count detections.
-/// Sanitized exports redact every string leaf of a copy (§22A.3).
-fn project_payloads(
-  events: &[EventEnvelope],
-  raw: bool,
-) -> Result<ExportProjection<'_>, serde_json::Error> {
-  let mut projection = ExportProjection {
-    payloads: Vec::with_capacity(events.len()),
-    secrets_detected: 0,
-    by_class: std::collections::BTreeMap::default(),
-  };
-  for e in events {
-    let findings = if raw {
-      let blob = serde_json::to_string(&e.payload)?;
-      projection
-        .payloads
-        .push(std::borrow::Cow::Borrowed(&e.payload));
-      clarity_web::redaction::scan(&blob)
-    } else {
-      let mut payload = e.payload.clone();
-      let findings = clarity_web::redaction::redact_value(&mut payload);
-      projection.payloads.push(std::borrow::Cow::Owned(payload));
-      findings
-    };
-    for f in findings {
-      projection.secrets_detected += 1;
-      *projection.by_class.entry(f.class.index()).or_default() += 1;
-    }
-  }
-  Ok(projection)
-}
-
-fn write_export_file(
-  temp: &std::path::Path,
-  events: &[EventEnvelope],
-  payloads: &[std::borrow::Cow<'_, Value>],
-  raw: bool,
-) -> std::io::Result<()> {
-  let mut file = std::io::BufWriter::new(std::fs::File::create_new(temp)?);
-  for (e, payload) in events.iter().zip(payloads) {
-    serde_json::to_writer(
-      &mut file,
-      &ExportLine {
-        session_id: &e.session_id,
-        seq: e.seq,
-        event_id: &e.event_id,
-        event_type: &e.event_type,
-        created_at: &e.created_at,
-        payload: raw.then(|| payload.as_ref()),
-      },
-    )?;
-    writeln!(file)?;
-  }
-  file
-    .into_inner()
-    .map_err(std::io::IntoInnerError::into_error)?
-    .sync_all()
-}
+const EXPORT: &str = "interview export";
 
 pub fn export(id: &str, raw: bool, consent: bool) -> Output {
-  const CMD: &str = "interview export";
-  // Scope the store so the Fjall handle is dropped before reducer_gate opens a
-  // fresh one: two live handles in a single process trip Fjall's exclusive flock
-  // and surface as DatabaseAlreadyOpen (exit 6).
-  let all = {
-    let store = open_store(CMD, Some(id.into()))?;
-    load(&store, CMD, id)?
-  };
-  // Include the repair lifecycle with the recorded interview, without adding
-  // compilation and export bookkeeping to the transcript.
+  use clarity_web::reducer::{Command, ValidatedInput};
+  let store = open_store(EXPORT, Some(id.into()))?;
+  let all = load(&store, EXPORT, id)?;
+  let (_, decision) = accepted_decision(
+    EXPORT,
+    id,
+    &all,
+    Command::InterviewExport,
+    &ValidatedInput {
+      session_id: id.to_string(),
+      raw_requested: raw,
+      raw_export_consent: consent,
+      ..ValidatedInput::default()
+    },
+  )?;
   let events: Vec<_> = all
     .iter()
     .filter(|event| {
@@ -1107,94 +1034,136 @@ pub fn export(id: &str, raw: bool, consent: bool) -> Output {
           "RepairQuestionsRequested" | "InterviewExhausted"
         )
     })
-    .cloned()
     .collect();
-  let mut out = summary(CMD, id, &all, persisted_projection_status(CMD, id))?;
-  let root_dir = super::default_db_root().map_err(|e| storage_failure(CMD, Some(id.into()), e))?;
-  // §22A.6: the export root and target must be canonical and contained under
-  // the root, free of `..`, symlink escapes, and special-file targets.
-  let root = project_root(&root_dir).map_err(|e| unsafe_path_failure(CMD, id, &e))?;
-  let root_path = PathBuf::from(root.as_str());
+  let root_dir =
+    super::default_db_root().map_err(|e| storage_failure(EXPORT, Some(id.into()), e))?;
+  let root = project_root(&root_dir).map_err(|e| unsafe_path_failure(EXPORT, id, &e))?;
   let path = export_path(
     &root,
-    root_path.join(format!("clarity-export-{}.jsonl", Uuid::new_v4())),
+    root
+      .as_path()
+      .join(format!("clarity-export-{}.jsonl", Uuid::new_v4())),
   )
-  .map_err(|e| unsafe_path_failure(CMD, id, &e))?;
-  let temp = export_path(
-    &root,
-    root_path.join(format!("clarity-export-{}.jsonl.tmp", Uuid::new_v4())),
-  )
-  .map_err(|e| unsafe_path_failure(CMD, id, &e))?;
-  // §22A.3: project each payload for the export file. Raw exports write the
-  // payload as recorded; sanitized exports run the redaction policy over every
-  // string leaf so non-secret product content survives (§22 "Sanitized JSONL may
-  // retain non-secret product content"). The counts describe what is written and
-  // are stamped onto the export event by the reducer.
-  let export_prefix_hash = canonical_sha256(
-    &serde_json::to_vec(&events).map_err(|e| super::serialization_failure(e.to_string()))?,
-  );
-  let projection =
-    project_payloads(&events, raw).map_err(|e| super::serialization_failure(e.to_string()))?;
-  let secrets_detected = projection.secrets_detected;
-  let secrets_redacted = if raw { 0 } else { secrets_detected };
-  let export_redaction = json!({
-    "policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
-    "payload_mode": if raw { "raw" } else { "sanitized" },
-    "secrets_detected": secrets_detected,
-    "secrets_redacted": secrets_redacted,
-    "by_class": projection.by_class,
-  });
-  let export_meta = json!({
-    "kind": "projection",
-    "destination_path_hash": canonical_sha256(path.as_str().as_bytes()),
-    "redaction_policy_version": clarity_web::redaction::REDACTION_POLICY_VERSION,
-    "source_seq": out.last_seq,
-    "source_event_prefix_hash": export_prefix_hash,
-    "mode": if raw { "raw" } else { "sanitized" },
-    "secrets_detected": secrets_detected,
-    "secrets_redacted": secrets_redacted
-  });
-  // §8A.0: route the export mutation through the reducer gate. The reducer
-  // enforces raw consent (§8A.2), transitions the session to Exporting, and
-  // appends the export event carrying the projection payload.
-  let call = ReducerCall {
-    cmd: CMD,
-    id,
-    command: clarity_web::reducer::Command::InterviewExport,
-    input: clarity_web::reducer::ValidatedInput {
-      session_id: id.to_string(),
-      raw_requested: raw,
-      raw_export_consent: consent,
-      export_meta: Some(export_meta),
-      ..clarity_web::reducer::ValidatedInput::default()
+  .map_err(|e| unsafe_path_failure(EXPORT, id, &e))?;
+  let (redaction, mut meta) = export_metadata(id, &all, &events, &path, raw)?;
+  let source_seq = meta["source_seq"].clone();
+  publish_export(
+    &store,
+    decision,
+    &mut meta,
+    || {
+      let digest = all
+        .last()
+        .and_then(|event| event.event_hash.as_deref())
+        .ok_or_else(|| std::io::Error::other("missing export source digest"))?;
+      session_projection::write_export(&path, id, digest, events.iter().copied(), raw)
     },
-    artifacts: None,
-  };
-  let result_state = reducer_gate(&all, &call)?;
-  out.state = Some(result_state.as_str());
-  // Shell effect: write the export file atomically with 0600 permissions.
-  write_export_file(temp.as_path(), &events, &projection.payloads, raw)
-    .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(temp.as_path(), std::fs::Permissions::from_mode(0o600))
-      .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
-  }
-  std::fs::rename(temp.as_path(), path.as_path())
-    .map_err(|e| storage_failure(CMD, Some(id.into()), e.to_string()))?;
-  out.data = json!({"export_path":path.as_str(),"source_seq":out.last_seq,"raw":raw,"redaction_summary":export_redaction});
+    id,
+  )?;
+  let committed = load(&store, EXPORT, id)?;
+  let mut out = summary_with_live_lock(&store, EXPORT, id, &committed)?;
+  out.data = json!({"export_path":path.as_str(),"source_seq":source_seq,"raw":raw,"redaction_summary":redaction});
   out.human = format!(
     "Saved {} events {} to {}",
     events.len(),
     if raw {
       "with raw payloads"
     } else {
-      "with redacted payloads"
+      "without private payloads"
     },
     path.as_str()
   );
   Ok(out)
+}
+
+fn export_metadata(
+  id: &str,
+  all: &[EventEnvelope],
+  events: &[&EventEnvelope],
+  path: &clarity_web::domain::paths::SafeExportPath,
+  raw: bool,
+) -> Result<(Value, Value), CliFailure> {
+  let head = all
+    .last()
+    .ok_or_else(|| failure(EXPORT, id, 7, "InvalidHistory", "Missing export source"))?;
+  let mut by_class: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+  for event in events {
+    tally_export_secrets(&event.payload, &mut by_class);
+  }
+  let detected: usize = by_class.values().sum();
+  let redacted = if raw { 0 } else { detected };
+  let mode = if raw { "raw" } else { "sanitized" };
+  let policy = clarity_web::redaction::REDACTION_POLICY_VERSION;
+  Ok((
+    json!({
+      "policy_version":policy,"payload_mode":mode,"secrets_detected":detected,
+      "secrets_redacted":redacted,"by_class":by_class,
+    }),
+    json!({
+      "kind":"projection","destination_path_hash":canonical_sha256(path.as_str().as_bytes()),
+      "redaction_policy_version":policy,"source_seq":head.seq,"source_event_prefix_hash":head.event_hash,
+      "mode":mode,"secrets_detected":detected,"secrets_redacted":redacted,
+    }),
+  ))
+}
+
+fn tally_export_secrets(value: &Value, tally: &mut std::collections::BTreeMap<u8, usize>) {
+  match value {
+    Value::String(text) => {
+      for finding in clarity_web::redaction::scan(text) {
+        *tally.entry(finding.class.index()).or_default() += 1;
+      }
+    }
+    Value::Array(items) => items
+      .iter()
+      .for_each(|item| tally_export_secrets(item, tally)),
+    Value::Object(items) => items
+      .values()
+      .for_each(|item| tally_export_secrets(item, tally)),
+    _ => {}
+  }
+}
+
+fn publish_export(
+  store: &FjallEventStore,
+  mut decision: clarity_web::reducer::ReducerDecision,
+  meta: &mut Value,
+  write: impl FnOnce() -> std::io::Result<session_projection::FileReceipt>,
+  id: &str,
+) -> Result<(), CliFailure> {
+  let mut written = decision.post_effect_events.pop().ok_or_else(|| {
+    storage_failure(
+      EXPORT,
+      Some(id.into()),
+      "Missing export receipt plan".into(),
+    )
+  })?;
+  if let Some(request) = decision
+    .pre_effect_events
+    .iter_mut()
+    .find(|event| event.event_type == "RawExportRequested")
+  {
+    request.payload = meta.clone();
+    request.payload["consent_granted"] = json!(true);
+  }
+  let mut lock = store
+    .append_acquiring_lock_sync_all(&decision.pre_effect_events, &[])
+    .map_err(|e| super::write_failure(EXPORT, id, &e))?;
+  let result = write().map_err(|e| {
+    let mut error = storage_failure(EXPORT, Some(id.into()), e.to_string());
+    error.state = Some(decision.result_state.as_str());
+    error.last_seq = decision.pre_effect_events.last().map_or(0, |request| request.seq);
+    error.remediation = Some("Check free space and permissions under CLARITY_FJALL_ROOT and retry the export. For raw export, explicitly grant consent again.".into());
+    error
+  }).and_then(|file| {
+    written.created_at = chrono::Utc::now().to_rfc3339();
+    meta["content_hash"] = json!(file.content_hash);
+    meta["size_bytes"] = json!(file.size_bytes);
+    written.payload = std::mem::take(meta);
+    lock.append_refreshing(&[written], &[]).map_err(|e| super::write_failure(EXPORT, id, &e))
+  });
+  refresh_projection(store, id, Some(&mut lock));
+  result
 }
 
 fn complete_answers(cmd: &'static str, id: &str) -> Result<Vec<EventEnvelope>, CliFailure> {
@@ -1257,24 +1226,16 @@ fn is_interview_core(event_type: &str) -> bool {
   )
 }
 
-/// Event types appended by derived commands that must not leak into derived
-/// views. Everything that is not interview-core is bookkeeping.
-fn is_compile_artifact(event_type: &str) -> bool {
-  !is_interview_core(event_type)
-}
-
-/// Drop compile/export artifact events so every derived view (gates, compile,
-/// beads, export) reports the same interview-only event log and the same
-/// `last_seq`, keeping repeated runs idempotent and mutually consistent.
-fn without_compile_artifacts(all: &[EventEnvelope]) -> Vec<EventEnvelope> {
-  all
+fn interview_evidence_hash(events: &[EventEnvelope]) -> Result<String, CliFailure> {
+  let evidence: Vec<_> = events
     .iter()
-    .filter(|event| !is_compile_artifact(&event.event_type))
-    .cloned()
-    .collect()
+    .filter(|event| is_interview_core(&event.event_type))
+    .collect();
+  serde_json::to_vec(&evidence)
+    .map(|bytes| canonical_sha256(&bytes))
+    .map_err(|error| super::serialization_failure(error.to_string()))
 }
 
-/// Stable question id for §19A.3 answer payloads: slug of the section title.
 fn question_slug(index: usize) -> String {
   QUESTIONS
     .get(index)
@@ -1458,14 +1419,6 @@ impl ArtifactGates {
   }
 }
 
-/// Map the draft gate results onto the six canonical §26.2–7 gate ids and ensure
-/// every required gate is present — `interview-coverage` is the draft name for
-/// `required-fields`, and `antithesis`/`vorp` fail explicitly when no score was
-/// parsed — so the reducer's readiness consumes complete per-gate evidence rather
-/// than a single aggregate boolean. The §15 artifact gates `cue-spec` and
-/// `enhanced-bead` follow them. They sit outside `REQUIRED_GATES`, so readiness
-/// enforces them through the artifact branch (`artifacts_validated`,
-/// `EnhancedBeadsValidated`) instead of as required gate ids.
 /// §6A.4 gates row: render the draft gate pass/fail table.
 fn render_gate_table(gates: &[DraftGate]) -> String {
   use std::fmt::Write as _;
@@ -2016,7 +1969,6 @@ pub fn gates(id: &str, draft: bool) -> Output {
   const CMD: &str = "gates run";
   let all = complete_answers(CMD, id)?;
   let events = repair::effective_interview(&all);
-  let mut out = summary(CMD, id, &all, persisted_projection_status(CMD, id))?;
   // §8A.0: gate `gates run` through the pure reducer (rejected only from a
   // terminal/degraded state); the reducer owns state derivation.
   let gates_input = clarity_web::reducer::ValidatedInput {
@@ -2034,6 +1986,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
       artifacts: None,
     },
   )?;
+  let mut out = latest_summary(CMD, id)?;
   out.state = Some(gates_state.as_str());
   let scores = Assessment::from_events(&events);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
@@ -2062,6 +2015,7 @@ pub fn gates(id: &str, draft: bool) -> Output {
       "Run clarity gates run {id} --draft to inspect the draft gate checks."
     ));
     pending.evidence_event_ids = evidence_ids;
+    pending.warnings = out.warnings;
     return Err(pending);
   }
   out.data = json!({
@@ -2083,26 +2037,29 @@ pub fn reducer_current_state(events: &[EventEnvelope]) -> clarity_web::reducer::
   clarity_web::reducer::derive_session_state(events)
 }
 
-/// §26.12: verify the latest snapshot hash against the committed event-log head,
-/// best-effort writing a fresh snapshot when none matches. Shared by the compile
-/// and beads-generate readiness inputs so both gates verify against the same
-/// committed log rather than stale bytes.
-fn snapshot_prefix_matches_for(cmd: &'static str, id: &str, all: &[EventEnvelope]) -> bool {
-  let Ok(store) = open_store(cmd, Some(id.to_string())) else {
-    return false;
-  };
-  all
-    .last()
-    .and_then(|e| e.event_hash.as_deref())
-    .is_some_and(|hash| {
-      let head_seq = all.last().map_or(0, |e| e.seq);
-      match store.read_snapshot(id, head_seq, hash) {
-        Ok(Some(_)) => true,
-        Ok(None) | Err(_) => store
-          .write_snapshot(id, head_seq, hash, json!({ "event_count": all.len() }))
-          .is_ok(),
-      }
+fn readiness_evidence(
+  store: &FjallEventStore,
+  id: &str,
+  all: &[EventEnvelope],
+) -> (bool, clarity_web::reducer::ProjectionReadiness) {
+  use clarity_web::reducer::ProjectionReadiness;
+  let projection =
+    if session_projection::inspect(store, id, all).status == session_projection::Status::Written {
+      ProjectionReadiness::Current
+    } else {
+      ProjectionReadiness::OutOfSync
+    };
+  let snapshot = all.last().is_some_and(|head| {
+    head.event_hash.as_deref().is_some_and(|hash| {
+      store
+        .read_snapshot(id, head.seq, hash)
+        .is_ok_and(|s| s.is_some())
+        || store
+          .write_snapshot(id, head.seq, hash, json!({ "event_count": all.len() }))
+          .is_ok()
     })
+  });
+  (snapshot, projection)
 }
 
 /// Bundled arguments for one reducer gate invocation: the command routing and
@@ -2116,9 +2073,6 @@ struct ReducerCall<'a> {
   artifacts: Option<CompiledArtifacts<'a>>,
 }
 
-/// Run the pure reducer (§8A.0) for a command against the committed prefix and
-/// return the resulting state, or the named rejection as a `CliFailure`. The
-/// shell executes effects afterwards; the reducer owns the state transition.
 fn compile_reducer_gate(
   cmd: &'static str,
   id: &str,
@@ -2126,124 +2080,172 @@ fn compile_reducer_gate(
   effective: &[EventEnvelope],
   artifacts: &CompiledArtifacts<'_>,
 ) -> Result<clarity_web::reducer::SessionState, CliFailure> {
-  let artifact_gates = ArtifactGates {
-    // This compile's own `cue vet` result; the committed log only holds earlier runs.
-    cue_spec: ArtifactGate {
-      passed: artifacts.validated,
-      evidence_event_ids: Vec::new(),
-    },
-    enhanced_bead: ArtifactGate::committed(all, "EnhancedBeadsValidated"),
-  };
-  let gate_results = canonical_gate_results(effective, &artifact_gates);
-  // Derive the entry state from the FULL committed log (§8A.1/§8A.2): a session
-  // already at a terminal state must not re-run `/done` and re-fabricate a second
-  // terminal chain. `spec compile` from SpecComplete is the idempotent re-compile
-  // path.
-  let current = reducer_current_state(all);
-  // §14A.4: the reviewer-repair budget is charged only for questions actually
-  // asked to the user, so count committed reviewer-repair answers on the FULL
-  // committed log instead of repair rounds; once depleted the reducer
-  // transitions to the terminal `InterviewExhausted` state (§6A.2 exit 12).
-  let repair_budget_remaining = clarity_web::reducer::REVIEWER_REPAIR_CAP
-    .saturating_sub(clarity_web::reducer::repair_question_answer_count(all));
-  // §26.12/§26.13: snapshot prefix-hash verification and projection currency for
-  // the readiness gate. Best-effort refresh stamps the current head hash so the
-  // gate verifies against the committed log rather than stale bytes.
-  let snapshot_prefix_matches = snapshot_prefix_matches_for(cmd, id, all);
-  let input = clarity_web::reducer::ValidatedInput {
-    session_id: id.to_string(),
-    artifacts_validated: artifacts.validated,
-    kirk_section_count: artifacts.kirk_sections,
-    gates: gate_results,
-    repair_budget_remaining,
-    projection_out_of_sync: !all.iter().any(|e| e.event_type == "JsonlProjectionWritten"),
-    required_questions: (0..QUESTIONS.len()).map(question_slug).collect(),
-    snapshot_prefix_matches,
-    ..clarity_web::reducer::ValidatedInput::default()
-  };
-  // From `Interviewing` (or a session already frozen by the normal-questioning
-  // cap / exhausted bank) the reducer's `/done` transition opens the reviewer
-  // panel and routes through `finish_done` to the terminal chain; otherwise
-  // compile proceeds from the current state.
-  let command = if matches!(
-    current,
-    clarity_web::reducer::SessionState::Interviewing
-      | clarity_web::reducer::SessionState::NormalQuestioningFrozen
-      | clarity_web::reducer::SessionState::RepairQuestioning
-  ) {
-    clarity_web::reducer::Command::Done
-  } else {
-    clarity_web::reducer::Command::SpecCompile
+  use clarity_web::reducer::{Command, SessionState, ValidatedInput};
+  let command = match reducer_current_state(all) {
+    SessionState::Interviewing
+    | SessionState::NormalQuestioningFrozen
+    | SessionState::RepairQuestioning => Command::Done,
+    _ => Command::SpecCompile,
   };
   let call = ReducerCall {
     cmd,
     id,
     command,
-    input,
+    input: ValidatedInput {
+      session_id: id.into(),
+      kirk_section_count: artifacts.kirk_sections,
+      gates: canonical_gate_results(effective, &ArtifactGates::from_committed(all)),
+      repair_budget_remaining: clarity_web::reducer::REVIEWER_REPAIR_CAP
+        .saturating_sub(clarity_web::reducer::repair_question_answer_count(all)),
+      required_questions: (0..QUESTIONS.len()).map(question_slug).collect(),
+      ..ValidatedInput::default()
+    },
     artifacts: Some(*artifacts),
   };
-  reducer_gate(all, &call)
+  let (state, ()) = run_artifact_command(all, call, |effects| {
+    if effects.contains(&ShellEffect::ArtifactCompile) {
+      artifacts.validate(cmd, id)?;
+    }
+    let bead = if effects.contains(&ShellEffect::BeadGeneration) {
+      let bundle = bead::validated_bundle(cmd, id, effective)?;
+      Some(bundle.receipt(artifacts.hash)?)
+    } else {
+      None
+    };
+    Ok(((), bead))
+  })?;
+  Ok(state)
 }
 
-// The reducer dispatch covers every ReducerCall variant (answer/abort/resume/
-// complete) with its contiguity + terminal-chain guard, so it is inherently long.
-#[allow(clippy::too_many_lines)]
+fn run_artifact_command<T>(
+  full: &[EventEnvelope],
+  mut call: ReducerCall<'_>,
+  evaluate: impl FnOnce(&[ShellEffect]) -> Result<(T, Option<Value>), CliFailure>,
+) -> Result<(clarity_web::reducer::SessionState, T), CliFailure> {
+  let (_, plan) = accepted_decision(call.cmd, call.id, full, call.command, &call.input)?;
+  if plan.shell_effects.is_empty()
+    && plan.pre_effect_events.is_empty()
+    && plan.post_effect_events.is_empty()
+  {
+    return evaluate(&[]).map(|(value, _)| (plan.result_state, value));
+  }
+  let store = open_store(call.cmd, Some(call.id.into()))?;
+  let mut guard = if plan.pre_effect_events.is_empty() {
+    acquire_effect_lock(&store, call.cmd, call.id, full)?
+  } else {
+    store
+      .append_acquiring_lock_sync_all(&plan.pre_effect_events, &[])
+      .map_err(|error| reducer_commit_error(&call, full, &error))?
+  };
+  let committed = load(&store, call.cmd, call.id)?;
+  let result = (|| {
+    let (value, bead_receipt) =
+      evaluate(&plan.shell_effects).map_err(|error| bind_failure(error, &committed))?;
+    let (snapshot, projection) = readiness_evidence(&store, call.id, &committed);
+    call.input.snapshot_prefix_matches = snapshot;
+    call.input.projection = projection;
+    call.input.artifact_validation = ArtifactValidation::Passed;
+    let accepted = accepted_decision(call.cmd, call.id, &committed, call.command, &call.input)?;
+    commit_decision(
+      &committed,
+      &call,
+      accepted,
+      bead_receipt.as_ref(),
+      Some(&mut guard),
+    )
+    .map(|state| (state, value))
+  })();
+  refresh_projection(&store, call.id, Some(&mut guard));
+  result
+}
+
+fn bind_failure(mut failure: CliFailure, full: &[EventEnvelope]) -> CliFailure {
+  let view = InterviewPrompt::from_events(full);
+  failure.state = Some(view.state.as_str());
+  failure.last_seq = view.head.map_or(0, |event| event.seq);
+  failure
+}
+
+fn reducer_commit_error(
+  call: &ReducerCall<'_>,
+  full: &[EventEnvelope],
+  error: &FjallStoreError,
+) -> CliFailure {
+  let failure = super::write_failure(call.cmd, call.id, error);
+  if failure.exit_code == 6 {
+    bind_failure(failure, full)
+  } else {
+    failure
+  }
+}
+
+fn accepted_decision(
+  cmd: &'static str,
+  id: &str,
+  full: &[EventEnvelope],
+  command: clarity_web::reducer::Command,
+  input: &clarity_web::reducer::ValidatedInput,
+) -> Result<
+  (
+    clarity_web::reducer::SessionState,
+    clarity_web::reducer::ReducerDecision,
+  ),
+  CliFailure,
+> {
+  let current = reducer_current_state(full);
+  let now = chrono::Utc::now().to_rfc3339();
+  let decision = clarity_web::reducer::reduce(current, command, input, &now, full);
+  if decision.accepted {
+    return Ok((current, decision));
+  }
+  let err = decision
+    .error
+    .unwrap_or(clarity_web::reducer::ReducerError::CommandNotAllowedInState);
+  let (exit_code, code) = if current == clarity_web::reducer::SessionState::RecoveredDegraded {
+    (11, "RecoveredDegraded")
+  } else {
+    (err.exit_code(), err.as_str())
+  };
+  let mut error = failure(
+    cmd,
+    id,
+    exit_code,
+    code,
+    &format!(
+      "{} rejected in state {}",
+      command.as_str(),
+      current.as_str()
+    ),
+  );
+  error.state = Some(current.as_str());
+  error.last_seq = InterviewPrompt::from_events(full)
+    .head
+    .map_or(0, |event| event.seq);
+  error.evidence_event_ids = full
+    .iter()
+    .rev()
+    .take(3)
+    .map(|e| e.event_id.clone())
+    .collect();
+  Err(error)
+}
+
 fn reducer_gate(
   full: &[EventEnvelope],
   call: &ReducerCall<'_>,
 ) -> Result<clarity_web::reducer::SessionState, CliFailure> {
-  // State derivation and the reducer prefix both use the full contiguous
-  // committed log so the §8A.1 contiguity check and state head stay consistent.
-  // The entry state is derived from the FULL log so terminal states (SpecComplete,
-  // InterviewExhausted) are seen and re-running a compile does not re-fabricate a
-  // second terminal chain (§8A.2).
-  let current = reducer_current_state(full);
-  let now = chrono::Utc::now().to_rfc3339();
-  let decision = clarity_web::reducer::reduce(current, call.command, &call.input, &now, full);
-  if !decision.accepted {
-    let err = decision
-      .error
-      .unwrap_or(clarity_web::reducer::ReducerError::CommandNotAllowedInState);
-    // §6A.2 row 11: a command blocked by the recovery/degraded state exits 11
-    // (RecoveredDegraded cannot complete), not the generic state-rejection 3.
-    let (exit_code, code) = if current == clarity_web::reducer::SessionState::RecoveredDegraded {
-      (11, "RecoveredDegraded")
-    } else {
-      (err.exit_code(), err.as_str())
-    };
-    let mut failure = failure(
-      call.cmd,
-      call.id,
-      exit_code,
-      code,
-      &format!(
-        "{} rejected in state {}",
-        call.command.as_str(),
-        current.as_str()
-      ),
-    );
-    failure.state = Some(current.as_str());
-    // §6A.1 item 6: surface the events supporting the rejection (the recent
-    // committed tail that established the current state) as evidence.
-    failure.evidence_event_ids = full
-      .iter()
-      .rev()
-      .take(3)
-      .map(|e| e.event_id.clone())
-      .collect();
-    return Err(failure);
-  }
-  // §8A.0: append the reducer's decision events so the committed log reflects the
-  // reducer's transitions, re-sequenced after the committed prefix and enriched
-  // with artifact hashes where applicable.
+  let accepted = accepted_decision(call.cmd, call.id, full, call.command, &call.input)?;
+  commit_decision(full, call, accepted, None, None)
+}
+
+fn commit_decision(
+  full: &[EventEnvelope],
+  call: &ReducerCall<'_>,
+  (current, decision): (clarity_web::reducer::SessionState, ReducerDecision),
+  bead_receipt: Option<&Value>,
+  guard: Option<&mut SessionLockGuard<'_>>,
+) -> Result<clarity_web::reducer::SessionState, CliFailure> {
   let seq_base = next_seq(full)?;
-  // Compile commands open the reviewer panel and request repair on a hard gate
-  // failure. The reducer emits ReviewerPanelStarted itself only on the `/done`
-  // not-yet-reviewed path; otherwise the shell appends it with full gate results.
-  let reducer_emitted_review = decision
-    .post_effect_events
-    .iter()
-    .any(|e| e.event_type == "ReviewerPanelStarted");
   let mut seq = seq_base;
   let mut gate_events: Vec<EventEnvelope> = Vec::new();
   for ev in decision
@@ -2254,6 +2256,14 @@ fn reducer_gate(
     let mut enriched = enrich_reducer_event(call.id, ev, call.artifacts.as_ref());
     if let Some(artifacts) = call.artifacts {
       repair::bind_prompt(&mut enriched, artifacts.pme);
+    }
+    if let Some(receipt) = bead_receipt.filter(|_| {
+      matches!(
+        enriched.event_type.as_str(),
+        "EnhancedBeadsGenerated" | "EnhancedBeadsValidated"
+      )
+    }) {
+      enriched.payload = receipt.clone();
     }
     enriched.seq = seq;
     // Re-derive the idempotency key from the committed seq so it always matches
@@ -2321,69 +2331,19 @@ fn reducer_gate(
       seq += 1;
     }
   }
-  // Only open the reviewer panel when the reducer genuinely landed in
-  // `Reviewing`. If §8A.4 readiness already reached `SpecComplete`, appending
-  // `ReviewerPanelStarted` would overwrite the terminal state head with
-  // `Reviewing` (after_event maps it back), masking the completed spec.
-  if matches!(
-    call.command,
-    clarity_web::reducer::Command::SpecCompile | clarity_web::reducer::Command::Done
-  ) && !reducer_emitted_review
-    && matches!(
-      decision.result_state,
-      clarity_web::reducer::SessionState::Reviewing
-    )
-  {
-    if let Some(art) = call.artifacts {
-      let mut review = session_event(
-        call.id,
-        seq,
-        "ReviewerPanelStarted",
-        call.cmd,
-        current.as_str(),
-      );
-      // §19A.5: the panel-open event carries the reviewer set, the hash of the
-      // exact committed prefix under review, the reviewer rubric schema hashes,
-      // and the artifact ids reviewed, binding every verdict to auditable input.
-      review.payload = json!({
-        "kind": "review",
-        "panel_size": 6,
-        "reviewer_set": clarity_web::reducer::REVIEWER_GATE
-          .iter()
-          .map(|(name, gate)| json!({"reviewer": name, "owning_gate": gate}))
-          .collect::<Vec<_>>(),
-        "reviewed_event_prefix_hash": canonical_sha256(
-          &serde_json::to_vec(full).unwrap_or_default(),
-        ),
-        "rubric_schema_hashes": [canonical_sha256(include_bytes!(
-          "../../schemas/reviewer-report.cue"
-        ))],
-        "artifact_ids_reviewed": [art.hash],
-        "gate_results": art.gates.iter().map(|g| json!({"gate": g.gate_id, "passed": g.passed})).collect::<Vec<_>>()
-      });
-      gate_events.push(review);
-    }
-  }
   // Exhaustion is the terminal record even when the compile also emits PME
   // evidence. Keep it last so the delivered receipt identifies that record.
   order_terminal_events(&mut gate_events, call, seq_base);
   if !gate_events.is_empty() {
-    let store = open_store(call.cmd, Some(call.id.into()))?;
-    let result = if decision.lock_action == clarity_web::reducer::LockAction::Release {
-      store.append_abort_sync_all(&gate_events, &derived)
-    } else {
-      store
-        .append_acquiring_lock_sync_all(&gate_events, &derived)
-        .map(drop)
-    };
-    result.map_err(|error| {
-      let mut failure = super::write_failure(call.cmd, call.id, &error);
-      if failure.exit_code == 6 {
-        failure.state = Some(current.as_str());
-        failure.last_seq = seq_base.saturating_sub(1);
-      }
-      failure
-    })?;
+    append_decision(call, &gate_events, &derived, decision.lock_action, guard).map_err(
+      |error| {
+        if error.exit_code == 6 {
+          bind_failure(error, full)
+        } else {
+          error
+        }
+      },
+    )?;
   }
   // §6A.2 exit 12: a terminal InterviewExhausted state is a hard failure, not a
   // success. The decision events are already committed, so the state is preserved
@@ -2392,6 +2352,34 @@ fn reducer_gate(
     return Err(interview_exhausted(call.cmd, call.id, &gate_events));
   }
   Ok(decision.result_state)
+}
+
+fn append_decision(
+  call: &ReducerCall<'_>,
+  events: &[EventEnvelope],
+  derived: &[clarity_web::storage::fjall_event_store::DerivedIndexEntry],
+  lock_action: clarity_web::reducer::LockAction,
+  guard: Option<&mut SessionLockGuard<'_>>,
+) -> Result<(), CliFailure> {
+  let on_error = |error| super::write_failure(call.cmd, call.id, &error);
+  if let Some(guard) = guard {
+    return guard.append_refreshing(events, derived).map_err(on_error);
+  }
+  let store = open_store(call.cmd, Some(call.id.into()))?;
+  let mut guard = if lock_action == clarity_web::reducer::LockAction::Release {
+    store
+      .append_abort_sync_all(events, derived)
+      .map_err(on_error)?;
+    None
+  } else {
+    Some(
+      store
+        .append_acquiring_lock_sync_all(events, derived)
+        .map_err(on_error)?,
+    )
+  };
+  refresh_projection(&store, call.id, guard.as_mut());
+  Ok(())
 }
 
 fn interview_exhausted(cmd: &'static str, id: &str, events: &[EventEnvelope]) -> CliFailure {
@@ -2410,10 +2398,12 @@ fn interview_exhausted(cmd: &'static str, id: &str, events: &[EventEnvelope]) ->
 }
 
 fn order_terminal_events(events: &mut [EventEnvelope], call: &ReducerCall<'_>, start: u64) {
-  let Some(suffix_start) = events
-    .iter()
-    .position(|event| event.event_type == "InterviewExhausted")
-  else {
+  let Some(suffix_start) = events.iter().position(|event| {
+    matches!(
+      event.event_type.as_str(),
+      "InterviewExhausted" | "SpecCompleted"
+    )
+  }) else {
     return;
   };
   if let Some(suffix) = events.get_mut(suffix_start..) {
@@ -2434,6 +2424,18 @@ fn enrich_reducer_event(
 ) -> EventEnvelope {
   let Some(art) = artifacts else { return ev };
   let payload = match ev.event_type.as_str() {
+    "ReviewerPanelStarted" => json!({
+      "kind": "reviewer",
+      "panel_size": 6,
+      "reviewer_set": clarity_web::reducer::REVIEWER_GATE
+        .iter()
+        .map(|(name, gate)| json!({"reviewer": name, "owning_gate": gate}))
+        .collect::<Vec<_>>(),
+      "reviewed_event_prefix_hash": art.hash,
+      "rubric_schema_hashes": [canonical_sha256(include_bytes!("../../schemas/reviewer-report.cue"))],
+      "artifact_ids_reviewed": [format!("{id}-kirk"), format!("{id}-cue-spec")],
+      "gate_results": art.gates.iter().map(|g| json!({"gate": g.gate_id, "passed": g.passed})).collect::<Vec<_>>()
+    }),
     "KirkCompiled" => {
       let bytes = serde_json::to_vec(art.kirk).unwrap_or_default();
       json!({
@@ -2442,7 +2444,7 @@ fn enrich_reducer_event(
         "schema_hash": canonical_sha256(include_bytes!("../../schemas/kirk.cue")),
         "payload_hash": canonical_sha256(&bytes),
         "source_event_prefix_hash": art.hash,
-        "validated": art.validated,
+        "validated": true,
         "section_count": art.kirk_sections
       })
     }
@@ -2550,24 +2552,18 @@ pub fn compile(id: &str) -> Output {
     return Err(interview_exhausted(CMD, id, &all));
   }
   verify_schema_manifest(CMD, id)?;
-  // Compile output must be idempotent across repeated runs: drop the
-  // compile/export artifact events a prior run appended so `last`, the event
-  // log hash, the section zip and the draft gates stay stable. The full log
-  // still seeds `persist_compile_artifacts` so each run appends at a fresh
-  // sequence (avoiding an idempotency-key collision on the same seq).
-  let interview_log = without_compile_artifacts(&all);
-  let events = repair::effective_interview(&interview_log);
+  let events = repair::effective_interview(&all);
   // §11 Double Diamond ordering: effective answers must carry the question
   // bank's phase and never move backwards through the phases.
   if let Some(violation) = phase_order_violation(&events) {
     return Err(failure(CMD, id, 7, "InvalidHistory", violation.as_str()));
   }
-  let last = interview_log
-    .last()
+  let last = all
+    .iter()
+    .rev()
+    .find(|event| is_interview_core(&event.event_type))
     .ok_or_else(|| failure(CMD, id, 7, "SessionNotFound", "Missing answers"))?;
-  let bytes =
-    serde_json::to_vec(&interview_log).map_err(|e| super::serialization_failure(e.to_string()))?;
-  let hash = canonical_sha256(&bytes);
+  let hash = interview_evidence_hash(&all)?;
   let profile = events.first().and_then(|e| e.payload.get("profile"));
   let scores = Assessment::from_events(&events);
   let evidence = pme_adapter::run(&pme_input(pme_extraction_context(id, &events)));
@@ -2595,35 +2591,11 @@ pub fn compile(id: &str) -> Output {
     "metadata":{"generated_at":last.created_at,"source_event_prefix_hash":hash,
       "ai_provider":"clarity-local","model":"kirk-compile-v1"}
   });
-  // §8A.3 fail-closed: validate the compiled kirk against `kirk.cue`
-  // (#KirkContract16) and the spec against `clarity-spec.cue` (#ClaritySpec)
-  // with a real `cue vet`. A rejected artifact never reaches SpecComplete.
-  let kirk_validation = cue_vet(
-    &kirk,
-    include_bytes!("../../schemas/kirk.cue"),
-    "#KirkContract16",
-  );
-  let spec_validation = cue_vet(
-    &spec,
-    include_bytes!("../../schemas/clarity-spec.cue"),
-    "#ClaritySpec",
-  );
-  let artifacts_validated = kirk_validation.is_ok() && spec_validation.is_ok();
-  if let Some(detail) = kirk_validation.err().or_else(|| spec_validation.err()) {
-    return Err(failure(
-      CMD,
-      id,
-      5,
-      "SchemaValidationFailed",
-      &format!("compiled artifact failed CUE validation: {detail}"),
-    ));
-  }
   let artifacts = CompiledArtifacts {
     kirk: &kirk,
     spec: &spec,
     hash: &hash,
     gates: &gates,
-    validated: artifacts_validated,
     kirk_sections: kirk_section_count,
     pme: &evidence,
   };
@@ -2637,6 +2609,7 @@ pub fn compile(id: &str) -> Output {
   out.state = Some(state.as_str());
   out.data = json!({
     "draft":true,
+    "projection_status":out.data.get("projection_status"),
     "question":out.data.get("question"),
     "question_counts":out.data.get("question_counts"),
     "repair_question_counts":out.data.get("repair_question_counts"),
@@ -2723,12 +2696,35 @@ struct CompiledArtifacts<'a> {
   spec: &'a Value,
   hash: &'a str,
   gates: &'a [DraftGate<'a>],
-  /// Real `cue vet` result for the compiled artifacts (§8A.3): true only when
-  /// both kirk and spec validated against their CUE schemas.
-  validated: bool,
   /// Number of KIRK16 sections committed (must be 16 for readiness).
   kirk_sections: usize,
   pme: &'a PmeEvidence,
+}
+
+impl CompiledArtifacts<'_> {
+  fn validate(self, cmd: &'static str, id: &str) -> Result<(), CliFailure> {
+    cue_vet(
+      self.kirk,
+      include_bytes!("../../schemas/kirk.cue"),
+      "#KirkContract16",
+    )
+    .and_then(|()| {
+      cue_vet(
+        self.spec,
+        include_bytes!("../../schemas/clarity-spec.cue"),
+        "#ClaritySpec",
+      )
+    })
+    .map_err(|detail| {
+      failure(
+        cmd,
+        id,
+        5,
+        "SchemaValidationFailed",
+        &format!("compiled artifact failed CUE validation: {detail}"),
+      )
+    })
+  }
 }
 
 /// Run `cue vet` of one compiled artifact against a schema definition (§8A.3
@@ -2968,23 +2964,63 @@ mod tests {
   }
 
   #[test]
-  fn summary_prefers_durable_projection_status_over_event_fallback() {
-    // §18A.1: the summary consumes the durable projection_status keyspace
-    // record when one exists; without one it falls back to the pending
-    // marker when no projection write has been recorded.
-    let events = vec![session_event(
-      "sid",
-      1,
-      "InterviewStarted",
-      "interview status",
-      "Interviewing",
-    )];
-    let persisted = json!({"status":"written","last_seq":7,"written_at":"2026-12-16T00:00:00Z"});
-    let out = summary("interview status", "sid", &events, Some(persisted.clone())).unwrap();
-    assert_eq!(out.data["projection_status"], persisted);
-
-    let out = summary("interview status", "sid", &events, None).unwrap();
-    assert_eq!(out.data["projection_status"]["status"], "pending");
+  fn failed_export_publication_keeps_raw_request_without_claiming_success(
+  ) -> Result<(), Box<dyn std::error::Error>> {
+    use clarity_web::reducer::{Command, ValidatedInput};
+    let dir = tempfile::tempdir()?;
+    let store = FjallEventStore::open(dir.path())?;
+    let id = "clarity-raw-export-failure";
+    let mut start = session_event(id, 1, "InterviewStarted", "interview start", "Interviewing");
+    start.payload["profile"] = json!("rust-cli");
+    drop(store.append_acquiring_lock_sync_all(&[start], &[])?);
+    let all = store.load_events(id)?;
+    let source_hash = all[0]
+      .event_hash
+      .as_deref()
+      .ok_or("missing sealed source hash")?;
+    let root = project_root(dir.path())?;
+    let target = export_path(&root, root.as_path().join("clarity-export-blocked.jsonl"))?;
+    let mut meta = export_metadata(id, &all, &[&all[0]], &target, true)
+      .unwrap()
+      .1;
+    let (_, decision) = accepted_decision(
+      EXPORT,
+      id,
+      &all,
+      Command::InterviewExport,
+      &ValidatedInput {
+        session_id: id.into(),
+        raw_requested: true,
+        raw_export_consent: true,
+        ..ValidatedInput::default()
+      },
+    )
+    .unwrap();
+    let error = publish_export(
+      &store,
+      decision,
+      &mut meta,
+      || {
+        let log = store.load_events(id).unwrap();
+        let request = log.last().expect("committed request before I/O");
+        assert_eq!(request.event_type, "RawExportRequested");
+        assert_eq!(request.payload["consent_granted"], true);
+        std::fs::create_dir(target.as_path())?;
+        session_projection::write_export(&target, id, source_hash, &all, true)
+      },
+      id,
+    )
+    .unwrap_err();
+    assert_eq!(error.exit_code, 7);
+    assert_eq!(error.state, Some("Interviewing"));
+    let log = store.load_events(id)?;
+    assert!(log.iter().all(|e| e.event_type != "RawExportWritten"));
+    assert!(
+      target.as_path().is_dir(),
+      "unrelated destination is not clobbered"
+    );
+    assert_eq!(store.read_session_lock(id)?, None);
+    Ok(())
   }
 
   #[test]
@@ -3111,10 +3147,9 @@ mod tests {
   #[test]
   fn gates_draft_renders_pass_fail_table() {
     let answers = complete_pme_answers();
-    let stripped = without_compile_artifacts(&answers);
-    let scores = Assessment::from_events(&stripped);
-    let evidence = pme_adapter::run(&pme_input(pme_extraction_context("sid", &stripped)));
-    let gates = draft_gates(&stripped, &scores, &evidence);
+    let scores = Assessment::from_events(&answers);
+    let evidence = pme_adapter::run(&pme_input(pme_extraction_context("sid", &answers)));
+    let gates = draft_gates(&answers, &scores, &evidence);
     assert!(!gates.is_empty(), "draft gates must be non-empty");
     let table = render_gate_table(&gates);
     assert!(table.starts_with("Gate "), "table must have a Gate header");

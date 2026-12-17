@@ -166,12 +166,19 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
   fs::create_dir_all(dst).map_err(|_| Error::ReplayFailed)?;
   for entry in fs::read_dir(src).map_err(|_| Error::ReplayFailed)? {
     let entry = entry.map_err(|_| Error::ReplayFailed)?;
+    let name = entry.file_name();
+    if clarity_web::storage::session_projection::is_transcript_entry(&name) {
+      continue;
+    }
     let path = entry.path();
-    let target = dst.join(entry.file_name());
-    if path.is_dir() {
+    let target = dst.join(name);
+    let kind = entry.file_type().map_err(|_| Error::ReplayFailed)?;
+    if kind.is_dir() {
       copy_tree(&path, &target)?;
-    } else {
+    } else if kind.is_file() {
       fs::copy(&path, &target).map_err(|_| Error::ReplayFailed)?;
+    } else {
+      return Err(Error::ReplayFailed);
     }
   }
   Ok(())

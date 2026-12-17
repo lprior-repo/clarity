@@ -40,7 +40,7 @@
     {
       "path": "schemas/events.cue",
       "semantic_version": "1.0.0",
-      "sha256": "5bfcea046309eaf3e49bad5595705494ed2f40420c2dd81c82fd871fd99fd48b",
+      "sha256": "552983610dd574619889c833eb7bf98cb295b2554c3a493255b30a7b4b33b67c",
       "required_definitions": ["#EventEnvelope", "#EventPayload"],
       "validation_command": "cue vet schemas/events.cue"
     },

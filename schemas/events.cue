@@ -298,6 +298,11 @@ package schema
 	source_seq: int & >=0
 	source_event_prefix_hash: string & =~"^sha256:[a-f0-9]{64}$"
 	mode: "raw" | "sanitized"
+	content_hash?: string & =~"^sha256:[a-f0-9]{64}$"
+	size_bytes?: int & >=0
+	secrets_detected?: int & >=0
+	secrets_redacted?: int & >=0
+	consent_granted?: bool
 }
 
 #LockPayload: {

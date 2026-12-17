@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use anyhow::{Context, Result};
+use clarity_web::storage::FjallEventStore;
 use std::{
   fs,
   io::Write,
@@ -10,7 +11,7 @@ use std::{
 
 const PLAN: &str = env!("CARGO_BIN_EXE_clarity-plan");
 
-fn plan(root: &Path, input: &str, cli: &str) -> Result<Output> {
+fn plan(root: &Path, input: impl AsRef<[u8]>, cli: &str) -> Result<Output> {
   let mut child = Command::new(PLAN)
     .env_remove("CLARITY_PLAN_LAUNCHER")
     .env("CLARITY_BIN", cli)
@@ -25,15 +26,25 @@ fn plan(root: &Path, input: &str, cli: &str) -> Result<Output> {
     .stdin
     .take()
     .context("stdin")?
-    .write_all(input.as_bytes())?;
+    .write_all(input.as_ref())?;
   Ok(child.wait_with_output()?)
 }
 
 #[test]
 fn pause_and_truncation_preserve_a_usable_destination() -> Result<()> {
   let temp = tempfile::tempdir()?;
-  for (answer, expected) in [("draft\n/pause\n", 0), ("draft\n", 1)] {
-    let out = plan(temp.path(), answer, env!("CARGO_BIN_EXE_clarity-web"))?;
+  let payload = "é".repeat(32 * 1024);
+  let max_crlf = format!("{payload}\r\npartial");
+  let oversized = format!("draft\n{payload}x\n");
+  for (input, expected, label, saved) in [
+    (b"draft\n/pause\n".as_slice(), 0, "", "draft"),
+    (b"draft\n", 3, "StdinClosed", "draft"),
+    (max_crlf.as_bytes(), 3, "StdinClosed", payload.as_str()),
+    (b"draft\n\xff\n", 2, "InputEncodingInvalid", "draft"),
+    (b"draft\nextra\r\r\n", 2, "InvalidAnswer", "draft"),
+    (oversized.as_bytes(), 2, "InputTooLarge", "draft"),
+  ] {
+    let out = plan(temp.path(), input, env!("CARGO_BIN_EXE_clarity-web"))?;
     assert_eq!(out.status.code(), Some(expected), "{out:?}");
     let text = String::from_utf8(out.stdout)?;
     let line = text
@@ -44,9 +55,27 @@ fn pause_and_truncation_preserve_a_usable_destination() -> Result<()> {
     let args = shlex::split(line).context("shell quoting")?;
     let dest = temp.path().join("someone's draft");
     assert_eq!(args.first().map(String::as_str), Some(PLAN));
-    assert!(args.iter().any(|s| s == "--resume"));
     assert!(args.ends_with(&["--output".into(), dest.display().to_string()]));
     assert!(!dest.exists());
+    let id = args
+      .windows(2)
+      .find_map(|pair| (pair[0] == "--resume").then_some(&pair[1]))
+      .context("session id")?;
+    let events = FjallEventStore::open(temp.path().join("db"))?.load_events(id)?;
+    let answers: Vec<_> = events
+      .iter()
+      .filter(|event| event.event_type == "UserAnswerRecorded")
+      .collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].payload["answer"], saved);
+    if expected != 0 {
+      let error = String::from_utf8(out.stderr)?;
+      assert!(error.starts_with(label), "{error}");
+      assert!(
+        error.contains(&format!("{id} (Interviewing, last_seq {})", answers[0].seq)),
+        "{error}"
+      );
+    }
   }
   Ok(())
 }

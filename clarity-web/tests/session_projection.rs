@@ -1,0 +1,313 @@
+use anyhow::{Context, Result};
+use clarity_web::storage::{EventEnvelope, FjallEventStore};
+use serde_json::{json, Value};
+use std::{
+  fs,
+  os::unix::fs::{symlink, PermissionsExt},
+  path::{Path, PathBuf},
+  process::Stdio,
+  time::Duration,
+};
+use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+const CLI: &str = env!("CARGO_BIN_EXE_clarity-web");
+const ANSWER: &str = "Ship the project planner without copying private answer text.";
+
+struct Session {
+  root: tempfile::TempDir,
+  id: String,
+  projection: PathBuf,
+  start: Value,
+}
+
+async fn cli(root: &Path, args: &[&str], input: &str, code: i32) -> Result<Value> {
+  let mut child = Command::new(CLI)
+    .env("CLARITY_FJALL_ROOT", root)
+    .arg("--json")
+    .args(args)
+    .kill_on_drop(true)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+  child
+    .stdin
+    .take()
+    .context("CLI stdin")?
+    .write_all(input.as_bytes())
+    .await?;
+  let output = timeout(Duration::from_secs(12), child.wait_with_output()).await??;
+  assert_eq!(
+    output.status.code(),
+    Some(code),
+    "{args:?}: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  Ok(serde_json::from_slice(if code == 0 {
+    &output.stdout
+  } else {
+    &output.stderr
+  })?)
+}
+
+impl Session {
+  async fn start() -> Result<Self> {
+    let root = tempfile::tempdir()?;
+    let start = cli(
+      root.path(),
+      &["interview", "start", "--profile", "rust-cli"],
+      "",
+      0,
+    )
+    .await?;
+    let id = start["session_id"]
+      .as_str()
+      .context("session id")?
+      .to_owned();
+    let path = start
+      .pointer("/data/projection_status/path")
+      .and_then(Value::as_str)
+      .context("projection path")?;
+    let projection = PathBuf::from(path);
+    assert_eq!(projection.parent(), Some(root.path()));
+    Ok(Self {
+      root,
+      id,
+      projection,
+      start,
+    })
+  }
+
+  async fn interview(&self, action: &str, flags: &[&str], code: i32) -> Result<Value> {
+    cli(
+      self.root.path(),
+      &[&["interview", action, &self.id][..], flags].concat(),
+      "",
+      code,
+    )
+    .await
+  }
+
+  async fn answer(&self, previous: &Value) -> Result<Value> {
+    let seq = previous["last_seq"]
+      .as_u64()
+      .context("prompt sequence")?
+      .to_string();
+    cli(
+      self.root.path(),
+      &["interview", "answer", &self.id, "--expected-seq", &seq],
+      &format!("{ANSWER}\n"),
+      0,
+    )
+    .await
+  }
+
+  fn log(&self) -> Result<Vec<EventEnvelope>> {
+    Ok(FjallEventStore::open(self.root.path())?.load_events(&self.id)?)
+  }
+}
+
+#[tokio::test]
+async fn durable_projection_is_metadata_only_and_bound_to_source() -> Result<()> {
+  let s = Session::start().await?;
+  assert_eq!(s.start["data"]["projection_status"]["status"], "written");
+  let answer = s.answer(&s.start).await?;
+  let status = s.interview("status", &[], 0).await?;
+  let report = &status["data"]["projection_status"];
+  assert_eq!(report["status"], "written");
+  assert_eq!(report["last_seq"], answer["last_seq"]);
+  let log = s.log()?;
+  let (receipt, prefix) = log.split_last().context("projection receipt")?;
+  let source = prefix.last().context("source event")?;
+  assert_eq!(source.event_type, "UserAnswerRecorded");
+  assert_eq!(source.payload["answer"], ANSWER);
+  assert_eq!(receipt.event_type, "JsonlProjectionWritten");
+  assert_eq!(receipt.payload["source_seq"], source.seq);
+  assert_eq!(
+    receipt.payload["source_event_prefix_hash"],
+    json!(source.event_hash)
+  );
+  assert_eq!(report["canonical_seq"], source.seq);
+  assert_eq!(report["written_at"], receipt.created_at);
+  assert_eq!(
+    fs::metadata(&s.projection)?.permissions().mode() & 0o777,
+    0o600
+  );
+  let file = fs::read_to_string(&s.projection)?;
+  assert_eq!(
+    receipt.payload["content_hash"],
+    clarity_web::storage::canonical_sha256(file.as_bytes())
+  );
+  assert_eq!(receipt.payload["size_bytes"], file.len());
+  let lines: Vec<Value> = file
+    .lines()
+    .map(serde_json::from_str)
+    .collect::<Result<_, _>>()?;
+  let expected: Vec<_> = prefix
+    .iter()
+    .map(|event| {
+      json!({
+        "seq":event.seq,"session_id":event.session_id,"event_id":event.event_id,
+        "created_at":event.created_at,"event_type":event.event_type
+      })
+    })
+    .collect();
+  assert_eq!(
+    lines, expected,
+    "the complete committed source must be projected, without payloads"
+  );
+  assert_eq!(
+    s.interview("status", &[], 0).await?["data"]["projection_status"],
+    *report
+  );
+  assert_eq!(s.log()?, log, "status must not move the event head");
+  Ok(())
+}
+
+#[tokio::test]
+async fn modified_or_missing_projection_rebuilds_without_invalidating_prompt() -> Result<()> {
+  let s = Session::start().await?;
+  let original = fs::read_to_string(&s.projection)?;
+  let tampered = original.replace("InterviewStarted", "InterviewAborted");
+  assert_eq!(original.len(), tampered.len(), "same-length substitution");
+  fs::write(&s.projection, tampered)?;
+  let original_log = s.log()?;
+  let status = s.interview("status", &[], 0).await?;
+  assert_eq!(status["state"], "Interviewing");
+  assert_eq!(status["last_seq"], s.start["last_seq"]);
+  assert_eq!(status["data"]["projection_status"]["status"], "out_of_sync");
+  assert!(status["data"]["projection_status"]["rebuild_command"]
+    .as_str()
+    .context("rebuild hint")?
+    .ends_with(" --rebuild-projection"));
+  assert_eq!(s.log()?, original_log);
+  fs::write(&s.projection, &original)?;
+  fs::set_permissions(&s.projection, fs::Permissions::from_mode(0o644))?;
+  assert_eq!(
+    s.interview("status", &[], 0).await?["data"]["projection_status"]["status"],
+    "out_of_sync"
+  );
+  assert_eq!(
+    fs::metadata(&s.projection)?.permissions().mode() & 0o777,
+    0o644,
+    "status must not repair the file"
+  );
+  fs::remove_file(&s.projection)?;
+  assert_eq!(
+    s.interview("status", &[], 0).await?["data"]["projection_status"]["status"],
+    "out_of_sync"
+  );
+  let rebuilt = s.interview("resume", &["--rebuild-projection"], 0).await?;
+  assert_eq!(rebuilt["data"]["projection_status"]["status"], "written");
+  assert_eq!(rebuilt["data"]["question"], s.start["data"]["question"]);
+  assert_eq!(rebuilt["last_seq"], s.start["last_seq"]);
+  assert!(fs::read_to_string(&s.projection)?.starts_with(&original));
+  let rebuilt_log = s.log()?;
+  s.interview("resume", &["--rebuild-projection"], 0).await?;
+  assert_eq!(
+    s.log()?,
+    rebuilt_log,
+    "a current rebuild should not append an audit or lock event"
+  );
+  assert_eq!(
+    s.answer(&s.start).await?["data"]["question_counts"]["answered"],
+    1
+  );
+  Ok(())
+}
+
+#[tokio::test]
+async fn projection_write_failure_keeps_committed_answer_and_can_be_rebuilt() -> Result<()> {
+  let s = Session::start().await?;
+  let outside = tempfile::tempdir()?;
+  let unrelated = outside.path().join("not-a-projection.jsonl");
+  fs::write(&unrelated, b"unrelated")?;
+  fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o644))?;
+  fs::remove_file(&s.projection)?;
+  symlink(&unrelated, &s.projection)?;
+  let answer = s.answer(&s.start).await?;
+  assert_eq!(answer["data"]["question_counts"]["answered"], 1);
+  assert_eq!(answer["data"]["projection_status"]["status"], "out_of_sync");
+  let log = s.log()?;
+  let (failed, prefix) = log.split_last().context("failure receipt")?;
+  assert_eq!(failed.event_type, "JsonlProjectionFailed");
+  assert_eq!(failed.payload["source_seq"], answer["last_seq"]);
+  assert_eq!(
+    prefix.last().context("committed answer")?.payload["answer"],
+    ANSWER
+  );
+  let resumed = s.interview("resume", &[], 0).await?;
+  assert_eq!(resumed["state"], "Interviewing");
+  assert_eq!(resumed["last_seq"], answer["last_seq"]);
+  let blocked = s.interview("resume", &["--rebuild-projection"], 7).await?;
+  assert_eq!(blocked["error"]["error_code"], "ProjectionOutOfSync");
+  assert_eq!(blocked["last_seq"], answer["last_seq"]);
+  assert!(blocked["error"]["message"]
+    .as_str()
+    .context("rebuild failure detail")?
+    .contains("destination is not a regular file"));
+  assert_eq!(fs::read(&unrelated)?, b"unrelated");
+  assert_eq!(
+    fs::metadata(&unrelated)?.permissions().mode() & 0o777,
+    0o644
+  );
+  assert!(fs::symlink_metadata(&s.projection)?.is_symlink());
+  fs::remove_file(&s.projection)?;
+  let rebuilt = s.interview("resume", &["--rebuild-projection"], 0).await?;
+  assert_eq!(rebuilt["data"]["projection_status"]["status"], "written");
+  assert_eq!(rebuilt["last_seq"], answer["last_seq"]);
+  assert_eq!(rebuilt["data"]["question"], answer["data"]["question"]);
+  assert_eq!(rebuilt["data"]["question_counts"]["answered"], 1);
+  Ok(())
+}
+
+#[tokio::test]
+async fn unprojected_canonical_event_is_visible_without_rewriting_stale_file() -> Result<()> {
+  let s = Session::start().await?;
+  let before = fs::read(&s.projection)?;
+  let start = s.log()?;
+  let source = start.last().context("start receipt")?;
+  let mut appended = source.clone();
+  appended.seq += 1;
+  appended.event_id = uuid::Uuid::now_v7().to_string();
+  appended.idempotency_key = "crash-after-canonical-commit".into();
+  appended.event_type = "GatePassed".into();
+  appended.payload = json!({"kind":"gate", "gate_id":"ears", "passed":true});
+  appended.prev_event_hash = None;
+  appended.event_hash = None;
+  {
+    let store = FjallEventStore::open(s.root.path())?;
+    drop(store.append_acquiring_lock_sync_all(std::slice::from_ref(&appended), &[])?);
+    store.write_projection_status(
+      &s.id,
+      "written",
+      Some(appended.seq),
+      Some(appended.created_at.clone()),
+    )?;
+  }
+  let observed = s.interview("status", &[], 0).await?;
+  assert_eq!(
+    observed["data"]["projection_status"]["status"],
+    "out_of_sync"
+  );
+  assert_eq!(
+    observed["data"]["projection_status"]["canonical_seq"],
+    appended.seq
+  );
+  assert_eq!(
+    observed["data"]["projection_status"]["last_seq"],
+    s.start["last_seq"]
+  );
+  assert_eq!(fs::read(&s.projection)?, before);
+  assert_eq!(observed["last_seq"], s.start["last_seq"]);
+  let store = FjallEventStore::open(s.root.path())?;
+  let cached = store
+    .read_projection_status(&s.id)?
+    .context("cached record")?;
+  assert_eq!(
+    cached.last_seq,
+    Some(appended.seq),
+    "polling status must not rewrite the cache"
+  );
+  Ok(())
+}

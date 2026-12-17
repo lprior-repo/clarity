@@ -86,6 +86,11 @@ enum InterviewCommand {
   },
   Resume {
     session_id: String,
+    #[arg(
+      long,
+      help = "Rebuild the sanitized JSONL from committed Fjall history"
+    )]
+    rebuild_projection: bool,
   },
   Status {
     session_id: String,
@@ -291,7 +296,10 @@ fn run_interview(command: InterviewCommand) -> Result<CliOutput, CliFailure> {
       question,
       expected_seq,
     } => interview::revise(&session_id, question, expected_seq),
-    InterviewCommand::Resume { session_id } => interview::resume(&session_id),
+    InterviewCommand::Resume {
+      session_id,
+      rebuild_projection,
+    } => interview::resume(&session_id, rebuild_projection),
     InterviewCommand::Status { session_id } => summarize_session("interview status", &session_id),
     InterviewCommand::Export {
       session_id,
@@ -372,17 +380,13 @@ fn start_interview(profile: RustProfile) -> Result<CliOutput, CliFailure> {
   // §21: the start lock commits in the same Fjall batch as the reducer's events,
   // so a committed start is always locked. The guard releases the lock when the
   // command returns, on success and on error alike.
-  let guard = store
+  let mut guard = store
     .append_acquiring_lock_sync_all(&events, &derived)
     .map_err(|error| write_failure(CMD, &session_id, &error))?;
+  interview::refresh_projection(&store, &session_id, Some(&mut guard));
   drop(guard);
   let committed = interview::load(&store, CMD, &session_id)?;
-  interview::summary(
-    CMD,
-    &session_id,
-    &committed,
-    interview::projection_status(&store, &session_id),
-  )
+  interview::summary(&store, CMD, &session_id, &committed)
 }
 
 fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutput, CliFailure> {
@@ -394,35 +398,7 @@ fn summarize_session(command: &'static str, session_id: &str) -> Result<CliOutpu
   interview::summary_with_live_lock(&store, command, session_id, &events)
 }
 
-/// §18A.1: refresh every derived keyspace record (`projection_status`,
-/// `bd_mappings`, `artifacts`, `snapshots`) from the committed log. Best-effort
-/// per record: no failure here blocks the read-only status command.
 fn refresh_durable_records(store: &FjallEventStore, session_id: &str, events: &[EventEnvelope]) {
-  // §18A.1: refresh the durable projection_status record from the committed log
-  // so the projection_status keyspace carries a per-session snapshot. The write
-  // is best-effort; a failure here must not block the read-only status command.
-  //
-  // The projection record lives in the projection_status keyspace only. It is
-  // deliberately NOT appended to the interview event log here: `interview
-  // status` is a read-only poll that runs between answered questions, and a
-  // JsonlProjectionWritten log event would consume a sequence slot and displace
-  // the next UserAnswerRecorded, breaking the contiguous interview sequence the
-  // reducer and the §6A.5 stale-sequence check rely on.
-  let projection = events
-    .iter()
-    .rev()
-    .find(|event| event.event_type == "JsonlProjectionWritten");
-  let projection_status = if projection.is_some() {
-    "written"
-  } else {
-    "pending"
-  };
-  let _ = store.write_projection_status(
-    session_id,
-    projection_status,
-    projection.map(|event| event.seq),
-    projection.map(|event| event.created_at.clone()),
-  );
   // §18A.1: refresh durable bd_mappings records from committed BdBeadCreated
   // events so the bd_mappings keyspace carries a per-session mapping cache. The
   // content hash comes from the BdCreateRequested payload that authorized the
@@ -610,13 +586,19 @@ fn tighten_database_permissions(root: &std::path::Path) {
   };
   for entry in entries.flatten() {
     let path = entry.path();
-    let Ok(metadata) = entry.metadata() else {
+    if path
+      .file_name()
+      .is_some_and(clarity_web::storage::session_projection::is_transcript_entry)
+    {
+      continue;
+    }
+    let Ok(kind) = entry.file_type() else {
       continue;
     };
-    if metadata.is_dir() {
+    if kind.is_dir() {
       let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
       tighten_database_permissions(&path);
-    } else {
+    } else if kind.is_file() {
       let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
   }
@@ -748,6 +730,9 @@ fn print_success(output: &CliOutput, json_mode: bool) -> ExitCode {
     }
   } else {
     println!("{}", output.human);
+    for warning in &output.warnings {
+      eprintln!("warning: {warning}");
+    }
   }
   ExitCode::SUCCESS
 }
@@ -762,6 +747,9 @@ fn print_failure(failure: &CliFailure, json_mode: bool) -> ExitCode {
     eprintln!("{}: {}", failure.error_code, failure.message);
     if let Some(remediation) = &failure.remediation {
       eprintln!("remediation: {remediation}");
+    }
+    for warning in &failure.warnings {
+      eprintln!("warning: {warning}");
     }
   }
   ExitCode::from(failure.exit_code)

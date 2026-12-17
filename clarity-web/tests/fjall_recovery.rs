@@ -161,7 +161,10 @@ fn successful_start_and_abort_leave_no_lock_after_reopen() -> TestResult {
     assert_eq!(store.read_session_lock(sid)?, None);
     store.load_events(sid)?
   };
-  assert_eq!(first.len(), 2);
+  assert_eq!(
+    first.last().ok_or("missing projection")?.event_type,
+    "JsonlProjectionWritten"
+  );
   assert_eq!(first[0].event_type, "SessionLockAcquired");
   assert_eq!(first[1].event_type, "InterviewStarted");
   assert_eq!(
@@ -188,24 +191,29 @@ fn successful_start_and_abort_leave_no_lock_after_reopen() -> TestResult {
   );
   let output: Value = serde_json::from_slice(&abort.stdout)?;
   assert_eq!(output["state"], "Aborted");
-  assert_eq!(output["last_seq"], 4);
   let store = FjallEventStore::open(dir.path())?;
   let events = store.load_events(sid)?;
-  assert_eq!(events.len(), 4);
-  assert_eq!(&events[..2], first.as_slice());
-  assert_eq!(events[2].event_type, "InterviewAborted");
-  assert_eq!(events[3].event_type, "SessionLockReleased");
-  assert_eq!(events[3].payload["compare_and_set_result"], "accepted");
-  let owner_hash = events[3].payload["owner_token_hash"]
+  let (before, after) = events.split_at(first.len());
+  assert_eq!(before, first.as_slice());
+  let [aborted, released, projection] = after else {
+    return Err("missing abort, release or projection".into());
+  };
+  assert_eq!(aborted.event_type, "InterviewAborted");
+  assert_eq!(released.event_type, "SessionLockReleased");
+  assert_eq!(output["last_seq"], released.seq);
+  assert_eq!(projection.event_type, "JsonlProjectionWritten");
+  assert_eq!(projection.payload["source_seq"], released.seq);
+  assert_eq!(released.payload["compare_and_set_result"], "accepted");
+  let owner_hash = released.payload["owner_token_hash"]
     .as_str()
     .ok_or("missing release owner hash")?;
   assert_eq!(owner_hash.len(), 71);
   assert!(owner_hash.starts_with("sha256:"));
   assert_ne!(
-    events[3].payload["owner_token_hash"],
+    released.payload["owner_token_hash"],
     first[0].payload["owner_token_hash"]
   );
-  assert!(events[3].payload["released_at"].as_str().is_some());
+  assert!(released.payload["released_at"].as_str().is_some());
   assert_eq!(store.read_session_lock(sid)?, None);
   drop(store);
   let status = cli(dir.path())

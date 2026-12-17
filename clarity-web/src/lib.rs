@@ -30,6 +30,8 @@
 
 pub mod config;
 pub mod domain;
+#[doc(hidden)]
+pub mod input;
 pub mod intent;
 pub mod kirk;
 pub mod lattice;

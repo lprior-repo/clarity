@@ -59,6 +59,9 @@ async fn draft(root: &Path) -> Result<Value> {
   let sid = session["session_id"]
     .as_str()
     .context("missing session ID")?;
+  let mut head = session["last_seq"]
+    .as_u64()
+    .context("first prompt sequence")?;
   for seq in 1..=17 {
     let answer = match seq {
       5 => "Users are lazy and abandon the CLI after 2 failed runs because there is no clear error message.",
@@ -71,21 +74,21 @@ async fn draft(root: &Path) -> Result<Value> {
       }
       _ => "Plan a persistent task tracker.",
     };
-    run(
+    let accepted = run(
       root,
       &[
         "interview",
         "answer",
         sid,
-        // SessionLockAcquired occupies seq 1, so the interview head trails
-        // the loop counter by one.
         "--expected-seq",
-        &(seq + 1).to_string(),
+        &head.to_string(),
       ],
-      // §6A.5 input framing: the answer line must be newline-terminated.
       &format!("{answer}\n"),
     )
     .await?;
+    head = accepted["last_seq"]
+      .as_u64()
+      .context("next prompt sequence")?;
   }
   let generated = run(root, &["beads", "generate", sid], "").await?;
   generated

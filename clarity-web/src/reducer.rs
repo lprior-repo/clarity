@@ -399,9 +399,13 @@ pub struct ReviewerOutcome {
   pub repair_questions: Vec<String>,
 }
 
-/// Validated command input plus the typed evidence the reducer needs for §8A.3
-/// stuck cases. The reducer never reads free-form AI/reviewer prose; it reads
-/// only these typed fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionReadiness {
+  Unchecked,
+  Current,
+  OutOfSync,
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // §8A.3 stuck-case evidence is inherently boolean.
 pub struct ValidatedInput {
@@ -419,10 +423,6 @@ pub struct ValidatedInput {
   pub raw_export_consent: bool,
   /// The caller requested a raw export (as opposed to the sanitized default).
   pub raw_requested: bool,
-  /// Projection payload stamped onto the export event (§22A.3): destination
-  /// path hash, redaction summary, source seq, and prefix hash. `None` leaves
-  /// the event payload empty.
-  pub export_meta: Option<serde_json::Value>,
   /// Remaining reviewer-repair question budget (§9).
   pub repair_budget_remaining: u32,
   /// Per-canonical-gate outcomes (§26.2–7). Readiness requires a current pass for
@@ -430,15 +430,13 @@ pub struct ValidatedInput {
   pub gates: Vec<GateResult>,
   /// Gate id targeted by a `Skip` command (§8A.2), carried on `SkipAttempted`.
   pub skip_gate: Option<String>,
-  /// Kirk + CUE artifacts compiled and validated.
-  pub artifacts_validated: bool,
+  pub artifact_validation: ArtifactValidation,
   /// Number of KIRK16 sections in the compiled artifact (§26.8). Readiness
   /// requires exactly 16, stamped onto the committed `KirkCompiled` event.
   pub kirk_section_count: usize,
   /// Canonical schema version accepted on append/replay.
   pub schema_version_ok: bool,
-  /// JSONL projection marked out of sync after a canonical commit (§8A.3).
-  pub projection_out_of_sync: bool,
+  pub projection: ProjectionReadiness,
   /// §14A.4 typed reviewer failure outcomes committed onto `ReviewerFailed`.
   pub reviewer_outcomes: Vec<ReviewerOutcome>,
   /// §27.5 required question ids (slugs) for `InterviewExhausted.missing_answers`.
@@ -461,14 +459,13 @@ impl Default for ValidatedInput {
       actor: None,
       raw_export_consent: false,
       raw_requested: false,
-      export_meta: None,
       repair_budget_remaining: 0,
       gates: Vec::new(),
       skip_gate: None,
-      artifacts_validated: false,
+      artifact_validation: ArtifactValidation::NotRun,
       kirk_section_count: 0,
       schema_version_ok: true,
-      projection_out_of_sync: false,
+      projection: ProjectionReadiness::Unchecked,
       reviewer_outcomes: Vec::new(),
       required_questions: Vec::new(),
       questions_exhausted: false,
@@ -476,6 +473,14 @@ impl Default for ValidatedInput {
       start_profile: None,
     }
   }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactValidation {
+  #[default]
+  NotRun,
+  Rejected,
+  Passed,
 }
 
 impl ValidatedInput {
@@ -614,7 +619,8 @@ fn build_event(
 /// named reviewer passes each at or above the §14A.3 confidence floor.
 #[must_use]
 fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &ValidatedInput) -> bool {
-  let has_artifact = |t: &str| prefix.iter().any(|e| e.event_type == t);
+  let evidence = suffix_after_last_answer(prefix);
+  let has_artifact = |t: &str| evidence.iter().any(|e| e.event_type == t);
   if !(has_artifact("KirkCompiled")
     && has_artifact("CueSpecCompiled")
     && has_artifact("CueSpecValidated")
@@ -629,7 +635,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &Validate
   // sections, so a fabricated or unvalidated compile/bead chain cannot satisfy
   // readiness.
   let has_validated_payload = |event_type: &str| {
-    prefix.iter().any(|e| {
+    evidence.iter().any(|e| {
       e.event_type == event_type
         && e
           .payload
@@ -640,7 +646,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &Validate
   };
   let cue_validated = has_validated_payload("CueSpecValidated");
   let beads_validated = has_validated_payload("EnhancedBeadsValidated");
-  let kirk_sections = prefix.iter().any(|e| {
+  let kirk_sections = evidence.iter().any(|e| {
     e.event_type == "KirkCompiled"
       && e
         .payload
@@ -653,7 +659,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &Validate
   }
   // §26.2–7: one current `GatePassed` per required gate id.
   let gate_passed = |gid: &str| {
-    prefix.iter().any(|e| {
+    evidence.iter().any(|e| {
       e.event_type == "GatePassed"
         && e.payload.get("gate_id").and_then(serde_json::Value::as_str) == Some(gid)
     })
@@ -663,7 +669,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &Validate
   }
   // §14A.3: six distinct named reviewers, each confidence >= 0.75.
   let reviewer_passed = |name: &str| {
-    prefix.iter().any(|e| {
+    evidence.iter().any(|e| {
       e.event_type == "ReviewerPassed"
         && e
           .payload
@@ -684,7 +690,7 @@ fn prefix_has_spec_complete_readiness(prefix: &[EventEnvelope], input: &Validate
   && input.snapshot_prefix_matches
   // §26.13: projection is current or explicitly marked out-of-sync; §8A.3 keeps
   // the canonical transition when it is marked.
-  && (has_artifact("JsonlProjectionWritten") || input.projection_out_of_sync)
+  && input.projection != ProjectionReadiness::Unchecked
   // §26.14: every hard-gate skip attempt must be resolved by a later pass.
   && prefix
     .iter()
@@ -919,44 +925,12 @@ const AI_TERMINAL_EVENTS: [&str; 8] = [
   "AiEffectAmbiguous",
 ];
 
-fn cmd_resume(
-  current: SessionState,
-  input: &ValidatedInput,
-  ctx: &BuildCtx,
-  prefix: &[EventEnvelope],
-) -> ReducerDecision {
+fn cmd_resume(current: SessionState, ctx: &BuildCtx, prefix: &[EventEnvelope]) -> ReducerDecision {
   // Resume is rejected only from the absorbing Aborted state. SpecComplete is
   // resumable: the pause-plan flow resumes a compiled session to run
   // compile/beads/emit (§8A.2).
   if current == SessionState::Aborted {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
-  }
-  // §8A.3: a committed projection failure keeps the canonical transition and
-  // marks the session degraded; resume commits `RecoveredDegraded` so the
-  // degraded state stays reachable through the canonical path (§26.1 then
-  // blocks SpecComplete until raw evidence is restored).
-  if input.projection_out_of_sync {
-    if prefix
-      .iter()
-      .any(|e| e.event_type == "JsonlProjectionFailed")
-    {
-      let mut d = ReducerDecision::accept(SessionState::RecoveredDegraded, LockAction::Acquire);
-      let seq = next_base_seq(prefix);
-      d.pre_effect_events.push(build_event(
-        ctx,
-        seq,
-        "RecoveredDegraded",
-        SessionState::RecoveredDegraded,
-        json!({ "reason": "JsonlProjectionFailed" }),
-      ));
-      d.derived_index_updates.push(DerivedIndexUpdate {
-        index: "session_state".into(),
-        key: ctx.session_id.to_string(),
-        value: SessionState::RecoveredDegraded.as_str().to_string(),
-      });
-      return d;
-    }
-    return ReducerDecision::reject(current, ReducerError::ProjectionOutOfSync);
   }
   // §20A: scan the committed prefix for orphaned `AiCallRequested` events (no
   // following terminal AI event) and append ambiguous-effect recovery under the
@@ -1081,7 +1055,7 @@ fn cmd_answer(
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
   let answer = input.answer.clone().unwrap_or_default();
-  if answer.trim().is_empty() {
+  if answer.len() > crate::input::MAX_ANSWER_BYTES || answer.trim().is_empty() {
     return ReducerDecision::reject(current, ReducerError::InputTooLarge);
   }
   let mut d = ReducerDecision::accept(current, LockAction::None);
@@ -1239,32 +1213,33 @@ fn cmd_done(
     return ReducerDecision::reject(current, ReducerError::ReviewerEvidenceInvalid);
   }
   let mut d = ReducerDecision::accept(current, LockAction::None);
-  // Freeze normal questioning when leaving Interviewing; otherwise record phase completion.
-  let freeze = current == SessionState::Interviewing;
-  let freeze_type = if freeze {
+  let mut seq = next_base_seq(prefix);
+  let failed = input.failed_gates();
+  let compile = ArtifactKind::Spec.plan(&mut d, ctx, prefix, &mut seq);
+  let generate = failed.is_empty() && ArtifactKind::Bead.plan(&mut d, ctx, prefix, &mut seq);
+  if (compile || generate)
+    && !artifact_validation_passed(&mut d, input, ReducerError::SchemaValidationFailed)
+  {
+    return d;
+  }
+  let freeze_type = if current == SessionState::Interviewing {
     "NormalQuestioningFrozen"
   } else {
     "PhaseCompleted"
   };
-  let mut seq = next_base_seq(prefix);
-  d.pre_effect_events
+  d.post_effect_events
     .push(build_event(ctx, seq, freeze_type, current, json!({})));
   seq += 1;
   d.shell_effects.push(ShellEffect::GateCalculation);
   d.shell_effects.push(ShellEffect::ReviewerPanel);
-
-  // §26.2–7: route on per-gate evidence. A failing gate emits one `GateFailed`
-  // carrying its id so the failure is attributable and readiness cannot pass.
-  let failed = input.failed_gates();
+  if compile {
+    ArtifactKind::Spec.record(&mut d, ctx, input, &mut seq);
+  }
   if !failed.is_empty() {
     route_failed_gates(&mut d, ctx, current, input, prefix, &failed, &mut seq);
     return d;
   }
 
-  // All seven hard gates pass (§26.2–7 / §14A.3). Open the reviewer panel and emit
-  // the full terminal chain (six named reviewer passes at the confidence floor
-  // plus one GatePassed per required gate) from the same evidence, so readiness
-  // can consume it whether or not artifacts are compiled yet.
   d.post_effect_events.push(build_event(
     ctx,
     seq,
@@ -1273,29 +1248,39 @@ fn cmd_done(
     json!({}),
   ));
   seq += 1;
-  emit_terminal_chain(&mut d, ctx, current, &mut seq, input, prefix);
+  emit_review_verdicts(&mut d, ctx, current, &mut seq, input);
+  if generate {
+    ArtifactKind::Bead.record(&mut d, ctx, input, &mut seq);
+  }
 
-  // §8A.4: SpecComplete only when artifacts are compiled/validated AND the
-  // combined prefix carries full readiness (gates + reviewers + artifacts + beads).
+  d.result_state = SessionState::Reviewing;
+  complete_with_readiness(&mut d, ctx, prefix, input, seq);
+  d
+}
+
+fn complete_with_readiness(
+  decision: &mut ReducerDecision,
+  ctx: &BuildCtx,
+  prefix: &[EventEnvelope],
+  input: &ValidatedInput,
+  seq: u64,
+) {
+  if decision.result_state == SessionState::SpecComplete || !input.all_required_gates_pass() {
+    return;
+  }
   let mut combined = prefix.to_vec();
-  combined.extend(d.pre_effect_events.iter().cloned());
-  combined.extend(d.post_effect_events.iter().cloned());
-  if input.artifacts_validated && prefix_has_spec_complete_readiness(&combined, input) {
-    d.result_state = SessionState::SpecComplete;
-    // Append `SpecCompleted` to the END of the post chain so it is the last
-    // state-bearing event; otherwise `EnhancedBeadsValidated` (which derives
-    // `Reviewing`) would sit after it and mask the terminal state head.
-    d.post_effect_events.push(build_event(
+  combined.extend(decision.pre_effect_events.iter().cloned());
+  combined.extend(decision.post_effect_events.iter().cloned());
+  if prefix_has_spec_complete_readiness(&combined, input) {
+    decision.result_state = SessionState::SpecComplete;
+    decision.post_effect_events.push(build_event(
       ctx,
       seq,
       "SpecCompleted",
       SessionState::SpecComplete,
       json!({}),
     ));
-  } else {
-    d.result_state = SessionState::Reviewing;
   }
-  d
 }
 
 /// §26.2–7 / §14A.4: route a failed-gate completion. Emit one `GateFailed` per
@@ -1402,19 +1387,12 @@ fn route_failed_gates(
   }
 }
 
-/// Emit six named reviewer passes (each with §14A.3 confidence), one
-/// `GatePassed` per required gate id with its proving evidence, and the
-/// artifact/bead terminal chain onto `d.post_effect_events`, advancing `seq`.
-// §14A.3/F1: `prefix` carries the committed evidence the reviewer confidences
-// are derived from; the parameter count exceeds the pedantic threshold by one.
-#[allow(clippy::too_many_arguments)]
-fn emit_terminal_chain(
+fn emit_review_verdicts(
   d: &mut ReducerDecision,
   ctx: &BuildCtx,
   current: SessionState,
   seq: &mut u64,
   input: &ValidatedInput,
-  _prefix: &[EventEnvelope],
 ) {
   // §14A.3: six distinct named reviewers, confidence derived from the gate each
   // owns; readiness only accepts passes at or above the 0.75 floor.
@@ -1448,35 +1426,108 @@ fn emit_terminal_chain(
     ));
     *seq += 1;
   }
+}
 
-  d.shell_effects.push(ShellEffect::ArtifactCompile);
-  // Stamp the readiness-bearing payloads onto the committed artifact events so
-  // `prefix_has_spec_complete_readiness` sees real validation evidence rather than
-  // bare existence (§8A.3). `enrich_reducer_event` later overlays hashes.
-  for t in ["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"] {
-    let payload = match t {
-      "KirkCompiled" => json!({
-        "validated": input.artifacts_validated,
-        "section_count": input.kirk_section_count
-      }),
-      "CueSpecValidated" => json!({ "validated": input.artifacts_validated }),
-      _ => json!({}),
-    };
-    d.post_effect_events
-      .push(build_event(ctx, *seq, t, current, payload));
-    *seq += 1;
+#[derive(Clone, Copy)]
+enum ArtifactKind {
+  Spec,
+  Bead,
+}
+
+impl ArtifactKind {
+  const fn request(self) -> &'static str {
+    match self {
+      Self::Spec => "ArtifactCompileRequested",
+      Self::Bead => "BeadGenerationRequested",
+    }
   }
-  d.shell_effects.push(ShellEffect::BeadGeneration);
-  for t in ["EnhancedBeadsGenerated", "EnhancedBeadsValidated"] {
-    // §26.10: readiness consumes a real `validated: true` payload for the bead
-    // chain, mirroring the `CueSpecValidated` stamp (§8A.3).
-    let payload = match t {
-      "EnhancedBeadsValidated" => json!({ "validated": input.artifacts_validated }),
-      _ => json!({}),
+
+  const fn validated(self) -> &'static str {
+    match self {
+      Self::Spec => "CueSpecValidated",
+      Self::Bead => "EnhancedBeadsValidated",
+    }
+  }
+
+  fn plan(
+    self,
+    decision: &mut ReducerDecision,
+    ctx: &BuildCtx,
+    prefix: &[EventEnvelope],
+    seq: &mut u64,
+  ) -> bool {
+    let request = self.request();
+    let terminal = self.validated();
+    let previous = suffix_after_last_answer(prefix)
+      .iter()
+      .rev()
+      .find(|event| event.event_type == request || event.event_type == terminal);
+    if previous.is_some_and(|event| {
+      event.event_type == terminal
+        && event.payload["validated"].as_bool() == Some(true)
+        && event.payload["payload_hash"].is_string()
+    }) {
+      return false;
+    }
+    if previous.is_none_or(|event| event.event_type != request) {
+      decision.pre_effect_events.push(build_event(
+        ctx,
+        *seq,
+        request,
+        decision.result_state,
+        json!({}),
+      ));
+      *seq += 1;
+    }
+    decision.lock_action = LockAction::Acquire;
+    decision.shell_effects.push(match self {
+      Self::Spec => ShellEffect::ArtifactCompile,
+      Self::Bead => ShellEffect::BeadGeneration,
+    });
+    true
+  }
+
+  fn record(
+    self,
+    decision: &mut ReducerDecision,
+    ctx: &BuildCtx,
+    input: &ValidatedInput,
+    seq: &mut u64,
+  ) {
+    let outcomes: &[&str] = match self {
+      Self::Spec => &["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"],
+      Self::Bead => &["EnhancedBeadsGenerated", "EnhancedBeadsValidated"],
     };
-    d.post_effect_events
-      .push(build_event(ctx, *seq, t, current, payload));
-    *seq += 1;
+    for &event_type in outcomes {
+      let mut payload = json!({"validated": true});
+      if event_type == "KirkCompiled" {
+        payload["section_count"] = json!(input.kirk_section_count);
+      }
+      decision.post_effect_events.push(build_event(
+        ctx,
+        *seq,
+        event_type,
+        decision.result_state,
+        payload,
+      ));
+      *seq += 1;
+    }
+  }
+}
+
+const fn artifact_validation_passed(
+  decision: &mut ReducerDecision,
+  input: &ValidatedInput,
+  error: ReducerError,
+) -> bool {
+  match input.artifact_validation {
+    ArtifactValidation::NotRun => false,
+    ArtifactValidation::Rejected => {
+      decision.error = Some(error);
+      decision.accepted = false;
+      false
+    }
+    ArtifactValidation::Passed => true,
   }
 }
 
@@ -1660,50 +1711,18 @@ fn cmd_spec_compile(
   if !valid {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
-  // §8A.2 idempotency: a re-compile with no intervening answer must not
-  // re-append the artifact block or its readiness/repair/PME events. Scan the
-  // suffix after the most recent answer for the compile marker
-  // `ArtifactCompileRequested`; a prior compile may sit behind gate events, so
-  // the marker need not be at the suffix head. When present with no answer
-  // after it, the compile is a no-op so review replays stay byte-stable.
-  let compile_suffix = suffix_after_last_answer(prefix);
-  let compile_already = compile_suffix
-    .iter()
-    .any(|e| e.event_type == "ArtifactCompileRequested");
-  if compile_already {
-    return ReducerDecision::accept(current, LockAction::None);
-  }
   let mut d = ReducerDecision::accept(current, LockAction::None);
   let mut seq = next_base_seq(prefix);
-  d.pre_effect_events.push(build_event(
-    ctx,
-    seq,
-    "ArtifactCompileRequested",
-    current,
-    json!({}),
-  ));
-  seq += 1;
-  d.shell_effects.push(ShellEffect::ArtifactCompile);
-  if !input.artifacts_validated {
-    // §8A.3: artifact compiles but validation fails -> stay, report failure while
-    // retaining the ArtifactCompileRequested evidence.
-    let mut rejected = d;
-    rejected.error = Some(ReducerError::SchemaValidationFailed);
-    rejected.accepted = false;
-    return rejected;
+  if !ArtifactKind::Spec.plan(&mut d, ctx, prefix, &mut seq)
+    || !artifact_validation_passed(&mut d, input, ReducerError::SchemaValidationFailed)
+  {
+    return d;
   }
-  for t in ["KirkCompiled", "CueSpecCompiled", "CueSpecValidated"] {
-    d.post_effect_events
-      .push(build_event(ctx, seq, t, current, json!({})));
-    seq += 1;
-  }
-  // §8A.3: a re-compile must route on gate evidence exactly like `/done`, so a
-  // session whose gates fail parks in RepairQuestioning rather than drifting to
-  // Reviewing on the second pass. This keeps the derived assessment state stable
-  // across the plan-time compile and the review-time replay re-compile, so the
-  // saved and replayed drafts are byte-identical.
+  ArtifactKind::Spec.record(&mut d, ctx, input, &mut seq);
   let failed = input.failed_gates();
-  if !failed.is_empty() {
+  if failed.is_empty() {
+    complete_with_readiness(&mut d, ctx, prefix, input, seq);
+  } else if current != SessionState::SpecComplete {
     if input.repair_budget_remaining > 0 {
       d.result_state = SessionState::RepairQuestioning;
       let repair_questions: Vec<String> = failed
@@ -1745,67 +1764,15 @@ fn cmd_beads_generate(
   ) {
     return ReducerDecision::reject(current, ReducerError::CommandNotAllowedInState);
   }
-  // §8A.2 idempotency: a repeated `beads generate` over an unchanged answer log
-  // must not re-append the bead block. When the suffix after the most recent
-  // answer already carries a bead generation marker, the command is a no-op so
-  // review replays stay byte-stable.
-  let bead_suffix = suffix_after_last_answer(prefix);
-  if bead_suffix
-    .iter()
-    .any(|e| e.event_type == "BeadGenerationRequested")
-  {
-    return ReducerDecision::accept(current, LockAction::None);
-  }
   let mut d = ReducerDecision::accept(current, LockAction::None);
   let mut seq = next_base_seq(prefix);
-  d.pre_effect_events.push(build_event(
-    ctx,
-    seq,
-    "BeadGenerationRequested",
-    current,
-    json!({}),
-  ));
-  seq += 1;
-  d.shell_effects.push(ShellEffect::BeadGeneration);
-  if !input.artifacts_validated {
-    let mut rejected = d;
-    rejected.error = Some(ReducerError::ArtifactGenerationIncomplete);
-    rejected.accepted = false;
-    return rejected;
+  if !ArtifactKind::Bead.plan(&mut d, ctx, prefix, &mut seq)
+    || !artifact_validation_passed(&mut d, input, ReducerError::ArtifactGenerationIncomplete)
+  {
+    return d;
   }
-  d.post_effect_events.push(build_event(
-    ctx,
-    seq,
-    "EnhancedBeadsGenerated",
-    current,
-    json!({}),
-  ));
-  seq += 1;
-  d.post_effect_events.push(build_event(
-    ctx,
-    seq,
-    "EnhancedBeadsValidated",
-    current,
-    // §26.10: stamp the real validation result so readiness cannot be satisfied
-    // by event existence alone (mirrors the `CueSpecValidated` payload).
-    json!({ "validated": input.artifacts_validated }),
-  ));
-  // §8A.4 readiness evaluated against the combined prefix (committed + this
-  // arm's own post-effect batch) so a first-pass `/done` -> compile -> generate
-  // flow can reach SpecComplete.
-  let mut combined = prefix.to_vec();
-  combined.extend(d.pre_effect_events.iter().cloned());
-  combined.extend(d.post_effect_events.iter().cloned());
-  if input.all_required_gates_pass() && prefix_has_spec_complete_readiness(&combined, input) {
-    d.result_state = SessionState::SpecComplete;
-    d.post_effect_events.push(build_event(
-      ctx,
-      seq,
-      "SpecCompleted",
-      SessionState::SpecComplete,
-      json!({}),
-    ));
-  }
+  ArtifactKind::Bead.record(&mut d, ctx, input, &mut seq);
+  complete_with_readiness(&mut d, ctx, prefix, input, seq);
   d
 }
 
@@ -1880,32 +1847,18 @@ fn cmd_export(
   if input.raw_requested && !input.raw_export_consent {
     return ReducerDecision::reject(current, ReducerError::RawExportRequiresExplicitConsent);
   }
-  let raw = input.raw_requested && input.raw_export_consent;
-  let meta = input.export_meta.clone().unwrap_or_else(|| json!({}));
-  let mut d = ReducerDecision::accept(current, LockAction::None);
-  let mut seq = next_base_seq(prefix);
-  if raw {
-    d.pre_effect_events.push(build_event(
-      ctx,
-      seq,
-      "RawExportRequested",
-      current,
-      json!({}),
-    ));
-    seq += 1;
-    d.shell_effects.push(ShellEffect::ExportWrite);
-    d.post_effect_events
-      .push(build_event(ctx, seq, "RawExportWritten", current, meta));
+  let mut d = ReducerDecision::accept(current, LockAction::Acquire);
+  let seq = next_base_seq(prefix);
+  let (request, written) = if input.raw_requested {
+    ("RawExportRequested", "RawExportWritten")
   } else {
-    d.shell_effects.push(ShellEffect::ExportWrite);
-    d.post_effect_events.push(build_event(
-      ctx,
-      seq,
-      "SanitizedExportWritten",
-      current,
-      meta,
-    ));
-  }
+    ("SessionLockAcquired", "SanitizedExportWritten")
+  };
+  d.pre_effect_events
+    .push(build_event(ctx, seq, request, current, json!({})));
+  d.shell_effects.push(ShellEffect::ExportWrite);
+  d.post_effect_events
+    .push(build_event(ctx, seq + 1, written, current, json!({})));
   d
 }
 
@@ -1938,7 +1891,7 @@ pub fn reduce(
 
   match command {
     Command::InterviewStart => cmd_start(current_state, &ctx, &sid, input),
-    Command::InterviewResume => cmd_resume(current_state, input, &ctx, prefix),
+    Command::InterviewResume => cmd_resume(current_state, &ctx, prefix),
     Command::UserAnswer => cmd_answer(current_state, input, &ctx, prefix),
     Command::Done => cmd_done(current_state, input, &ctx, prefix),
     Command::Skip => cmd_skip(current_state, input, &ctx, prefix),
@@ -2158,15 +2111,21 @@ mod tests {
   }
 
   #[test]
-  fn done_freezes_and_starts_reviewers_when_not_done() {
+  fn done_starts_reviewers_after_validating_artifacts() {
     let mut i = input();
-    // All gates pass but artifacts are not yet compiled/validated: `/done` parks
-    // in Reviewing and starts the reviewer panel rather than fabricating the
-    // terminal chain.
     i.gates = all_pass_gates();
+    i.artifact_validation = ArtifactValidation::Passed;
     let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
     assert!(d.accepted);
-    assert_eq!(d.pre_effect_events[0].event_type, "NormalQuestioningFrozen");
+    assert_eq!(
+      d.pre_effect_events[0].event_type,
+      "ArtifactCompileRequested"
+    );
+    assert_eq!(d.pre_effect_events[1].event_type, "BeadGenerationRequested");
+    assert_eq!(
+      d.post_effect_events[0].event_type,
+      "NormalQuestioningFrozen"
+    );
     assert!(d
       .post_effect_events
       .iter()
@@ -2179,6 +2138,7 @@ mod tests {
     // A failing gate is attributable: one `GateFailed` carries its id.
     let mut i = input();
     i.gates = gates_with_failure("ears");
+    i.artifact_validation = ArtifactValidation::Passed;
     i.repair_budget_remaining = 5;
     let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
     assert_eq!(d.result_state, SessionState::RepairQuestioning);
@@ -2190,6 +2150,7 @@ mod tests {
     // Budget exhausted routes to InterviewExhausted instead.
     let mut i2 = input();
     i2.gates = gates_with_failure("ears");
+    i2.artifact_validation = ArtifactValidation::Passed;
     i2.repair_budget_remaining = 0;
     let d2 = reduce(SessionState::Interviewing, Command::Done, &i2, "t", &[]);
     assert_eq!(d2.result_state, SessionState::InterviewExhausted);
@@ -2206,12 +2167,12 @@ mod tests {
     let mut ready = input();
     // §26.12/§26.13: snapshot verified against the prefix and projection marked.
     ready.snapshot_prefix_matches = true;
-    ready.projection_out_of_sync = true;
+    ready.projection = ProjectionReadiness::OutOfSync;
     assert!(prefix_has_spec_complete_readiness(&prefix, &ready));
 
     let mut i = ready;
     i.gates = all_pass_gates();
-    i.artifacts_validated = true;
+    i.artifact_validation = ArtifactValidation::Passed;
     // `/done` is valid from Interviewing; readiness prefix carries all §8A.4 events.
     let d = reduce(SessionState::Interviewing, Command::Done, &i, "t", &prefix);
     assert_eq!(d.result_state, SessionState::SpecComplete);
@@ -2232,23 +2193,23 @@ mod tests {
     let d2 = reduce(SessionState::Interviewing, Command::Done, &i, "t", &[]);
     assert_eq!(d2.result_state, SessionState::SpecComplete);
 
-    // Negative: with artifacts not validated, `/done` parks in Reviewing and
-    // cannot fabricate SpecComplete.
-    let mut i_nart = input();
-    i_nart.gates = all_pass_gates();
-    i_nart.artifacts_validated = false;
     let d3 = reduce(
       SessionState::Interviewing,
       Command::Done,
-      &i_nart,
+      &ready_input_rejected(),
       "t",
-      &prefix,
+      &[],
     );
-    assert_eq!(d3.result_state, SessionState::Reviewing);
-    assert!(!d3
-      .post_effect_events
-      .iter()
-      .any(|e| e.event_type == "SpecCompleted"));
+    assert_eq!(d3.result_state, SessionState::Interviewing);
+    assert_eq!(d3.error, Some(ReducerError::SchemaValidationFailed));
+    assert!(d3.post_effect_events.is_empty());
+  }
+
+  fn ready_input_rejected() -> ValidatedInput {
+    let mut input = input();
+    input.gates = all_pass_gates();
+    input.artifact_validation = ArtifactValidation::Rejected;
+    input
   }
 
   /// §26.10 mirrors §8A.3 for beads: readiness must see a real
@@ -2264,7 +2225,7 @@ mod tests {
     let mut ready = input();
     // §26.12/§26.13: snapshot verified against the prefix and projection marked.
     ready.snapshot_prefix_matches = true;
-    ready.projection_out_of_sync = true;
+    ready.projection = ProjectionReadiness::OutOfSync;
     // The stamped readiness prefix passes.
     assert!(prefix_has_spec_complete_readiness(
       &full_readiness_prefix(&ctx),
@@ -2290,21 +2251,12 @@ mod tests {
       );
     }
 
-    // §26.10: the terminal chain stamps the real result, so a failed validation
-    // yields `validated: false` and cannot satisfy readiness.
     let mut bad = input();
     bad.gates = all_pass_gates();
-    bad.artifacts_validated = false;
+    bad.artifact_validation = ArtifactValidation::Rejected;
     let d = reduce(SessionState::Interviewing, Command::Done, &bad, "t", &[]);
-    assert_eq!(
-      d.post_effect_events
-        .iter()
-        .find(|e| e.event_type == "EnhancedBeadsValidated")
-        .and_then(|e| e.payload.get("validated"))
-        .and_then(Value::as_bool),
-      Some(false)
-    );
-    assert_eq!(d.result_state, SessionState::Reviewing);
+    assert!(d.post_effect_events.is_empty());
+    assert_eq!(d.result_state, SessionState::Interviewing);
   }
 
   /// §26.10: the reducer's beads-generate arm stamps the real validation result
@@ -2313,7 +2265,7 @@ mod tests {
   fn beads_generate_stamps_validated_payload() {
     let mut i = input();
     i.gates = all_pass_gates();
-    i.artifacts_validated = true;
+    i.artifact_validation = ArtifactValidation::Passed;
     let d = reduce(
       SessionState::Interviewing,
       Command::BeadsGenerate,
@@ -2333,9 +2285,61 @@ mod tests {
   }
 
   #[test]
+  fn bead_replay_requires_a_validated_receipt_for_current_answers() {
+    let ctx = BuildCtx {
+      session_id: "sess-1",
+      command: Command::BeadsGenerate,
+      current_time: "t",
+    };
+    let current = SessionState::Reviewing;
+    let mut prefix = vec![build_event(
+      &ctx,
+      1,
+      "BeadGenerationRequested",
+      current,
+      json!({}),
+    )];
+    let plan =
+      |events: &[EventEnvelope]| reduce(current, Command::BeadsGenerate, &input(), "t", events);
+    let retry = plan(&prefix);
+    assert!(retry.pre_effect_events.is_empty());
+    assert_eq!(retry.shell_effects, [ShellEffect::BeadGeneration]);
+    assert!(retry.post_effect_events.is_empty());
+    prefix.push(build_event(
+      &ctx,
+      2,
+      "EnhancedBeadsValidated",
+      current,
+      json!({"validated":true}),
+    ));
+    assert_eq!(
+      plan(&prefix).pre_effect_events[0].event_type,
+      "BeadGenerationRequested"
+    );
+    prefix[1].payload["payload_hash"] = json!(crate::storage::canonical_sha256(b"bead"));
+    let repeat = plan(&prefix);
+    assert!(repeat.shell_effects.is_empty());
+    assert!(repeat.pre_effect_events.is_empty());
+    assert!(repeat.post_effect_events.is_empty());
+    prefix.push(build_event(
+      &ctx,
+      3,
+      "UserAnswerRecorded",
+      current,
+      json!({}),
+    ));
+    let changed = plan(&prefix);
+    assert_eq!(
+      changed.pre_effect_events[0].event_type,
+      "BeadGenerationRequested"
+    );
+    assert_eq!(changed.shell_effects, [ShellEffect::BeadGeneration]);
+  }
+
+  #[test]
   fn spec_compile_rejects_unvalidated_artifacts() {
     let mut i = input();
-    i.artifacts_validated = false;
+    i.artifact_validation = ArtifactValidation::Rejected;
     let d = reduce(SessionState::Reviewing, Command::SpecCompile, &i, "t", &[]);
     assert_eq!(d.error, Some(ReducerError::SchemaValidationFailed));
   }
@@ -2443,20 +2447,6 @@ mod tests {
   }
 
   #[test]
-  fn resume_blocked_when_projection_out_of_sync() {
-    let mut i = input();
-    i.projection_out_of_sync = true;
-    let d = reduce(
-      SessionState::Interviewing,
-      Command::InterviewResume,
-      &i,
-      "t",
-      &[],
-    );
-    assert_eq!(d.error, Some(ReducerError::ProjectionOutOfSync));
-  }
-
-  #[test]
   fn gates_run_rejected_when_aborted() {
     let d = reduce(SessionState::Aborted, Command::GatesRun, &input(), "t", &[]);
     assert_eq!(d.error, Some(ReducerError::CommandNotAllowedInState));
@@ -2502,6 +2492,7 @@ mod tests {
     // §14A.4: an unrecoverable finding ends the revision regardless of budget.
     let mut i = input();
     i.gates = gates_with_failure("ears");
+    i.artifact_validation = ArtifactValidation::Passed;
     i.repair_budget_remaining = 5;
     i.reviewer_outcomes = vec![ReviewerOutcome {
       reviewer: "security".into(),
@@ -2550,6 +2541,7 @@ mod tests {
     // §14A.4: committed repair questions ride the `RepairQuestionsRequested` event.
     let mut i = input();
     i.gates = gates_with_failure("ears");
+    i.artifact_validation = ArtifactValidation::Passed;
     i.repair_budget_remaining = 5;
     i.reviewer_outcomes = vec![ReviewerOutcome {
       reviewer: "security".into(),
@@ -2593,6 +2585,7 @@ mod tests {
     ));
     let mut i = input();
     i.gates = gates_with_failure("ears");
+    i.artifact_validation = ArtifactValidation::Passed;
     i.repair_budget_remaining = 0;
     i.required_questions = vec!["problem-statement".into(), "ears-requirements".into()];
     i.reviewer_outcomes = vec![ReviewerOutcome {
@@ -2646,7 +2639,7 @@ mod tests {
       json!({ "reviewer": "security", "gate_id": "ears" }),
     ));
     let mut i = input();
-    i.artifacts_validated = true;
+    i.artifact_validation = ArtifactValidation::Passed;
     i.gates = gates_with_failure("ears");
     i.repair_budget_remaining = 0;
     let d = reduce(
@@ -2751,9 +2744,7 @@ mod tests {
   }
 
   #[test]
-  fn resume_projection_failure_commits_recovered_degraded() {
-    // §8A.3/§26.1: a committed projection failure keeps the canonical path and
-    // makes `RecoveredDegraded` reachable through resume.
+  fn resume_projection_failure_does_not_degrade_canonical_history() {
     let ctx = resume_ctx();
     let mut prefix = started_prefix(&ctx);
     prefix.push(build_event(
@@ -2764,7 +2755,7 @@ mod tests {
       json!({}),
     ));
     let mut i = input();
-    i.projection_out_of_sync = true;
+    i.projection = ProjectionReadiness::OutOfSync;
     let d = reduce(
       SessionState::Interviewing,
       Command::InterviewResume,
@@ -2773,9 +2764,8 @@ mod tests {
       &prefix,
     );
     assert!(d.accepted);
-    assert_eq!(d.result_state, SessionState::RecoveredDegraded);
-    assert_eq!(d.pre_effect_events[0].event_type, "RecoveredDegraded");
-    assert_eq!(d.derived_index_updates[0].value, "RecoveredDegraded");
+    assert_eq!(d.result_state, SessionState::Interviewing);
+    assert!(d.pre_effect_events.is_empty());
   }
 
   #[test]
@@ -3028,6 +3018,7 @@ mod tests {
     };
     let mut input = input();
     input.gates = gates_with_failure("ears");
+    input.artifact_validation = ArtifactValidation::Passed;
     input.repair_budget_remaining = 5;
     let done = |input: &ValidatedInput, prefix: &[EventEnvelope]| {
       reduce(
@@ -3191,7 +3182,7 @@ mod tests {
     let base = full_readiness_prefix(&ctx);
     let mut ready = input();
     ready.snapshot_prefix_matches = true;
-    ready.projection_out_of_sync = true;
+    ready.projection = ProjectionReadiness::OutOfSync;
     assert!(prefix_has_spec_complete_readiness(&base, &ready));
 
     // §26.1: a degraded session blocks SpecComplete.
@@ -3210,10 +3201,25 @@ mod tests {
     no_snap.snapshot_prefix_matches = false;
     assert!(!prefix_has_spec_complete_readiness(&base, &no_snap));
 
-    // §26.13: no projection written and not marked blocks.
-    let mut no_proj = ready.clone();
-    no_proj.projection_out_of_sync = false;
-    assert!(!prefix_has_spec_complete_readiness(&base, &no_proj));
+    let mut unchecked = base.clone();
+    unchecked.push(build_event(
+      &ctx,
+      unchecked.len() as u64 + 1,
+      "JsonlProjectionWritten",
+      SessionState::Reviewing,
+      json!({}),
+    ));
+    let mut projection_check = ready.clone();
+    projection_check.projection = ProjectionReadiness::Unchecked;
+    assert!(!prefix_has_spec_complete_readiness(
+      &unchecked,
+      &projection_check
+    ));
+    projection_check.projection = ProjectionReadiness::Current;
+    assert!(prefix_has_spec_complete_readiness(
+      &unchecked,
+      &projection_check
+    ));
 
     // §26.14: unresolved skip blocks; resolved skip passes.
     let mut skip_unresolved = base;

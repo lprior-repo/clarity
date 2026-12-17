@@ -22,6 +22,10 @@ pub mod types;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fjall_event_store;
 
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod session_projection;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod redb_store;
 

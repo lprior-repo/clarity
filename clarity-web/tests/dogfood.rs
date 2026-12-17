@@ -52,11 +52,15 @@ const CHANGED: &str = "The CLI shall preserve the session after a restart.";
 struct Workspace<'a>(&'a Path);
 
 impl Workspace<'_> {
+  fn events(&self, id: &str) -> Result<Vec<clarity_web::storage::EventEnvelope>> {
+    Ok(clarity_web::storage::FjallEventStore::open(self.0)?.load_events(id)?)
+  }
+
   async fn process_env(
     &self,
     program: &str,
     args: &[&str],
-    input: &str,
+    input: impl AsRef<[u8]>,
     extra: &[(&str, &str)],
   ) -> Result<Output> {
     let mut cmd = Command::new(program);
@@ -76,7 +80,7 @@ impl Workspace<'_> {
       .stdin
       .take()
       .context("missing child stdin")?
-      .write_all(input.as_bytes())
+      .write_all(input.as_ref())
       .await?;
     Ok(timeout(Duration::from_secs(30), child.wait_with_output()).await??)
   }
@@ -135,15 +139,7 @@ impl Workspace<'_> {
     Ok(String::from_utf8(out.stdout)?)
   }
 
-  async fn answer(&self, sid: &str, seq: u8, text: &str, code: i32) -> Result<Value> {
-    // §6A.5 stdin framing requires a newline terminator; provide one so the
-    // answer reaches its semantic check (staleness, validity) rather than
-    // failing framing outright.
-    let framed = if text.ends_with('\n') {
-      text.to_string()
-    } else {
-      format!("{text}\n")
-    };
+  async fn answer(&self, sid: &str, seq: u64, text: &str, code: i32) -> Result<Value> {
     self
       .run(
         &[
@@ -153,7 +149,7 @@ impl Workspace<'_> {
           "--expected-seq",
           &seq.to_string(),
         ],
-        &framed,
+        text,
         code,
       )
       .await
@@ -162,7 +158,7 @@ impl Workspace<'_> {
   async fn revise(
     &self,
     sid: &str,
-    (number, seq): (u8, u8),
+    (number, seq): (u8, u64),
     text: &str,
     code: i32,
   ) -> Result<Value> {
@@ -182,29 +178,12 @@ impl Workspace<'_> {
       )
       .await
   }
+}
 
-  /// Answer at a 64-bit expected-seq. The reviewer-repair loop drives dozens of
-  /// compile rounds, so the head sequence outgrows the `u8` used by `answer`.
-  async fn answer_at(&self, sid: &str, seq: u64, text: &str, code: i32) -> Result<Value> {
-    let framed = if text.ends_with('\n') {
-      text.to_string()
-    } else {
-      format!("{text}\n")
-    };
-    self
-      .run(
-        &[
-          "interview",
-          "answer",
-          sid,
-          "--expected-seq",
-          &seq.to_string(),
-        ],
-        &framed,
-        code,
-      )
-      .await
-  }
+fn sequence(envelope: &Value) -> Result<u64> {
+  envelope["last_seq"]
+    .as_u64()
+    .context("missing prompt sequence")
 }
 
 fn field<'a>(data: &'a Value, path: &str) -> Result<&'a str> {
@@ -272,10 +251,16 @@ async fn fill(db: &Workspace<'_>, sid: &str) -> Result<()> {
   fill_with(db, sid, VALUE).await
 }
 
-/// Answer the full question bank at expected-seq 2..=18, placing `slot6` as the
-/// VORP Justification answer (index 6). Pass a freeform weak answer to drive the
-/// reviewer-repair path, or `VALUE` to clear the VORP gate outright.
 async fn fill_with(db: &Workspace<'_>, sid: &str, slot6: &str) -> Result<()> {
+  fill_with_requirements(db, sid, slot6, REQUIREMENTS).await
+}
+
+async fn fill_with_requirements(
+  db: &Workspace<'_>,
+  sid: &str,
+  slot6: &str,
+  requirements: [&str; 3],
+) -> Result<()> {
   let ordinary = "Private example for planning";
   let answers = [
     ordinary,
@@ -293,44 +278,47 @@ async fn fill_with(db: &Workspace<'_>, sid: &str, slot6: &str) -> Result<()> {
     ordinary,
     ordinary,
   ];
-  for (seq, answer) in (1_u8..=17).zip(answers.into_iter().chain(REQUIREMENTS)) {
-    db.process(CLI, &["interview", "resume", sid], "").await?;
+  let mut head = sequence(&db.ok(&["interview", "resume", sid]).await?)?;
+  let initial = head;
+  for (question, answer) in (1..=17).zip(answers.into_iter().chain(requirements)) {
     let before = db.ok(&["interview", "resume", sid]).await?;
-    // SessionLockAcquired occupies seq 1, so InterviewStarted sits at seq 2 and
-    // every interview-only event is offset by one.
-    assert_eq!(before["last_seq"], seq + 1);
+    assert_eq!(sequence(&before)?, head);
     assert!(!field(&before, "/data/question")?.is_empty());
-    match seq {
+    match question {
       2 => {
-        let conflict = db.answer(sid, 1, "stale", 3).await?;
+        let conflict = db.answer(sid, initial, "stale", 3).await?;
         assert_eq!(conflict["error"]["error_code"], "StaleQuestion");
         let st = db.ok(&["interview", "status", sid]).await?;
-        assert_eq!(st["last_seq"], 3);
+        assert_eq!(sequence(&st)?, head);
       }
       3 => {
         db.answer(
           sid,
-          seq + 1,
+          head,
           "technical: one | invalid: two | adoption: three",
           2,
         )
         .await?;
       }
       7 => {
-        db.answer(sid, seq + 1, "a | b | c", 2).await?;
+        db.answer(sid, head, "a | b | c", 2).await?;
       }
       15..=17 => {
-        if seq == 15 {
+        if question == 15 {
           assert_eq!(gate(&before, "hole-punching")?["passed"], true);
           assert_eq!(gate(&before, "ears")?["passed"], false);
         }
-        db.answer(sid, seq + 1, "Vague", 2).await?;
+        db.answer(sid, head, "Vague", 2).await?;
       }
       _ => {}
     }
-    db.answer(sid, seq + 1, answer, 0).await?;
+    head = sequence(&db.answer(sid, head, answer, 0).await?)?;
   }
-  db.answer(sid, 19, "extra", 3).await?;
+  let extra = db.answer(sid, head, "extra", 3).await?;
+  assert_eq!(
+    field(&extra, "/error/error_code")?,
+    "CommandNotAllowedInState"
+  );
   Ok(())
 }
 
@@ -386,7 +374,21 @@ async fn verify_gates(db: &Workspace<'_>, sid: &str) -> Result<Value> {
     draft["data"]["spec"]["gate_results"],
     report["data"]["gates"]
   );
+  let events = db.events(sid)?;
+  let position = |event_type| {
+    events
+      .iter()
+      .position(|event| event.event_type == event_type)
+      .with_context(|| format!("missing {event_type}"))
+  };
+  assert!(position("ArtifactCompileRequested")? < position("KirkCompiled")?);
+  assert!(position("BeadGenerationRequested")? < position("EnhancedBeadsValidated")?);
+  assert!(position("EnhancedBeadsValidated")? < position("SpecCompleted")?);
+  let path = field(&draft, "/data/projection_status/path")?;
+  let transcript = tokio::fs::read(path).await?;
   assert_eq!(draft, db.ok(&["spec", "compile", sid]).await?);
+  assert_eq!(events, db.events(sid)?);
+  assert_eq!(transcript, tokio::fs::read(path).await?);
   // §12: compile must commit PME evidence derived from the real interview
   // assessment (VORP scoring + antithesis failure categories).
   let post_compile = db.ok(&["interview", "status", sid]).await?;
@@ -405,8 +407,10 @@ async fn verify_gates(db: &Workspace<'_>, sid: &str) -> Result<Value> {
 
 async fn verify_bead(db: &Workspace<'_>, sid: &str, report: &Value) -> Result<String> {
   let args = ["beads", "generate", sid];
+  let events = db.events(sid)?;
   let generated = db.ok(&args).await?;
   assert_eq!(generated, db.ok(&args).await?);
+  assert_eq!(events, db.events(sid)?);
   // `beads generate` carries the compiled gate results, so readiness keeps the
   // terminal `SpecComplete` state.
   assert_eq!(generated["state"], "SpecComplete");
@@ -415,6 +419,16 @@ async fn verify_bead(db: &Workspace<'_>, sid: &str, report: &Value) -> Result<St
   assert_eq!(data["count"], 1);
   let bead = &data["beads"][0];
   assert_eq!(data["bead_artifact_ids"], json!([bead["id"]]));
+  let validation = events
+    .iter()
+    .find(|event| event.event_type == "EnhancedBeadsValidated")
+    .context("committed bead validation")?;
+  assert_eq!(validation.payload["artifact_id"], bead["id"]);
+  assert_eq!(validation.payload["schema_hash"], data["schema_hash"]);
+  assert_eq!(
+    validation.payload["payload_hash"],
+    format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(bead)?))
+  );
   let schema = include_bytes!("../../schemas/enhanced-bead.cue");
   assert_eq!(
     data["schema_hash"],
@@ -476,9 +490,7 @@ async fn scored_session(db: &Workspace<'_>) -> Result<String> {
     .run(&["interview", "answer", sid], "unguarded", 2)
     .await?;
   assert_eq!(missing["error"]["error_code"], "ExpectedSequenceRequired");
-  // §18A.2: SessionLockAcquired occupies seq 1, so the first prompt's head is
-  // seq 2; the blank answer must pass the staleness check to reach InvalidAnswer.
-  let blank = db.answer(sid, 2, "   ", 2).await?;
+  let blank = db.answer(sid, sequence(&start)?, "   ", 2).await?;
   assert_eq!(field(&blank, "/error/error_code")?, "InvalidAnswer");
   for (group, action) in [("gates", "run"), ("spec", "compile"), ("beads", "generate")] {
     fail_code(db, &[group, action, sid], 4, "GateScoreBelowThreshold").await?;
@@ -523,10 +535,9 @@ async fn interactive_session(db: &Workspace<'_>, prior_bead: &str) -> Result<Str
   let active = field(&list, "/data/sessions/0/session_id")?;
   assert!(pause.contains(active));
   let status = db.ok(&["interview", "status", active]).await?;
-  // SessionLockAcquired is seq 1, InterviewStarted seq 2, first answer seq 3.
-  assert_eq!(status["last_seq"], 3);
+  let head = sequence(&status)?;
   let partial = db
-    .revise(active, (1, 3), "A revised CLI project", 0)
+    .revise(active, (1, head), "A revised CLI project", 0)
     .await?;
   assert_eq!(partial["data"]["question_counts"]["answered"], 1);
   assert!(
@@ -598,15 +609,16 @@ async fn interactive_session(db: &Workspace<'_>, prior_bead: &str) -> Result<Str
 async fn verify_revisions(db: &Workspace<'_>, active: &str) -> Result<()> {
   let original = db.ok(&["spec", "compile", active]).await?;
   let before = db.ok(&["sessions", "list"]).await?;
-  db.revise(active, (15, 19), "vague", 2).await?;
-  db.revise(active, (18, 19), "No question", 2).await?;
-  db.revise(active, (1, 17), "Lost edit", 3).await?;
+  let head = sequence(&db.ok(&["interview", "status", active]).await?)?;
+  db.revise(active, (15, head), "vague", 2).await?;
+  db.revise(active, (18, head), "No question", 2).await?;
+  db.revise(active, (1, head - 1), "Lost edit", 3).await?;
   assert_eq!(db.ok(&["sessions", "list"]).await?, before);
-  let edited = db.revise(active, (15, 19), CHANGED, 0).await?;
+  let edited = db.revise(active, (15, head), CHANGED, 0).await?;
   let new_id = field(&edited, "/session_id")?;
   assert_ne!(active, new_id);
-  // Revised session renumbers from seq 1: 18 copied events (start + 17 answers).
-  assert_eq!(edited["last_seq"], 18);
+  assert_eq!(edited["data"]["question_counts"]["answered"], 17);
+  assert_eq!(edited["data"]["projection_status"]["status"], "written");
   assert_eq!(edited["data"]["revision_of"], active);
   assert!(!edited.to_string().contains(CHANGED));
   let revised = db.ok(&["spec", "compile", new_id]).await?;
@@ -615,7 +627,10 @@ async fn verify_revisions(db: &Workspace<'_>, active: &str) -> Result<()> {
     field(&revised, "/data/spec/requirements/1/text")?,
     "When resumed, the CLI shall display the next question."
   );
-  assert_eq!(db.ok(&["spec", "compile", active]).await?, original);
+  let regenerated = db.ok(&["spec", "compile", active]).await?;
+  for key in ["kirk", "spec"] {
+    assert_eq!(regenerated["data"][key], original["data"][key]);
+  }
   let bead = db.ok(&["beads", "generate", new_id]).await?;
   assert_ne!(
     bead["data"]["beads"][0]["id"],
@@ -643,7 +658,10 @@ async fn verify_revisions(db: &Workspace<'_>, active: &str) -> Result<()> {
     field(&saved(&out, "spec.json").await?, "/requirements/0/text")?,
     CHANGED
   );
-  assert_eq!(db.ok(&["spec", "compile", active]).await?, original);
+  let regenerated = db.ok(&["spec", "compile", active]).await?;
+  for key in ["kirk", "spec"] {
+    assert_eq!(regenerated["data"][key], original["data"][key]);
+  }
   Ok(())
 }
 
@@ -697,6 +715,121 @@ async fn dogfood_private_planning_across_processes() -> Result<()> {
   verify_pages(&db).await
 }
 
+#[tokio::test]
+async fn compile_does_not_complete_when_cue_rejects_the_enhanced_bead() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  let mut requirements = REQUIREMENTS;
+  requirements[1] = "The CLI shall display the next question.";
+  fill_with_requirements(&db, sid, VALUE, requirements).await?;
+  let before = db.ok(&["interview", "status", sid]).await?;
+  let rejected = fail_code(&db, &["spec", "compile", sid], 5, "SchemaValidationFailed").await?;
+  assert!(field(&rejected, "/error/message")?.contains("enhanced bead failed CUE validation"));
+  assert_eq!(rejected["state"], before["state"]);
+  assert_eq!(rejected["last_seq"], before["last_seq"]);
+  let committed = db.events(sid)?;
+  assert!(committed
+    .iter()
+    .any(|event| event.event_type == "ArtifactCompileRequested"));
+  assert!(committed
+    .iter()
+    .any(|event| event.event_type == "BeadGenerationRequested"));
+  assert!(!committed.iter().any(|event| matches!(
+    event.event_type.as_str(),
+    "CueSpecValidated" | "EnhancedBeadsValidated" | "SpecCompleted"
+  )));
+  assert_eq!(
+    db.ok(&["interview", "status", sid]).await?["state"],
+    before["state"]
+  );
+  Ok(())
+}
+
+async fn reject_answer_frame(
+  db: &Workspace<'_>,
+  args: &[&str],
+  before: &Value,
+  input: &[u8],
+  (code, exit): (&str, i32),
+) -> Result<()> {
+  let full = [&["--json"][..], args].concat();
+  let out = db.process_env(CLI, &full, input, &[]).await?;
+  assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
+  assert!(out.stdout.is_empty());
+  let err: Value = serde_json::from_slice(&out.stderr)?;
+  assert_eq!(err["error"]["error_code"], code);
+  for field in ["session_id", "state", "last_seq"] {
+    assert_eq!(
+      err[field], before[field],
+      "{field} must identify the saved prompt"
+    );
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn answer_and_revision_preserve_prompt_on_incomplete_or_invalid_input() -> Result<()> {
+  const LIMIT: usize = 65_536;
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  let text = "é".repeat(LIMIT / 2);
+  let over = format!("{text}x\n");
+  let frames = [
+    (b"".as_slice(), "StdinClosed", 3),
+    (b"partial answer", "StdinClosed", 3),
+    (text.as_bytes(), "StdinClosed", 3),
+    (b"not UTF-8\xff\n", "InputEncodingInvalid", 2),
+    (b"answer\r\r\n", "InvalidAnswer", 2),
+    (over.as_bytes(), "InputTooLarge", 2),
+  ];
+  let first_seq = sequence(&start)?.to_string();
+  let answer = ["interview", "answer", sid, "--expected-seq", &first_seq];
+  let before = db.events(sid)?;
+  for (bytes, code, exit) in frames {
+    reject_answer_frame(&db, &answer, &start, bytes, (code, exit)).await?;
+  }
+  assert_eq!(db.events(sid)?, before);
+  let first = db.run(&answer, &format!("{text}\r\n"), 0).await?;
+  assert_eq!(first["data"]["question_counts"]["answered"], 1);
+  let second_seq = sequence(&first)?.to_string();
+  let revise = [
+    "interview",
+    "revise",
+    sid,
+    "--question",
+    "1",
+    "--expected-seq",
+    &second_seq,
+  ];
+  let answered = db.events(sid)?;
+  for (bytes, code, exit) in frames {
+    reject_answer_frame(&db, &revise, &first, bytes, (code, exit)).await?;
+  }
+  assert_eq!(db.events(sid)?, answered);
+  let list = db.ok(&["sessions", "list"]).await?;
+  assert_eq!(array(&list, "/data/sessions")?.len(), 1);
+  let replacement = "à".repeat(LIMIT / 2);
+  let revised = db.run(&revise, &format!("{replacement}\n"), 0).await?;
+  assert_ne!(revised["session_id"], sid);
+  for (id, saved) in [(sid, text), (field(&revised, "/session_id")?, replacement)] {
+    let events = db.events(id)?;
+    let answer = events
+      .iter()
+      .find(|event| event.event_type == "UserAnswerRecorded")
+      .context("committed answer")?;
+    assert_eq!(answer.payload["answer"], saved);
+  }
+  Ok(())
+}
+
 /// §23/§26.10 fail-closed: `beads generate` runs the real CUE validation of the
 /// enhanced bead and must reject with exit 5 `SchemaValidationFailed` when the
 /// validation cannot pass, committing no `EnhancedBeadsValidated` evidence. A
@@ -735,8 +868,25 @@ async fn beads_generate_fails_closed_without_cue_validation() -> Result<()> {
     "a rejected generate must not commit EnhancedBeadsValidated"
   );
   // With the real `cue` available, the same session generates successfully.
+  let interrupted = db.events(&sid)?;
+  let request = interrupted
+    .iter()
+    .find(|event| event.event_type == "BeadGenerationRequested")
+    .context("durable bead request despite validation error")?;
   let generated = db.ok(&["beads", "generate", &sid]).await?;
   assert_eq!(generated["data"]["count"], 1);
+  let completed = db.events(&sid)?;
+  let requests: Vec<_> = completed
+    .iter()
+    .filter(|event| event.event_type == "BeadGenerationRequested")
+    .collect();
+  assert_eq!(requests, [request]);
+  let outcome = completed
+    .iter()
+    .find(|event| event.event_type == "EnhancedBeadsValidated")
+    .context("successful retry must commit validation")?;
+  assert!(outcome.seq > request.seq);
+  assert_eq!(outcome.payload["validated"], true);
   Ok(())
 }
 
@@ -833,7 +983,7 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
   // A stale answer at the previous normal-question head is rejected without
   // consuming a repair slot.
   let stale = db
-    .answer_at(
+    .answer(
       &sid,
       draft_report["last_seq"].as_u64().context("normal head")?,
       VORP_ANSWER,
@@ -849,7 +999,7 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
 
   // Answer the current repair head with strong VORP evidence. The session stays
   // in repair questioning until a compile routes it onward.
-  let answered = db.answer_at(&sid, head, VORP_ANSWER, 0).await?;
+  let answered = db.answer(&sid, head, VORP_ANSWER, 0).await?;
   assert_eq!(answered["state"], "RepairQuestioning");
   let post_answer = db.ok(&["interview", "status", &sid]).await?;
   assert_eq!(
@@ -866,14 +1016,33 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
     "no further prompt is pending after the repair answer"
   );
 
-  // Re-compiling with the effective repair answer clears every draft gate.
-  let complete = db.ok(&["spec", "compile", &sid]).await?;
-  assert_eq!(complete["state"], "SpecComplete");
+  let complete = compile_repair_and_check_projection(&db, &sid, &post_answer).await?;
+  assert_vorp_repair_evidence(tmp.path(), &sid, &complete)
+}
 
-  // The sanitized default export is metadata-only and carries no raw replacement
-  // text: neither the weak trigger nor the strong repair answer reaches it. Run
-  // the CLI export before opening a store handle so the exclusive flock is free.
-  let export = db.ok(&["interview", "export", &sid]).await?;
+async fn compile_repair_and_check_projection(
+  db: &Workspace<'_>,
+  sid: &str,
+  post_answer: &Value,
+) -> Result<Value> {
+  let projection = Path::new(field(post_answer, "/data/projection_status/path")?);
+  tokio::fs::remove_file(projection).await?;
+  tokio::fs::create_dir(projection).await?;
+  let complete = db.ok(&["spec", "compile", sid]).await?;
+  assert_eq!(complete["state"], "SpecComplete");
+  assert_eq!(
+    complete["data"]["projection_status"]["status"],
+    "out_of_sync"
+  );
+  assert!(tokio::fs::metadata(projection).await?.is_dir());
+  tokio::fs::remove_dir(projection).await?;
+  let rebuilt = db
+    .ok(&["interview", "resume", sid, "--rebuild-projection"])
+    .await?;
+  assert_eq!(rebuilt["state"], "SpecComplete");
+  assert_eq!(rebuilt["data"]["projection_status"]["status"], "written");
+
+  let export = db.ok(&["interview", "export", sid]).await?;
   let path = Path::new(field(&export, "/data/export_path")?);
   let lines = tokio::fs::read_to_string(path).await?;
   assert!(
@@ -885,11 +1054,12 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
     "sanitized export must not carry the raw strong VORP repair text"
   );
   assert!(!lines.contains("\"payload\""));
+  Ok(complete)
+}
 
-  // Durable contract: reopen the real store and assert the committed repair
-  // answer carries the bound question id, kind, section, and the RQR evidence id.
-  let store = clarity_web::storage::fjall_event_store::FjallEventStore::open(tmp.path())?;
-  let events = store.load_events(&sid)?;
+fn assert_vorp_repair_evidence(root: &Path, sid: &str, complete: &Value) -> Result<()> {
+  let store = clarity_web::storage::fjall_event_store::FjallEventStore::open(root)?;
+  let events = store.load_events(sid)?;
   let repair_answer = events
     .iter()
     .find(|e| {
@@ -909,8 +1079,6 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
     repair_answer.payload["section"],
     json!("VORP Justification")
   );
-  // The answer is bound to the request it actually answered (the head at answer
-  // time), whose event id is carried in the durable payload.
   let bound_request_id = repair_answer
     .payload
     .get("source_event_id")
@@ -925,9 +1093,7 @@ async fn repair_vorp_justification_reaches_spec_complete() -> Result<()> {
     "the repair answer must commit after the request it answers"
   );
 
-  // The compile embeds the effective repair: the VORP gate passes and cites the
-  // repair answer as its proving evidence.
-  let vorp_gate = spec_gate(&complete, "vorp")?;
+  let vorp_gate = spec_gate(complete, "vorp")?;
   assert_eq!(vorp_gate["passed"], true);
   let ids = evidence(vorp_gate)?;
   assert!(
@@ -962,7 +1128,7 @@ async fn repair_budget_exhaustion_is_terminal() -> Result<()> {
     let head = resumed["last_seq"]
       .as_u64()
       .context("repair round must expose the active RepairQuestionsRequested head")?;
-    db.answer_at(&sid, head, WEAK_VORP, 0).await?;
+    db.answer(&sid, head, WEAK_VORP, 0).await?;
     if round < 30 {
       let next = db.ok(&["spec", "compile", &sid]).await?;
       assert_eq!(
@@ -985,7 +1151,7 @@ async fn repair_budget_exhaustion_is_terminal() -> Result<()> {
     .as_u64()
     .context("InterviewExhausted failure must expose the terminal head seq")?;
   assert_eq!(db.run(&["spec", "compile", &sid], "", 12).await?, exhausted);
-  let rejected = db.answer_at(&sid, exhausted_seq, WEAK_VORP, 3).await?;
+  let rejected = db.answer(&sid, exhausted_seq, WEAK_VORP, 3).await?;
   assert_eq!(
     field(&rejected, "/error/error_code")?,
     "CommandNotAllowedInState"

@@ -584,7 +584,29 @@ fn commit_ai_event(
     .append(&envelope)
     .with_context(|| format!("failed to commit {event_type} event (§22A.2)"))?;
   info!(session = %emit.session_id(), seq = envelope.seq, event_type, "AI event committed");
+  #[cfg(unix)]
+  if event_type != "AiCallRequested"
+    && head
+      .iter()
+      .take(2)
+      .any(|event| event.event_type == "InterviewStarted")
+  {
+    refresh_ai_projection(writer);
+  }
   Ok(envelope.event_id)
+}
+
+#[cfg(unix)]
+fn refresh_ai_projection(writer: &mut AiEventWriter<'_>) {
+  let Some(guard) = writer.guard.as_mut() else {
+    return;
+  };
+  let emit = writer.emit;
+  if let Err(error) =
+    crate::storage::session_projection::refresh(&emit.store, emit.session_id(), Some(guard))
+  {
+    tracing::debug!(session = emit.session_id(), %error, "AI verdict kept; projection is not verified");
+  }
 }
 
 /// Commit one `AiCallRequested` event (`SyncAll` durability) describing one

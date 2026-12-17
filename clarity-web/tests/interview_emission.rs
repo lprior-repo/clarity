@@ -68,26 +68,15 @@ fn interview_answer_emits_user_answer_recorded() -> TestResult {
   )?;
   let answer_json = json_output(&answer)?;
   assert_eq!(answer_json["state"], "Interviewing");
-  assert_eq!(answer_json["last_seq"], 3);
 
-  // The stored event is the schema-conformant label, exactly once; the
-  // legacy label must not appear anywhere in the session history.
   let events = FjallEventStore::open(root.path())?.load_events(&sid)?;
-  let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
-  assert_eq!(
-    types,
-    [
-      "SessionLockAcquired",
-      "InterviewStarted",
-      "UserAnswerRecorded"
-    ]
-  );
-  assert!(
-    !events.iter().any(|e| e.event_type == "AnswerRecorded"),
-    "legacy AnswerRecorded label leaked into session {sid}"
-  );
-  let recorded = &events[2];
-  assert_eq!(recorded.seq, 3);
+  let mut answers = events
+    .iter()
+    .filter(|e| e.event_type == "UserAnswerRecorded");
+  let recorded = answers.next().ok_or("missing UserAnswerRecorded")?;
+  assert!(answers.next().is_none());
+  assert!(events.iter().all(|e| e.event_type != "AnswerRecorded"));
+  assert_eq!(answer_json["last_seq"], recorded.seq);
   assert_eq!(recorded.actor, "User");
   assert_eq!(recorded.payload["section"], "Original Prompt");
   assert_eq!(recorded.payload["answer"], FIRST_ANSWER);
@@ -191,8 +180,32 @@ fn raw_export_with_consent_commits_reducer_events_and_writes_payloads() -> TestR
     .ok_or("missing export_path")?;
 
   let events = FjallEventStore::open(root.path())?.load_events(&sid)?;
-  let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
-  assert!(types.ends_with(&["RawExportRequested", "RawExportWritten"]));
+  let mut audits = events.iter().filter(|e| {
+    matches!(
+      e.event_type.as_str(),
+      "RawExportRequested" | "RawExportWritten"
+    )
+  });
+  let request = audits.next().ok_or("missing request")?;
+  assert_eq!(request.event_type, "RawExportRequested");
+  assert_eq!(request.payload["consent_granted"], true);
+  let written = audits.next().ok_or("missing receipt")?;
+  assert_eq!(written.event_type, "RawExportWritten");
+  assert_eq!(
+    written.payload["source_seq"],
+    export_json["data"]["source_seq"]
+  );
+  assert_eq!(
+    request.payload["destination_path_hash"],
+    written.payload["destination_path_hash"]
+  );
+  let bytes = std::fs::read(export_path)?;
+  assert_eq!(
+    written.payload["content_hash"],
+    clarity_web::storage::canonical_sha256(&bytes)
+  );
+  assert_eq!(written.payload["size_bytes"], bytes.len());
+  assert!(audits.next().is_none());
 
   let answer_line = export_answer_line(export_path)?;
   assert_eq!(answer_line["payload"]["answer"], FIRST_ANSWER);
