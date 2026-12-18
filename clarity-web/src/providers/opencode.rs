@@ -17,7 +17,7 @@
 //! which extracts structured fields from unstructured text.
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -34,7 +34,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 /// §20A: hard byte cap on one provider response body. Responses larger than
 /// this are refused before JSON parsing (`ExtractionError::ResponseTooLarge`).
-const AI_MAX_RESPONSE_BYTES: u64 = 1_048_576;
+const AI_MAX_RESPONSE_BYTES: usize = 1_048_576;
 
 /// §13 extraction prompt instruction: declares the exact JSON shape the
 /// assistant must return; `parse_extraction_from_assistant_text` matches it.
@@ -257,6 +257,51 @@ impl OpenCodeProvider {
     }
   }
 
+  async fn read_response_body(mut response: Response) -> Result<Vec<u8>, ExtractionError> {
+    let max_bytes = AI_MAX_RESPONSE_BYTES as u64;
+    if let Some(bytes) = response.content_length().filter(|&bytes| bytes > max_bytes) {
+      return Err(ExtractionError::ResponseTooLarge { bytes, max_bytes });
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+      ExtractionError::ParseError(format!("Failed to read response body: {error}"))
+    })? {
+      let len = body.len().saturating_add(chunk.len());
+      if len > AI_MAX_RESPONSE_BYTES {
+        return Err(ExtractionError::ResponseTooLarge {
+          bytes: len as u64,
+          max_bytes,
+        });
+      }
+      if len > body.capacity() {
+        let capacity = len.max(body.capacity().saturating_mul(2).min(AI_MAX_RESPONSE_BYTES));
+        body.reserve_exact(capacity - body.len());
+      }
+      body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+  }
+
+  async fn read_status_error(response: Response) -> ExtractionError {
+    let status = response.status();
+    let message = match Self::read_response_body(response).await {
+      Ok(body) => String::from_utf8(body)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+      Err(error) => error.to_string(),
+    };
+    Self::map_status_error(status, message)
+  }
+
+  async fn read_json_response(response: Response) -> Result<Value, ExtractionError> {
+    if !response.status().is_success() {
+      return Err(Self::read_status_error(response).await);
+    }
+    let body = Self::read_response_body(response).await?;
+    serde_json::from_slice(&body)
+      .map_err(|error| ExtractionError::ParseError(format!("Failed to parse response: {error}")))
+  }
+
   /// Parse API response into `ExtractedFields`
   fn parse_response(
     &self,
@@ -334,33 +379,7 @@ impl OpenCodeProvider {
       .await
       .map_err(|e| self.map_http_error(&e))?;
 
-    let status = response.status();
-    if !status.is_success() {
-      let error_body = response
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("Failed to read error body: {e}"));
-
-      return Err(Self::map_status_error(status, error_body));
-    }
-
-    let bytes = response
-      .bytes()
-      .await
-      .map_err(|e| ExtractionError::ParseError(format!("Failed to read response body: {e}")))?;
-
-    // §20A: refuse oversized responses before parsing them.
-    let body_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if body_len > AI_MAX_RESPONSE_BYTES {
-      return Err(ExtractionError::ResponseTooLarge {
-        bytes: body_len,
-        max_bytes: AI_MAX_RESPONSE_BYTES,
-      });
-    }
-
-    let response_body: Value = serde_json::from_slice(&bytes)
-      .map_err(|e| ExtractionError::ParseError(format!("Failed to parse response: {e}")))?;
-
+    let response_body = Self::read_json_response(response).await?;
     Self::extract_assistant_text(&response_body).ok_or_else(|| {
       ExtractionError::ParseError("Session API response missing assistant text part".to_string())
     })
@@ -376,20 +395,7 @@ impl OpenCodeProvider {
       .await
       .map_err(|e| self.map_http_error(&e))?;
 
-    let status = response.status();
-    if !status.is_success() {
-      let error_body = response
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("Failed to read error body: {e}"));
-      return Err(Self::map_status_error(status, error_body));
-    }
-
-    let body: Value = response
-      .json()
-      .await
-      .map_err(|e| ExtractionError::ParseError(format!("Failed to parse response: {e}")))?;
-
+    let body = Self::read_json_response(response).await?;
     Self::extract_session_id(&body).ok_or_else(|| {
       ExtractionError::ParseError("Could not find session id in OpenCode response".to_string())
     })
@@ -983,18 +989,11 @@ impl OpenCodeProvider {
       .await
       .map_err(|e| self.map_http_error(&e))?;
 
-    let status = response.status();
-
-    if status.is_success() {
-      return Ok(());
+    if response.status().is_success() {
+      Ok(())
+    } else {
+      Err(Self::read_status_error(response).await)
     }
-
-    let error_body: String = response
-      .text()
-      .await
-      .unwrap_or_else(|e| format!("Failed to read error body: {e}"));
-
-    Err(Self::map_status_error(status, error_body))
   }
 }
 

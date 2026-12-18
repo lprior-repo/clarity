@@ -98,6 +98,8 @@ After an interrupted AI operation, `interview status SESSION_ID` warns if the pr
 
 OpenCode-backed operations have at most three attempts, including JSON repair. An invalid response on the last attempt returns a provider error instead of sending another request.
 
+OpenCode session and message replies may contain at most 1 MiB of response data each. If a successful reply exceeds that limit, Clarity stops reading it without retrying. An ordinary call returns `AiResponseTooLarge`; a JSON repair reports the size error as the reason it failed. The reported byte count may be a lower bound for streamed replies. Oversized error details are discarded without changing how Clarity handles the HTTP status.
+
 ## Review the implementation task
 
 Run `target/debug/clarity-web beads generate SESSION_ID` for the proposed change and acceptance criteria. Add `--json` for the full draft, schema hash, content hash and local ID. The command validates the bead with CUE. Use `scripts/clarity-plan --resume SESSION_ID --output NEW_DIRECTORY` to save it with the rest of the draft.
