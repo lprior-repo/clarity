@@ -3055,8 +3055,8 @@ fn schema_declares(bytes: &[u8], name: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-  use super::*;
   use super::status_effects::pending_raw_exports;
+  use super::*;
   use std::path::Path;
 
   // §17A.6/§17A.8 manifest tests run against a staged repo root so a regressed

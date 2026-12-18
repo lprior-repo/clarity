@@ -66,7 +66,7 @@ fn pending_ai_effects(events: &[EventEnvelope]) -> Vec<Value> {
     .collect()
 }
 
-pub(crate) fn pending_raw_exports(events: &[EventEnvelope]) -> Vec<Value> {
+pub fn pending_raw_exports(events: &[EventEnvelope]) -> Vec<Value> {
   let mut pending = BTreeMap::new();
   for event in events {
     let requested = match event.event_type.as_str() {

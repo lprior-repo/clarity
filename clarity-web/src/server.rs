@@ -2768,7 +2768,7 @@ mod integration_tests {
     listener: &tokio::net::TcpListener,
     status: reqwest::StatusCode,
     body: &serde_json::Value,
-    on_request: impl Fn() -> anyhow::Result<()> + Send,
+    on_request: impl Fn() -> anyhow::Result<()> + Send + Sync,
   ) -> anyhow::Result<()> {
     serve_loopback_reply(
       listener,
