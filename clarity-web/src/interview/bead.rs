@@ -883,43 +883,36 @@ fn check_earlier_emission(
   bundle: &BeadBundle,
   events: &[EventEnvelope],
 ) -> Result<(), CliFailure> {
-  let earlier = events.iter().rev().find_map(|event| {
-    let local_id = matches!(
-      event.event_type.as_str(),
-      "BdCreateRequested" | "BdBeadCreated" | "BdBeadSkippedExisting"
-    )
-    .then(|| event.payload["local_bead_id"].as_str())
-    .flatten()?;
-    (!local_id.is_empty() && local_id != bundle.local_bead_id).then_some((event, local_id))
-  });
-  let Some((event, local_id)) = earlier else {
-    return Ok(());
+  let latest = |confirmed: bool| {
+    events.iter().rev().find_map(|event| {
+      let wanted = match event.event_type.as_str() {
+        "BdBeadCreated" | "BdBeadSkippedExisting" => confirmed,
+        "BdCreateRequested" => !confirmed,
+        _ => false,
+      };
+      let local_id = event.payload["local_bead_id"].as_str()?;
+      (wanted && !local_id.is_empty() && local_id != bundle.local_bead_id)
+        .then_some((event, local_id))
+    })
   };
-  let confirmed = events.iter().any(|candidate| {
-    matches!(
-      candidate.event_type.as_str(),
-      "BdBeadCreated" | "BdBeadSkippedExisting"
-    ) && candidate.payload["local_bead_id"].as_str() == Some(local_id)
-  });
-  let (message, remediation) = if confirmed {
+  // An issue known to exist matters more than a newer request that may have failed.
+  let (event, message, remediation) = if let Some((event, local_id)) = latest(true) {
+    let issue = event.payload["bd_id"]
+      .as_str()
+      .map_or(local_id, |bd_id| bd_id);
     (
-      format!(
-        "This session already has a Beads issue, filed as {local_id}. The current task is {}, so sending it would create a second issue.",
-        bundle.local_bead_id
-      ),
-      "Keep using the existing issue. To replace it, run clarity interview revise, then gates run --draft and spec compile on the new session, and emit that. It files a separate issue, so close the old one."
-        .to_string(),
+      event,
+      format!("This session already has Beads issue {issue}, filed by a different version of Clarity. Sending it again would create a second issue."),
+      format!("Keep using {issue}. To replace it, run clarity interview revise, then gates run --draft and spec compile on the new session, and emit that. It files a separate issue, so close {issue}."),
+    )
+  } else if let Some((event, local_id)) = latest(false) {
+    (
+      event,
+      "A different version of Clarity asked Beads to create an issue for this session, and the result was never confirmed. Sending it again could create a second issue.".to_string(),
+      format!("Run bd list --all --limit 0 --desc-contains {local_id} in the same Beads database. If it finds an issue, use that one. If it finds none, retry with the Clarity version that made the request, or run clarity interview revise to start a new session."),
     )
   } else {
-    (
-      format!(
-        "An earlier version of Clarity asked Beads to create {local_id}, and the result was never confirmed. The current task is {}, so sending it could create a second issue.",
-        bundle.local_bead_id
-      ),
-      format!(
-        "Search Beads for {local_id}. If the issue exists, use it. If it does not, retry with the Clarity version that made the request, or run clarity interview revise to start a new session."
-      ),
-    )
+    return Ok(());
   };
   let mut error = failure(EMIT, id, 10, "LocalBeadMappingConflict", &message);
   error.evidence_event_ids.push(event.event_id.clone());
@@ -1441,6 +1434,51 @@ mod tests {
       assert!(check_earlier_emission("session-a", &bundle, &[event]).is_ok());
     }
     assert!(check_earlier_emission("session-a", &bundle, &events).is_ok());
+  }
+
+  fn emission(seq: u64, event_type: &str, payload: Value) -> EventEnvelope {
+    let mut event = envelope(seq, payload);
+    event.event_type = event_type.into();
+    event
+  }
+
+  #[test]
+  fn an_unconfirmed_emission_gives_a_search_that_reads_descriptions() {
+    let events = envelopes(&VALID_ANSWERS);
+    let bundle = build_bead_bundle(CMD, "session-a", &events).expect("bundle must build");
+    let pending = emission(
+      18,
+      "BdCreateRequested",
+      json!({"local_bead_id": "sha256:old"}),
+    );
+    let error = check_earlier_emission("session-a", &bundle, &[pending])
+      .expect_err("a second issue must be refused");
+    // bd search reads only titles and issue IDs, and the key is in neither.
+    assert!(error
+      .remediation
+      .is_some_and(|text| text.contains("bd list --all --limit 0 --desc-contains sha256:old")));
+  }
+
+  #[test]
+  fn a_confirmed_issue_is_named_even_behind_a_newer_unconfirmed_request() {
+    let events = envelopes(&VALID_ANSWERS);
+    let bundle = build_bead_bundle(CMD, "session-a", &events).expect("bundle must build");
+    let history = [
+      emission(
+        18,
+        "BdBeadCreated",
+        json!({"local_bead_id": "sha256:first", "bd_id": "proj-7"}),
+      ),
+      emission(
+        19,
+        "BdCreateRequested",
+        json!({"local_bead_id": "sha256:second"}),
+      ),
+    ];
+    let error = check_earlier_emission("session-a", &bundle, &history)
+      .expect_err("a second issue must be refused");
+    assert!(error.message.contains("proj-7"), "{}", error.message);
+    assert_eq!(error.evidence_event_ids, vec!["event-18".to_string()]);
   }
 
   fn envelope(seq: u64, payload: Value) -> EventEnvelope {
