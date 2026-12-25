@@ -25,8 +25,8 @@
     },
     {
       "path": "schemas/enhanced-bead.cue",
-      "semantic_version": "1.0.0",
-      "sha256": "2050587bc06c1048f851f7a846eaed8f3d82643a48fdc6f552bce5706fbdfa46",
+      "semantic_version": "1.1.0",
+      "sha256": "f97a9bc1e3e21229f67023f5a1cde8ef49df282528c2b29e436ddd78125c6e43",
       "required_definitions": ["#ClarityEnhancedBead", "#BeadEvidence", "#BeadVerificationLane"],
       "validation_command": "cue vet schemas/enhanced-bead.cue"
     },

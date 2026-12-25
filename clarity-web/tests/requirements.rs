@@ -97,6 +97,18 @@ async fn draft(root: &Path) -> Result<Value> {
     .context("missing task")
 }
 
+fn set_fixtures(bead: &mut Value, paths: &str, fixture: &str) -> Result<()> {
+  let tests = bead
+    .pointer_mut(&format!("/acceptance_tests/{paths}"))
+    .and_then(Value::as_array_mut)
+    .context("missing acceptance tests")?;
+  assert!(!tests.is_empty());
+  for test in tests {
+    test["real_input"] = json!(fixture);
+  }
+  Ok(())
+}
+
 #[tokio::test]
 async fn preserve_conditions_and_defer_unknown_fixtures_and_access() -> Result<()> {
   let tmp = tempfile::tempdir()?;
@@ -117,17 +129,22 @@ async fn preserve_conditions_and_defer_unknown_fixtures_and_access() -> Result<(
   assert_eq!(unwanted["actor"], "the worker");
   assert_eq!(ears["ubiquitous_actors"], json!(["The service"]));
   let tests = &bead["acceptance_tests"];
-  assert_eq!(tests["happy_paths"][0]["when"], event["trigger"]);
+  // The primary scenario and the event requirement are separate tests.
+  assert_eq!(
+    tests["happy_paths"][0]["when"],
+    "The user starts a terminal."
+  );
+  assert_eq!(tests["happy_paths"][1]["when"], event["trigger"]);
   let error = &tests["error_paths"][0];
   assert_eq!(error["when"], unwanted["condition"]);
   assert_eq!(error.get("real_input"), Some(&Value::Null));
   assert!(error.get("expected_error").is_none());
-  for section in [
-    "acceptance_tests",
-    "e2e_tests",
-    "ears_requirements",
-    "inversions",
-  ] {
+  // MASTER_DOC §25.7: the edge case is its own test, not a stated requirement.
+  assert!(tests["edge_cases"].to_string().contains("Disk full"));
+  for paths in ["happy_paths", "error_paths"] {
+    assert!(!tests[paths].to_string().contains("Disk full"));
+  }
+  for section in ["e2e_tests", "ears_requirements", "inversions"] {
     assert!(!bead[section].to_string().contains("Disk full"));
   }
   assert!(bead["research_requirements"]
@@ -142,9 +159,7 @@ async fn preserve_conditions_and_defer_unknown_fixtures_and_access() -> Result<(
   bead["clarifications"]["clarification_status"] = json!("RESOLVED");
   vet(root, &bead, "#ClarityEnhancedBead", false).await?;
   for paths in ["happy_paths", "error_paths"] {
-    *bead
-      .pointer_mut(&format!("/acceptance_tests/{paths}/0/real_input"))
-      .context("missing fixture field")? = json!("confirmed fixture");
+    set_fixtures(&mut bead, paths, "confirmed fixture")?;
   }
   vet(root, &bead, "#ClarityEnhancedBead", false).await?;
   bead["contracts"]["preconditions"]["auth_required"] = json!(true);
@@ -179,7 +194,7 @@ async fn resolved_fixtures_are_nonblank() -> Result<()> {
   bead["clarifications"]["clarification_status"] = json!("RESOLVED");
   bead["clarifications"]["open_clarifications"] = json!([]);
   for key in ["happy_paths", "error_paths"] {
-    bead["acceptance_tests"][key][0]["real_input"] = json!("fixture");
+    set_fixtures(&mut bead, key, "fixture")?;
   }
   vet(tmp.path(), &bead, "#ValidBead", true).await?;
   for key in ["happy_paths", "error_paths"] {

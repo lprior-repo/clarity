@@ -16,40 +16,73 @@ const RETRY_SAME_TRACKER: &str =
   "Retry in the same Beads database. Clarity checks the issue key before creating again.";
 const SCHEMA: &[u8] = include_bytes!("../../../schemas/enhanced-bead.cue");
 const TASK: &str = "scenario";
-const TEST: &str = "moon run clarity-web:test";
+// The task describes the operator's project, not Clarity. An unscoped Moon target
+// runs in any Moon workspace; phase 0 covers projects that use something else.
+const TEST: &str = "moon run :test";
+const CI: &str = "moon run :ci";
+const PRIMARY_TEST: &str = "test_primary_scenario";
+const EVENT_TEST: &str = "test_event_requirement";
+const UNWANTED_TEST: &str = "test_unwanted_behavior_is_prevented";
+const EDGE_TEST: &str = "test_recorded_edge_case";
+const INVARIANT_TEST: &str = "test_invariant_holds";
 
 struct Scenario<'a> {
+  profile: &'a str,
   scope: &'a str,
   problem: &'a str,
-  solution: &'a str,
+  risks: &'a str,
   persona: &'a str,
+  friction: &'a str,
+  solution: &'a str,
+  value: &'a str,
+  out_of_scope: &'a str,
   trigger: &'a str,
   outcome: &'a str,
+  feedback: &'a str,
+  discovery: &'a str,
   edge: &'a str,
+  drop_off: &'a str,
   invariant: &'a str,
   event: &'a str,
   unwanted: &'a str,
 }
 
-/// Compile the ten answer events into the single scenario.
+/// Compile all seventeen answer events into the single scenario.
 ///
 /// A present-but-blank answer (empty or whitespace-only) reads as missing:
 /// generation then fails with `ArtifactGenerationIncomplete` instead of
 /// filing a bead titled `Scenario: ` with a blank scope line. Non-blank
-/// answers keep their exact recorded text.
+/// answers keep their recorded text, without the `freeform:` scoring marker.
 fn scenario(events: &[EventEnvelope]) -> Option<Scenario<'_>> {
   let answer = |seq: usize| {
     let a = events.get(seq)?.payload.get("answer")?.as_str()?;
-    (!a.trim().is_empty()).then_some(a)
+    let text = a
+      .trim_start()
+      .strip_prefix("freeform:")
+      .map_or(a, str::trim_start);
+    (!text.trim().is_empty()).then_some(text)
   };
+  let profile = events
+    .first()
+    .and_then(|event| event.payload.get("profile"))
+    .and_then(Value::as_str)
+    .unwrap_or_default();
   Some(Scenario {
+    profile,
     scope: answer(1)?,
     problem: answer(2)?,
+    risks: answer(3)?,
     persona: answer(4)?,
+    friction: answer(5)?,
     solution: answer(6)?,
+    value: answer(7)?,
+    out_of_scope: answer(8)?,
     trigger: answer(9)?,
     outcome: answer(10)?,
+    feedback: answer(11)?,
+    discovery: answer(12)?,
     edge: answer(13)?,
+    drop_off: answer(14)?,
     invariant: answer(15)?,
     event: answer(16)?,
     unwanted: answer(17)?,
@@ -79,35 +112,31 @@ fn parse_requirement(index: usize, text: &str) -> Option<Requirement<'_>> {
     // Plain "X shall Y" answers without a leading condition or comma actor are
     // still valid ubiquitous requirements: the subject itself is the actor.
     14 => ("", subject),
+    // Event and failure requirements need their condition. Without it the task
+    // has an empty WHEN/IF clause, which the schema rejects after question 17.
     15 | 16 => {
-      if let Some((clause, actor)) = subject.rsplit_once(',') {
-        let prefix = if index == 15 || clause.to_ascii_lowercase().starts_with("when ") {
-          "when "
-        } else {
-          "if "
-        };
-        if !clause.to_ascii_lowercase().starts_with(prefix) {
-          return None;
-        }
-        let body = clause.get(prefix.len()..)?.trim();
-        if body.is_empty() {
-          return None;
-        }
-        (body, actor.trim())
+      let (clause, actor) = subject.rsplit_once(',')?;
+      let prefix = if index == 15 || clause.to_ascii_lowercase().starts_with("when ") {
+        "when "
       } else {
-        // No comma actor: treat the whole subject as the actor (must start
-        // with "the ") and keep the condition empty.
-        if !subject.to_ascii_lowercase().starts_with("the ") {
-          return None;
-        }
-        ("", subject)
+        "if "
+      };
+      if !clause.to_ascii_lowercase().starts_with(prefix) {
+        return None;
       }
+      let body = clause.get(prefix.len()..)?.trim();
+      if body.is_empty() {
+        return None;
+      }
+      (body, actor.trim())
     }
     _ => return None,
   };
   let lower = response.to_ascii_lowercase();
   let behavior = match index {
     16 if lower.starts_with("not ") => response.get(4..)?.trim(),
+    // Recording `shall X` as unwanted behavior would invert it to SHALL NOT X.
+    16 => return None,
     14 if lower.starts_with("not ") => return None,
     _ => response,
   };
@@ -125,9 +154,13 @@ fn parse_requirement(index: usize, text: &str) -> Option<Requirement<'_>> {
 }
 
 pub(super) fn validate_requirement(index: usize, answer: &str) -> Result<(), &'static str> {
-  parse_requirement(index, answer).map(|_| ()).ok_or(
-    "Use the requirement pattern shown in the question with an actor and observable behavior.",
-  )
+  parse_requirement(index, answer)
+    .map(|_| ())
+    .ok_or(match index {
+      15 => "Start with the event: 'When <event>, the <actor> shall <observable behavior>'.",
+      16 => "State the condition and what must not happen: 'If <condition>, the <actor> shall not <behavior>'.",
+      _ => "Name an actor and observable behavior: 'The <actor> shall <behavior>'.",
+    })
 }
 
 struct Requirements<'a> {
@@ -165,29 +198,110 @@ impl<'a> Requirements<'a> {
 
   fn tests(&self, s: &Scenario<'_>) -> Value {
     json!({
-      "happy_paths":[{"name":"test_scenario_success","given":s.persona,"when":self.trigger(),
-        "then":[s.event,s.invariant],"real_input":null,"expected_output":self.event.behavior}],
-      "error_paths":[{"name":"test_scenario_failure","given":s.trigger,"when":self.failure(),
-        "then":[s.unwanted],"real_input":null,"expected_output":null}]
+      "happy_paths":[
+        {"name":PRIMARY_TEST,"given":format!("The situation before the change: {}",s.problem),
+          "when":s.trigger,"then":[s.outcome,s.invariant],"real_input":null,"expected_output":s.outcome},
+        {"name":EVENT_TEST,"given":format!("A fixture where this condition can occur: {}",self.event.condition),
+          "when":self.trigger(),"then":[s.event],"real_input":null,"expected_output":null}],
+      "error_paths":[{"name":UNWANTED_TEST,
+        "given":format!("A fixture where this condition is true: {}",self.unwanted.condition),
+        "when":self.failure(),"then":[s.unwanted],"real_input":null,"expected_output":null}],
+      "edge_cases":[{"name":EDGE_TEST,"scenario":s.edge,
+        "input":"Not chosen yet. Pick a fixture that reproduces the scenario.",
+        "expected":"The handling described in the scenario. If it names none, ask before implementing."}],
+      "contract_tests":[{"name":INVARIANT_TEST,"verifies":s.invariant,
+        "test":"Assert this after every acceptance and edge-case test."}]
     })
   }
 }
 
-fn gate(name: &str, before: &str, check: &str, evidence: &str) -> Value {
-  json!({"name":name,"must_pass_before":before,"checks":[check],"evidence_required":[evidence]})
+/// Recorded risks as separate entries. Only the documented `category: reason`
+/// format is split, so pipes in freeform prose stay intact.
+fn recorded_risks<'a>(s: &Scenario<'a>) -> Vec<&'a str> {
+  if clarity_web::domain::assessment::parse_risks(s.risks).is_some() {
+    s.risks.split('|').map(str::trim).collect()
+  } else {
+    vec![s.risks]
+  }
 }
 
-fn phase(action: &str, done: &str) -> Value {
-  json!({"parallelizable":false,"tasks":[{"task":action,"done_when":done}]})
+fn failure_modes(s: &Scenario<'_>) -> Vec<Value> {
+  recorded_risks(s)
+    .into_iter()
+    .map(|risk| {
+      json!({"symptom":risk,"likely_cause":"Risk recorded in the interview. Not confirmed in the code yet.",
+        "where_to_look":[],
+        "fix_pattern":"Decide during research how the change avoids this, then cover the decision with a test."})
+    })
+    .collect()
+}
+
+/// §25 item 8: extra verification worth considering for the selected profile.
+fn profile_guidance(profile: &str) -> Option<&'static str> {
+  Some(match profile {
+    "rust-cli" => "Test the built binary: assert exit code, stdout and stderr separately.",
+    "rust-library" => "Keep the public API compatible or call out the break. Consider proptest for input invariants.",
+    "rust-web-service" => "Test through the HTTP boundary: status code, body and rejected input.",
+    "rust-async-service" => "Cover cancellation, timeout and shutdown. Consider Loom for shared state.",
+    "rust-storage" => "Cover crash, reopen and concurrent writers. Consider proptest or fuzzing for decoding.",
+    "rust-ui" => "Test state transitions apart from rendering, then check the visible result by hand.",
+    "rust-refactor" => "Pin current behavior with tests before moving code. Observable behavior must not change.",
+    _ => return None,
+  })
+}
+
+fn hints(s: &Scenario<'_>) -> Value {
+  let mut actions = vec![
+    s.solution.to_owned(),
+    format!("Make it discoverable: {}", s.discovery),
+    format!("Give the user this feedback: {}", s.feedback),
+    format!("Handle this drop-off point: {}", s.drop_off),
+  ];
+  actions.extend(profile_guidance(s.profile).map(str::to_owned));
+  json!({
+    "do":actions,
+    "do_not":[format!("Out of scope: {}",s.out_of_scope),s.unwanted,
+      "Do not invent files, commands or APIs. Read the repository first."],
+    "constitution":["The recorded requirements win over convenience. Report a conflict instead of reinterpreting them."]
+  })
+}
+
+fn gate(name: &str, before: &str, checks: &[&str], evidence: &str) -> Value {
+  json!({"name":name,"must_pass_before":before,"checks":checks,"evidence_required":[evidence]})
+}
+
+fn checkpoints() -> Value {
+  json!({
+    "gate_0_research":gate("Research","Tests",&["The problem is reproduced.","The source files, test files and project commands are written down."],"Reproduction output and file list"),
+    "gate_1_tests":gate("Tests","Implementation",&["Every named acceptance test exists and fails because the behavior is missing."],"Failing test output"),
+    "gate_2_implementation":gate("Implementation","Integration",&["Every named acceptance test passes.","Each recorded risk has a test or a written reason."],"Passing test output"),
+    "gate_3_integration":gate("Integration","Completion",&["The full project check passes.","The primary scenario works when run by hand."],"Full check output and scenario transcript")
+  })
+}
+
+fn phase(tasks: &[(&str, &str)]) -> Value {
+  let tasks: Vec<_> = tasks
+    .iter()
+    .map(|(task, done)| json!({"task":task,"done_when":done}))
+    .collect();
+  json!({"parallelizable":false,"tasks":tasks})
 }
 
 fn workflow(s: &Scenario<'_>) -> Value {
+  let tests_first = format!(
+    "Write {PRIMARY_TEST}, {EVENT_TEST}, {UNWANTED_TEST}, {EDGE_TEST} and {INVARIANT_TEST}."
+  );
+  let by_hand = format!("Run the primary scenario by hand: {}", s.trigger);
+  let full_check = format!("Run {CI}, or the project's own full check.");
   json!({
-    "phase_0_research":phase(s.problem,"Reproduce the problem and identify the source and test files."),
-    "phase_1_tests_first":phase("Write the success and failure tests.","Record the expected failure before implementation."),
-    "phase_2_implementation":phase(s.solution,s.invariant),
-    "phase_3_integration":phase(s.event,s.outcome),
-    "phase_4_verification":phase("Run the full test suite and reproduce the edge case.",s.unwanted)
+    "phase_0_research":phase(&[
+      ("Reproduce the problem described in background.problem.","The current behavior is recorded in progress.md."),
+      ("Find the source files, test files and commands this repository uses.","They are listed in progress.md. If there is no Moon workspace, the project's own commands replace moon_commands."),
+      ("Answer research_requirements.research_questions from the code.","Each answer cites a file, or is raised with the owner.")]),
+    "phase_1_tests_first":phase(&[(&tests_first,"Each test fails because the behavior is missing, not because of a setup error.")]),
+    "phase_2_implementation":phase(&[(s.solution,"All tests from phase 1 pass.")]),
+    "phase_3_integration":phase(&[(&by_hand,s.outcome)]),
+    "phase_4_verification":phase(&[(&full_check,"It exits 0 and git diff shows only changes this task needs.")])
   })
 }
 
@@ -195,8 +309,8 @@ fn checklist() -> Value {
   json!({
     "tests":["[ ] All acceptance tests written and passing","[ ] All error path tests written and passing",
       "[ ] E2E pipeline test passing with real data","[ ] No mocks or fake data in any test"],
-    "code":["[ ] Implementation uses Result<T, Error> throughout","[ ] Zero unwrap() or expect() calls"],
-    "ci":["[ ] moon run clarity-web:ci passes"]
+    "code":["[ ] Implementation uses Result<T, Error> throughout","[ ] Zero unwrap() or expect() calls","[ ] No panics or new unsafe code in production paths"],
+    "ci":["[ ] moon run :ci passes, or the project's own full check if it has no Moon workspace"]
   })
 }
 
@@ -205,8 +319,8 @@ fn review(s: &Scenario<'_>) -> Value {
     "clarification_status":"HAS_OPEN_QUESTIONS",
     "open_clarifications":[{"question":"[NEEDS CLARIFICATION: Which source files, permissions and test fixtures apply to this change?]",
       "context":s.scope,"options":["Confirm the proposed scope","Revise the task boundary"],
-      "default_if_unresolved":"Hold implementation for review."}],
-    "assumptions":[{"assumption":"Priority 2 and two hours are provisional. Authentication requirements await confirmation.",
+      "default_if_unresolved":"Find files and fixtures in the repository. Hold implementation only if permissions or scope stay unclear."}],
+    "assumptions":[{"assumption":"Priority 2 and two hours are placeholders, not estimates from the interview. Authentication requirements await confirmation.",
       "validation_method":"Confirm ownership, access requirements and effort before scheduling.",
       "risk_if_wrong":"The estimate or access contract may be incorrect."}]
   })
@@ -217,42 +331,42 @@ fn payload(s: &Scenario<'_>, ids: &[&str]) -> Option<Value> {
   let title: String = s.scope.chars().take(110).collect();
   Some(json!({
     "canonical_task_id":TASK,"title":format!("Scenario: {title}"),"type":"task","priority":2,"effort_estimate":"2hr",
-    "labels":["private-draft","needs-review"],"master_doc_refs":["MASTER_DOC.md §15","MASTER_DOC.md §17A.3"],
+    "labels":["private-draft","needs-review"],"master_doc_refs":["Clarity MASTER_DOC.md §25 (task format only, not a file in this project)"],
     "bead_evidence":[{"kind":"source","description":"Scenario and requirements from committed interview answers.",
       "path":"kirk.json","evidence_event_ids":ids}],
-    "verification_lanes":["unit","integration","manual-qa"],"moon_commands":[TEST,"moon run clarity-web:ci"],
+    "background":{"profile":s.profile,"problem":s.problem,"user":s.persona,"observed_friction":s.friction,"value":s.value},
+    "verification_lanes":["unit","integration","manual-qa"],"moon_commands":[TEST,CI],
     "security_privacy_notes":["Contains private interview text. Review before sharing."],
     "clarifications":review(s),"ears_requirements":req.ears(),
-    "contracts":{"preconditions":{"auth_required":null,"required_inputs":[],"system_state":[s.trigger]},
-      "postconditions":{"state_changes":[s.outcome],"return_guarantees":[{"field":"outcome","guarantee":s.event}]},
+    "contracts":{"preconditions":{"auth_required":null,"required_inputs":[],
+        "system_state":[format!("Before the change: {}",s.problem)]},
+      "postconditions":{"state_changes":[s.outcome],"return_guarantees":[{"field":req.event.actor,"guarantee":s.event}]},
       "invariants":[s.invariant,s.unwanted]},
-    "research_requirements":{"files_to_read":[{"path":"spec.json","what_to_extract":"Requirements and supporting events"}],
+    "research_requirements":{"files_to_read":[
+        {"path":"AGENTS.md","what_to_extract":"Project rules and commands. Also check CLAUDE.md and README.md if present."},
+        {"path":"Cargo.toml","what_to_extract":"Workspace layout, existing dependencies and lint settings"}],
       "research_questions":[{"question":"Which existing behavior must remain unchanged?","answered":false},
-        {"question":"What concrete inputs exercise each path, and what error or observable state proves the failure handling?","answered":false},
-        {"question":format!("How should this additional edge case be tested? {}",s.edge),"answered":false}],
-      "research_complete_when":["Reproduce the problem and confirm the change boundary with the owner."]},
-    "inversions":{"integration_failures":[{"failure":req.failure(),"prevention":s.unwanted,"test_for_it":"test_scenario_failure"}]},
+        {"question":"What concrete inputs exercise each test, and what error or observable state proves the failure handling?","answered":false},
+        {"question":format!("Is the handling of this edge case complete? {}",s.edge),"answered":false},
+        {"question":"Which test covers each risk in failure_modes?","answered":false}],
+      "research_complete_when":["The problem is reproduced and every research question is answered or raised with the owner."]},
+    "inversions":{"integration_failures":[{"failure":req.failure(),"prevention":s.unwanted,"test_for_it":UNWANTED_TEST}]},
     "acceptance_tests":req.tests(s),
-    "e2e_tests":{"pipeline_test":{"name":"test_full_scenario","description":s.scope,"setup":{},
+    "e2e_tests":{"pipeline_test":{"name":"test_full_scenario","description":format!("{} -> {}",s.trigger,s.outcome),"setup":{},
       "execute":{"command":TEST,"timeout_ms":300_000},"verify":{"exit_code":0}},
-      "e2e_scenarios":[{"name":"Primary scenario","description":s.problem,"steps":[{"action":req.trigger(),"verify":s.event},{"action":req.failure(),"verify":s.unwanted}]}]},
-    "verification_checkpoints":{
-      "gate_0_research":gate("Research","Tests",s.problem,"Reproduction notes"),
-      "gate_1_tests":gate("Tests","Implementation",s.event,"Failing test output"),
-      "gate_2_implementation":gate("Implementation","Integration",s.invariant,"Passing test output"),
-      "gate_3_integration":gate("Integration","Completion",s.unwanted,"Full suite and scenario results")},
+      "e2e_scenarios":[{"name":"Primary scenario","description":s.scope,"steps":[{"action":s.trigger,"verify":s.outcome}]}]},
+    "verification_checkpoints":checkpoints(),
     "implementation_tasks":workflow(s),
-    "failure_modes":{"failure_modes":[{"symptom":s.problem,"likely_cause":format!("Investigate this edge case: {}",s.edge),
-      "where_to_look":[{"file":"kirk.json","what_to_check":"Compare scenario trigger and edge case."}],"fix_pattern":s.solution}]},
-    "anti_hallucination":{"read_before_write":[{"file":"spec.json","key_sections_to_understand":["requirements","gate_results"]}],
-      "apis_that_exist":[],"no_placeholder_values":["Verify source paths and interfaces before implementation."],
-      "git_verification":{"before_claiming_done":"git diff --check"}},
+    "failure_modes":{"failure_modes":failure_modes(s)},
+    "anti_hallucination":{"read_before_write":[{"file":"Cargo.toml","key_sections_to_understand":["workspace","dependencies","lints"]}],
+      "apis_that_exist":[],"no_placeholder_values":["Confirm every source path and interface in the repository before using it."],
+      "git_verification":{"before_claiming_done":"git status --short && git diff --stat && git diff --check"}},
     "context_survival":{"progress_file":{"path":"progress.md","format":"Markdown"},
-      "recovery_instructions":"Read the draft and progress notes, then rerun the last failing scenario."},
+      "recovery_instructions":"Read this task and progress.md, run the tests named in acceptance_tests, then continue at the first phase whose done_when is not met."},
     "completion_checklist":checklist(),
-    "context":{"related_files":[{"path":"kirk.json","relevance":"Scenario, constraints and rationale"},{"path":"spec.json","relevance":"Acceptance requirements"}]},
-    "ai_hints":{"do":[s.solution],"do_not":[format!("Avoid violating this requirement: {}",s.unwanted)],
-      "constitution":["Preserve the recorded requirements and cite test evidence."]}
+    "context":{"related_files":[{"path":"kirk.json","relevance":"Full interview answers, saved beside this task when it came from clarity-plan --output"},
+      {"path":"spec.json","relevance":"Requirement IDs and gate results, saved in the same place"}]},
+    "ai_hints":hints(s)
   }))
 }
 
@@ -1330,6 +1444,65 @@ mod tests {
     assert_eq!(s.unwanted, VALID_ANSWERS[16]);
     assert!(Requirements::parse(&s).is_some(), "EARS answers must parse");
     assert!(payload(&s, &["event-15"]).is_some(), "payload must build");
+  }
+
+  /// Every answer must reach the task, and none of Clarity's own project
+  /// commands may leak into a task for another repository.
+  #[test]
+  fn payload_carries_every_answer_and_no_clarity_commands() {
+    let events = envelopes(&VALID_ANSWERS);
+    let s = scenario(&events).expect("complete answers must compile");
+    let bead = payload(&s, &["event-15"]).expect("payload must build");
+    let text = bead.to_string();
+    for answer in VALID_ANSWERS {
+      for part in answer.split(" | ") {
+        assert!(text.contains(part), "task drops {part:?}");
+      }
+    }
+    assert!(!text.contains("clarity-web"), "task names Clarity's crate");
+    let primary = &bead["acceptance_tests"]["happy_paths"][0];
+    assert_eq!(primary["when"], VALID_ANSWERS[8]);
+    assert_eq!(primary["then"][0], VALID_ANSWERS[9]);
+    let risks = bead["failure_modes"]["failure_modes"].as_array();
+    assert_eq!(risks.map(Vec::len), Some(3));
+  }
+
+  #[test]
+  fn freeform_marker_and_prose_pipes_stay_out_of_the_task_structure() {
+    let mut answers = VALID_ANSWERS;
+    answers[2] = "freeform: a | b | c may race";
+    let events = envelopes(&answers);
+    let s = scenario(&events).expect("freeform answers must compile");
+    assert_eq!(recorded_risks(&s), vec!["a | b | c may race"]);
+  }
+
+  #[test]
+  fn every_profile_has_guidance() {
+    for profile in [
+      "rust-cli",
+      "rust-library",
+      "rust-web-service",
+      "rust-async-service",
+      "rust-storage",
+      "rust-ui",
+      "rust-refactor",
+    ] {
+      assert!(profile_guidance(profile).is_some(), "{profile}");
+    }
+    assert!(profile_guidance("").is_none());
+  }
+
+  #[test]
+  fn requirements_that_would_break_or_invert_the_task_are_rejected() {
+    // No condition: compile would emit an empty WHEN/IF clause.
+    assert!(validate_requirement(15, "The CLI shall exit with code 4.").is_err());
+    assert!(validate_requirement(16, "The CLI shall not modify a running job.").is_err());
+    // Missing "not": the task would record the opposite of the answer.
+    assert!(
+      validate_requirement(16, "If the job is running, the CLI shall exit with code 3.").is_err()
+    );
+    assert!(validate_requirement(15, "When a job fails, the CLI shall exit with code 4.").is_ok());
+    assert!(validate_requirement(16, "If a job is running, the CLI shall not modify it.").is_ok());
   }
 
   #[test]

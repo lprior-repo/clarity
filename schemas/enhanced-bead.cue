@@ -53,12 +53,22 @@ import "strings"
 	canonical_task_id: string & =~"^[a-z0-9][a-z0-9-]{2,120}$"
 	master_doc_refs: [...string] & [_, ...]
 	bead_evidence: [...#BeadEvidence]
+	background?: #Background
 	verification_lanes: [...#BeadVerificationLane] & [_, ...]
 	moon_commands: [...string] & [_, ...]
 	error_variants_touched?: [...string]
 	event_types_touched?: [...string]
 	allowed_source_files?: [...string]
 	security_privacy_notes?: [...string]
+}
+
+// Why the change exists. Rationale only: requirements live in ears_requirements.
+#Background: {
+	profile:           string
+	problem:           string
+	user:              string
+	observed_friction: string
+	value:             string
 }
 
 #BeadEvidence: {
@@ -537,7 +547,7 @@ import "strings"
 	]
 
 	ci: [...string] & [
-			"[ ] moon run clarity-web:ci passes",
+			"[ ] moon run :ci passes, or the project's own full check if it has no Moon workspace",
 			...,
 	]
 
