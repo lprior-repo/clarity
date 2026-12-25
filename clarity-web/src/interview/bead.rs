@@ -875,6 +875,43 @@ fn check_bd_mapping_conflict(
   Ok(())
 }
 
+/// One session files one issue. A different version of Clarity can derive a
+/// different ID from the same answers, which the key scan cannot match, so an
+/// earlier request or mapping under another ID must block a second create.
+fn check_earlier_emission(
+  id: &str,
+  bundle: &BeadBundle,
+  events: &[EventEnvelope],
+) -> Result<(), CliFailure> {
+  let earlier = events.iter().rev().find_map(|event| {
+    let local_id = matches!(
+      event.event_type.as_str(),
+      "BdCreateRequested" | "BdBeadCreated" | "BdBeadSkippedExisting"
+    )
+    .then(|| event.payload["local_bead_id"].as_str())
+    .flatten()?;
+    (!local_id.is_empty() && local_id != bundle.local_bead_id).then_some((event, local_id))
+  });
+  let Some((event, local_id)) = earlier else {
+    return Ok(());
+  };
+  let mut error = failure(
+    EMIT,
+    id,
+    10,
+    "LocalBeadMappingConflict",
+    &format!(
+      "This session was already sent to Beads as {local_id}. The current task is {}, so sending it would create a second issue.",
+      bundle.local_bead_id
+    ),
+  );
+  error.evidence_event_ids.push(event.event_id.clone());
+  error.remediation = Some(
+    "Keep using the existing issue. To file the new version, revise the session and emit the revision.".into(),
+  );
+  Err(error)
+}
+
 fn check_pending_create_args(
   id: &str,
   request: &EventEnvelope,
@@ -1112,6 +1149,8 @@ fn emit_at(
   let events = super::repair::effective_interview(&all);
   let state_str = emit_consent_gate(id, &all, consent)?;
   let bundle = validated_bundle(EMIT, id, &events)?;
+  check_earlier_emission(id, &bundle, &all)
+    .map_err(|error| interrupted_checkpoint(error, state_str, &all))?;
   process::checkpoint(id, interrupt)
     .map_err(|error| interrupted_checkpoint(error, state_str, &all))?;
   let store = super::open_store(EMIT, Some(id.to_string()))?;
@@ -1361,6 +1400,28 @@ mod tests {
     };
     assert!(check_bd_mapping_conflict("sid", &bundle, Some(&matching)).is_ok());
     assert!(check_bd_mapping_conflict("sid", &bundle, None).is_ok());
+  }
+
+  #[test]
+  fn an_emission_under_another_id_blocks_a_second_issue() {
+    let events = envelopes(&VALID_ANSWERS);
+    let bundle = build_bead_bundle(CMD, "session-a", &events).expect("bundle must build");
+    for event_type in [
+      "BdCreateRequested",
+      "BdBeadCreated",
+      "BdBeadSkippedExisting",
+    ] {
+      let mut event = envelope(18, json!({"local_bead_id": "clarity-older-version"}));
+      event.event_type = event_type.into();
+      let error = check_earlier_emission("session-a", &bundle, std::slice::from_ref(&event))
+        .expect_err("a second issue must be refused");
+      assert_eq!(error.error_code, "LocalBeadMappingConflict");
+      assert_eq!(error.exit_code, 10);
+      assert_eq!(error.evidence_event_ids, vec![event.event_id.clone()]);
+      event.payload["local_bead_id"] = json!(bundle.local_bead_id);
+      assert!(check_earlier_emission("session-a", &bundle, &[event]).is_ok());
+    }
+    assert!(check_earlier_emission("session-a", &bundle, &events).is_ok());
   }
 
   fn envelope(seq: u64, payload: Value) -> EventEnvelope {

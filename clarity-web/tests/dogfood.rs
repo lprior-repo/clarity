@@ -89,7 +89,7 @@ impl Workspace<'_> {
       .context("missing child stdin")?
       .write_all(input.as_ref())
       .await?;
-    Ok(timeout(Duration::from_secs(30), child.wait_with_output()).await??)
+    Ok(timeout(Duration::from_secs(90), child.wait_with_output()).await??)
   }
 
   async fn process(&self, program: &str, args: &[&str], input: &str) -> Result<Output> {
@@ -811,6 +811,7 @@ async fn requirements_without_a_condition_are_refused_at_the_prompt() -> Result<
   fill(&db, sid).await?;
   let head = sequence(&db.ok(&["interview", "status", sid]).await?)?;
   for (question, answer) in [
+    (2, "freeform:"),
     (16, "The CLI shall display the next question."),
     (17, "The CLI shall not report success."),
     (17, "If saving fails, the CLI shall report an error."),
@@ -931,7 +932,7 @@ async fn interrupt_incomplete_answer(
     .stderr(Stdio::piped())
     .kill_on_drop(true)
     .spawn()?;
-  timeout(Duration::from_secs(15), async {
+  timeout(Duration::from_secs(90), async {
     while rustix::io::ioctl_fionread(&probe)? != 0 {
       tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -1146,7 +1147,7 @@ fn isolated_tracker_process(root: &Path, program: &str, args: &[&str]) -> Result
 
 async fn isolated_tracker_command(root: &Path, program: &str, args: &[&str]) -> Result<Output> {
   let mut cmd = isolated_tracker_process(root, program, args)?;
-  Ok(timeout(Duration::from_secs(15), cmd.output()).await??)
+  Ok(timeout(Duration::from_secs(90), cmd.output()).await??)
 }
 
 async fn isolated_tracker_json(

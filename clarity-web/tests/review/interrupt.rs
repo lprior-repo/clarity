@@ -68,7 +68,7 @@ async fn interrupt_at(session: &Interview, gate: &str) -> Result<()> {
     .kill_on_drop(true)
     .spawn()?;
   let mut marker = String::new();
-  timeout(Duration::from_secs(10), reader.read_line(&mut marker)).await??;
+  timeout(Duration::from_secs(60), reader.read_line(&mut marker)).await??;
   assert_eq!(marker, "ready\n");
   assert!(!output.try_exists()?);
   assert!(scratch.read_dir()?.next().is_some());

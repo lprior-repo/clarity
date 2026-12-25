@@ -9,7 +9,7 @@ scripts/clarity-plan --profile rust-cli --output "$HOME/my-first-plan"
 
 Choose a new directory under an existing parent for each saved draft. Omit `--output` to print the draft instead. CUE is required to compile a new draft either way. With `--output`, the runner checks `cue version` before changing the session. Without `--output`, you can answer questions and pause without CUE. If validation is unavailable when you finish, your answers are already saved. Install CUE or use the [offline Linux kit](local-kit.md), then use the printed resume command. Keep plaintext drafts outside version control.
 
-All profiles currently share the same 17 prompts. A profile labels the draft. It does not tailor the questions yet.
+All profiles currently share the same 17 prompts. A profile labels the draft and adds one line of testing guidance to the generated task. It does not tailor the questions yet.
 
 ## Exit codes
 
@@ -17,7 +17,7 @@ All profiles currently share the same 17 prompts. A profile labels the draft. It
 |------|--------|
 | 0 | Success; `/pause` stops the interview cleanly |
 | 1 | Internal serialization failure (`SerializationFailed`) |
-| 2 | CLI usage failure: malformed listing cursor (`InvalidPage`), oversized input (`InputTooLarge`), blank/control-character answer (`InvalidAnswer`), or undecodable input encoding (`InputEncodingInvalid`) |
+| 2 | CLI usage failure: invalid arguments (`UsageError` with `--json`), malformed listing cursor (`InvalidPage`), oversized input (`InputTooLarge`), blank/control-character answer (`InvalidAnswer`), or undecodable input encoding (`InputEncodingInvalid`) |
 | 3 | Command not allowed in current state (`CommandNotAllowedInState`), stale question sequence (`StaleQuestion`), skip limit exceeded (`SkipLimitExceeded`), or stdin closed before an answer was given (`StdinClosed`) |
 | 4 | Hard gate failure: release gates pending without `--draft` (`GateScoreBelowThreshold`), reviewer panel failure (`ReviewerFailed`) |
 | 5 | Schema or artifact validation failure (`SchemaValidationFailed`, `ArtifactGenerationIncomplete`) |
@@ -108,7 +108,7 @@ The task carries every interview answer, so an implementer can work from it alon
 
 The task describes your project, not Clarity. Its Moon commands (`moon run :test` and `moon run :ci`) work in any Moon workspace that defines those tasks. The first phase tells the implementer to use the project's own commands if there is no Moon workspace.
 
-Tasks generated before enhanced-bead schema 1.1.0 have different content and IDs. Save a new draft before running `clarity-review` on an older one. If you already ran `beads emit` for a session, keep that issue: emitting the session again after upgrading reports a conflict instead of replacing it.
+Tasks generated before enhanced-bead schema 1.1.0 have different content and IDs. Save a new draft before running `clarity-review` on an older one. If you already ran `beads emit` for a session, keep that issue: emitting the session again after upgrading exits 10 (`LocalBeadMappingConflict`) instead of creating a second issue. This also applies if the earlier creation was never confirmed: check Beads for the issue, or retry with the Clarity version that requested it.
 
 The task starts with open questions. Confirm source paths, concrete fixtures, access requirements, priority and effort before scheduling. Priority 2 and two hours are provisional defaults. Unresolved authentication decisions and real fixtures are null until confirmed. Final validation requires a confirmed access decision, a nonblank fixture for every success and failure test and no open clarifications. Each of the three required EARS lists must contain at least one requirement. Test names and instructions describe proposed work. They provide no proof that a test exists or passed.
 

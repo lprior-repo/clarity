@@ -671,6 +671,20 @@ fn validate_answer(
   index: usize,
   text: &str,
 ) -> Result<(), CliFailure> {
+  // The task drops the scoring marker, so the marker alone is a blank answer.
+  if text
+    .trim_start()
+    .strip_prefix("freeform:")
+    .is_some_and(|rest| rest.trim().is_empty())
+  {
+    return Err(failure(
+      cmd,
+      id,
+      2,
+      "InvalidAnswer",
+      "Write your answer after freeform:",
+    ));
+  }
   assessment::validate(index, text).map_err(|msg| failure(cmd, id, 2, "InvalidAnswer", msg))?;
   if index >= 14 {
     validate_requirement(index, text).map_err(|msg| failure(cmd, id, 2, "InvalidAnswer", msg))?;
@@ -998,7 +1012,7 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
       );
       err.session_id = None;
       err.remediation =
-        Some("Run clarity sessions list without --after to start from the newest session.".into());
+        Some("Use --limit 1 to 1000. Omit --after to start from the newest session.".into());
       err
     } else {
       storage_failure(CMD, None, e.to_string())

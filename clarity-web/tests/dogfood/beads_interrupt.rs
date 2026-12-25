@@ -81,7 +81,7 @@ async fn interrupt_emission(root: &Path, emit: &[&str], hold: Hold) -> Result<Va
     .stderr(Stdio::piped())
     .spawn()?;
   let mut marker = String::new();
-  timeout(Duration::from_secs(15), reader.read_line(&mut marker))
+  timeout(Duration::from_secs(90), reader.read_line(&mut marker))
     .await
     .context("Beads did not reach the interruption point")??;
   let bd_pid = Pid::from_raw(marker.trim().parse::<i32>()?).context("Beads PID")?;

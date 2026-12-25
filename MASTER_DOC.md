@@ -1159,7 +1159,7 @@ Reviewer reports shall validate against `schemas/reviewer-report.cue` and the de
 
 Events shall validate against `schemas/events.cue`. Event payloads shall be a closed tagged union. Unknown event types or unknown required fields fail replay.
 
-Enhanced beads shall validate against `schemas/enhanced-bead.cue`. The schema shall require Rust-first testing, zero-panic production constraints, Moon-only command evidence, typed error taxonomy, and allowed verification lanes.
+Enhanced beads shall validate against `schemas/enhanced-bead.cue`. The schema shall require Rust-first testing, zero-panic production constraints, Moon command evidence (with the §25 fallback for repositories without a Moon workspace), typed error taxonomy, and allowed verification lanes.
 
 ### 17A.6 Schema Hash Manifest
 
@@ -2064,7 +2064,7 @@ The Rust error enum should include at least these variants.
 Every generated bead must include Rust-specific instructions:
 
 1. Write tests first.
-2. Use Moon commands only for build/test/lint.
+2. Use Moon commands for build/test/lint, unscoped (`moon run :ci`) so they run in the target repository rather than in Clarity. If the target repository has no Moon workspace, use its own documented commands and record them.
 3. Do not use `unwrap`, `expect`, or `panic` in production code.
 4. Do not introduce unsafe code unless the bead explicitly approves it and proof/review lanes cover it.
 5. Prefer typed domain models and make illegal states unrepresentable.

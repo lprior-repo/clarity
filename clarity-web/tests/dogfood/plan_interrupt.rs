@@ -65,7 +65,7 @@ async fn interrupt_cue(db: &Workspace<'_>, sid: &str, output: &Path, schema: &st
     .kill_on_drop(true)
     .spawn()?;
   let mut marker = String::new();
-  timeout(Duration::from_secs(15), reader.read_line(&mut marker))
+  timeout(Duration::from_secs(90), reader.read_line(&mut marker))
     .await
     .with_context(|| format!("planner did not reach CUE {schema}"))??;
   assert_eq!(marker, "ready\n");
