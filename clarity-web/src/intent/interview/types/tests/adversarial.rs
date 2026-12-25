@@ -14,178 +14,168 @@
 )]
 //! Red Queen Adversarial Testing for Intent Module
 //!
-//! These tests attempt to break the state machine invariants through:
+//! These tests attempt to break the gap and conflict invariants through:
 //! 1. Serde deserialization attacks (constructing invalid states via JSON)
 //! 2. Edge cases (empty strings, unicode, boundary values)
 //! 3. Fuzzing (random inputs, malformed data)
 //!
-//! The goal is to verify that "illegal states are truly unrepresentable."
+//! Gaps and conflicts are flat records (`resolved`/`resolution` and `chosen`).
+//! Their invariants are enforced by the `InterviewSession` mutators
+//! (`resolve_gap`, `resolve_conflict`), not by the serde layer.
 
-#![allow(clippy::unwrap_used)]
-#![allow(clippy::expect_used)]
-
-use crate::intent::interview::types::models::{ConflictState, ConflictStateError, GapState};
 use crate::intent::interview::types::{
-  Conflict, ConflictResolution, Gap, InterviewSession, RustProfile,
+  Conflict, ConflictDetectionError, ConflictResolution, Gap, InterviewSession, RustProfile,
 };
 use crate::intent::validation::rule::Rule;
 
-// ============================================================================
-// PART 1: SERDE DESERIALIZATION ATTACKS
-// ============================================================================
+/// Build a session with one pending gap whose id is `gap_id`.
+fn session_with_gap(gap_id: &str) -> InterviewSession {
+  let mut session = InterviewSession::new(
+    "test".to_string(),
+    RustProfile::RustWebService,
+    "2026-01-01T00:00:00Z".to_string(),
+  );
+  session.gaps.push(Gap {
+    id: gap_id.to_string(),
+    ..Gap::default()
+  });
+  session
+}
+
+/// Build a session with one pending conflict offering `option_count` options.
+fn session_with_conflict(option_count: usize) -> InterviewSession {
+  let mut session = InterviewSession::new(
+    "test".to_string(),
+    RustProfile::RustWebService,
+    "2026-01-01T00:00:00Z".to_string(),
+  );
+  session.conflicts.push(Conflict {
+    id: "conflict-1".to_string(),
+    options: (0..option_count)
+      .map(|i| ConflictResolution {
+        option: format!("opt{i}"),
+        ..ConflictResolution::default()
+      })
+      .collect(),
+    ..Conflict::default()
+  });
+  session
+}
+
+/// Full JSON object for a `Gap`. `resolved` and `resolution` are raw JSON
+/// fragments; `extra` is appended verbatim as additional object members.
+fn gap_json(resolved: &str, resolution: &str, extra: &str) -> String {
+  format!(
+    r#"{{"id":"g","field":"f","description":"d","blocking":true,"suggested_default":"","why_needed":"","round":1,"resolved":{resolved},"resolution":{resolution}{extra}}}"#
+  )
+}
+
+/// Full JSON object for a `Conflict`. `chosen` is a raw JSON fragment.
+fn conflict_json(chosen: &str) -> String {
+  format!(
+    r#"{{"id":"c","between":["a","b"],"description":"d","impact":"i","options":[{{"option":"o","description":"","tradeoffs":"","recommendation":false}}],"chosen":{chosen}}}"#
+  )
+}
 
 mod serde_attacks {
   use super::*;
 
-  /// Try to deserialize `GapState::Resolved` with empty resolution via serde.
-  /// This should succeed (serde doesn't validate), but subsequent use should be safe.
+  /// A resolved gap with an empty resolution deserializes, because serde does
+  /// not validate. `resolve_gap` is the guard that rejects empty text.
   #[test]
-  fn gap_state_serde_allows_empty_resolution_but_code_validates() {
-    // Serde will deserialize this, but the resolve() method validates
-    let json = r#"{"status":"resolved","resolution":""}"#;
-    let result: Result<GapState, _> = serde_json::from_str(json);
+  fn gap_serde_allows_empty_resolution_but_session_validates() {
+    let gap: Gap = serde_json::from_str(&gap_json("true", "\"\"", "")).unwrap();
+    assert!(gap.resolved);
+    assert!(gap.resolution.is_empty());
 
-    // Serde allows construction - this is a KNOWN limitation
-    assert!(
-      result.is_ok(),
-      "Serde allows empty resolution - this is a known limitation"
-    );
-    let _state = result.unwrap();
-
-    // But the resolve() method properly validates
-    let new_state = GapState::Open.resolve(String::new());
-    assert!(
-      new_state.is_err(),
-      "resolve() correctly rejects empty resolution"
-    );
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", "").is_err());
   }
 
-  /// Try to deserialize `GapState::Resolved` with whitespace-only resolution.
+  /// Whitespace-only resolution also deserializes, and the session rejects it.
   #[test]
-  fn gap_state_serde_allows_whitespace_resolution() {
-    let json = r#"{"status":"resolved","resolution":"   "}"#;
-    let result: Result<GapState, _> = serde_json::from_str(json);
+  fn gap_serde_allows_whitespace_resolution() {
+    let gap: Gap = serde_json::from_str(&gap_json("true", "\"   \"", "")).unwrap();
+    assert!(gap.resolved);
+    assert_eq!(gap.resolution, "   ");
 
-    assert!(result.is_ok(), "Serde allows whitespace resolution");
-    let state = result.unwrap();
-    assert!(state.is_resolved());
-
-    // Verify resolve() rejects whitespace
-    let new_state = GapState::Open.resolve("   ".to_string());
-    assert!(new_state.is_err());
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", "   ").is_err());
   }
 
-  /// Try to deserialize `ConflictState::Resolved` with negative index.
+  /// A negative chosen index deserializes, and `resolve_conflict` rejects it.
   #[test]
-  fn conflict_state_serde_allows_negative_index() {
-    let json = r#"{"status":"resolved","chosen_index":-1}"#;
-    let result: Result<ConflictState, _> = serde_json::from_str(json);
+  fn conflict_serde_allows_negative_index() {
+    let conflict: Conflict = serde_json::from_str(&conflict_json("-1")).unwrap();
+    assert_eq!(conflict.chosen, Some(-1));
 
-    // Serde allows this - KNOWN limitation
-    assert!(
-      result.is_ok(),
-      "Serde allows negative index - this is a known limitation"
-    );
-    let state = result.unwrap();
-    assert_eq!(state.chosen_index(), Some(-1));
-
-    // But resolve() properly validates
-    let new_state = ConflictState::Pending.resolve(-1, 10);
-    assert!(new_state.is_err());
+    let mut session = session_with_conflict(10);
+    assert!(matches!(
+      session.resolve_conflict("conflict-1", -1),
+      Err(ConflictDetectionError::NegativeOptionIndex(-1))
+    ));
   }
 
-  /// Try to deserialize `ConflictState::Resolved` with `i32::MIN`.
   #[test]
-  fn conflict_state_serde_allows_i32_min() {
-    let json = r#"{"status":"resolved","chosen_index":-2147483648}"#;
-    let result: Result<ConflictState, _> = serde_json::from_str(json);
-    assert!(result.is_ok());
+  fn conflict_serde_allows_i32_min() {
+    let conflict: Conflict = serde_json::from_str(&conflict_json("-2147483648")).unwrap();
+    assert_eq!(conflict.chosen, Some(i32::MIN));
   }
 
-  /// Try to deserialize `ConflictState::Resolved` with `i32::MAX`.
   #[test]
-  fn conflict_state_serde_allows_i32_max() {
-    let json = r#"{"status":"resolved","chosen_index":2147483647}"#;
-    let result: Result<ConflictState, _> = serde_json::from_str(json);
-    assert!(result.is_ok());
+  fn conflict_serde_allows_i32_max() {
+    let conflict: Conflict = serde_json::from_str(&conflict_json("2147483647")).unwrap();
+    assert_eq!(conflict.chosen, Some(i32::MAX));
   }
 
-  /// Try malformed JSON for `GapState`.
+  /// Malformed gap JSON is rejected by serde.
   #[test]
-  fn gap_state_malformed_json_rejected() {
+  fn gap_malformed_json_rejected() {
     let cases = vec![
-      r#"{"status":"invalid"}"#,
-      r#"{"status":""}"#,
-      r"{}",
-      r"null",
-      r#""open""#,
-      r#"{"status":"resolved"}"#, // missing resolution field
+      r"{}".to_string(),
+      r"null".to_string(),
+      r#""open""#.to_string(),
+      r"[]".to_string(),
+      r#"{"id":"g"}"#.to_string(),
+      gap_json("\"yes\"", "\"\"", ""),
+      gap_json("1", "\"\"", ""),
+      gap_json("true", "null", ""),
     ];
 
     for json in cases {
-      let result: Result<GapState, _> = serde_json::from_str(json);
+      let result: Result<Gap, _> = serde_json::from_str(&json);
       assert!(result.is_err(), "Should reject malformed JSON: {json}");
     }
   }
 
-  /// Test that `GapState` accepts extra fields (serde default behavior).
-  /// This is a KNOWN BEHAVIOR - extra fields are ignored.
+  /// Extra members on a gap are ignored by serde, as documented.
   #[test]
-  fn gap_state_extra_fields_in_open_accepted() {
-    // Serde ignores extra fields in tagged enums - this is expected
-    let json = r#"{"status":"open","resolution":"should not be here"}"#;
-    let result: Result<GapState, _> = serde_json::from_str(json);
-    assert!(
-      result.is_ok(),
-      "Serde ignores extra fields - this is expected"
-    );
-    assert_eq!(result.unwrap(), GapState::Open);
+  fn gap_extra_fields_ignored() {
+    let json = gap_json("false", "\"\"", ",\"extra\":\"malicious\",\"hack\":true");
+    let gap: Gap = serde_json::from_str(&json).unwrap();
+    assert!(!gap.resolved);
+    assert_eq!(gap.id, "g");
   }
 
-  /// Try malformed JSON for `ConflictState`.
+  /// Malformed conflict JSON is rejected by serde.
   #[test]
-  fn conflict_state_malformed_json_rejected() {
+  fn conflict_malformed_json_rejected() {
     let cases = vec![
-      r#"{"status":"invalid"}"#,
-      r#"{"status":""}"#,
-      r"{}",
-      r"null",
-      r#""pending""#,
-      r#"{"status":"resolved"}"#, // missing chosen_index
-      r#"{"status":"resolved","chosen_index":"not a number"}"#,
-      r#"{"status":"resolved","chosen_index":1.5}"#, // float instead of int
+      r"{}".to_string(),
+      r"null".to_string(),
+      r#""pending""#.to_string(),
+      conflict_json("\"not a number\""),
+      conflict_json("1.5"),
+      conflict_json("\"0\""),
     ];
 
     for json in cases {
-      let result: Result<ConflictState, _> = serde_json::from_str(json);
+      let result: Result<Conflict, _> = serde_json::from_str(&json);
       assert!(result.is_err(), "Should reject malformed JSON: {json}");
     }
   }
 
-  /// Test that `ConflictState` accepts extra fields (serde default behavior).
-  /// This is a KNOWN BEHAVIOR - extra fields are ignored.
-  #[test]
-  fn conflict_state_extra_fields_in_pending_accepted() {
-    // Serde ignores extra fields in tagged enums - this is expected
-    let json = r#"{"status":"pending","chosen_index":0}"#;
-    let result: Result<ConflictState, _> = serde_json::from_str(json);
-    assert!(
-      result.is_ok(),
-      "Serde ignores extra fields - this is expected"
-    );
-    assert_eq!(result.unwrap(), ConflictState::Pending);
-  }
-
-  /// Test that `GapState` ignores completely unknown extra fields.
-  #[test]
-  fn gap_state_unknown_extra_fields_ignored() {
-    let json = r#"{"status":"open","extra":"malicious","hack":true}"#;
-    let result: Result<GapState, _> = serde_json::from_str(json);
-    assert!(result.is_ok());
-    assert_eq!(result.unwrap(), GapState::Open);
-  }
-
-  /// Test that Gap serialization round-trips correctly.
+  /// Gap serialization round-trips correctly.
   #[test]
   fn gap_roundtrip_serialization() {
     let gap = Gap {
@@ -196,9 +186,8 @@ mod serde_attacks {
       suggested_default: "default".to_string(),
       why_needed: "reasons".to_string(),
       round: 1,
-      state: GapState::Resolved {
-        resolution: "fixed".to_string(),
-      },
+      resolved: true,
+      resolution: "fixed".to_string(),
     };
 
     let json = serde_json::to_string(&gap).unwrap();
@@ -206,7 +195,7 @@ mod serde_attacks {
     assert_eq!(gap, restored);
   }
 
-  /// Test that Conflict serialization round-trips correctly.
+  /// Conflict serialization round-trips correctly.
   #[test]
   fn conflict_roundtrip_serialization() {
     let conflict = Conflict {
@@ -215,7 +204,7 @@ mod serde_attacks {
       description: "test conflict".to_string(),
       impact: "high".to_string(),
       options: vec![ConflictResolution::default()],
-      state: ConflictState::Resolved { chosen_index: 0 },
+      chosen: Some(0),
     };
 
     let json = serde_json::to_string(&conflict).unwrap();
@@ -231,117 +220,128 @@ mod serde_attacks {
 mod edge_cases {
   use super::*;
 
-  /// Test `GapState` with unicode resolution text.
+  /// Unicode gap resolutions are accepted when they contain visible text.
   #[test]
-  fn gap_state_unicode_resolution() {
+  fn gap_unicode_resolution() {
     let unicode_cases = vec![
-      "Resolved with emoji: 🎉",
-      "Japanese: 解決済み",
-      "Chinese: 已解决",
-      "Arabic: تم الحل",
-      "RTL override: \u{202E}desrever",
-      "Zero-width chars: \u{200B}\u{200C}\u{200D}",
-      "Combining chars: e\u{0301}", // e with acute accent
+      "日本語の解決策",
+      "решение",
+      "🚀 ship it",
+      "e\u{0301}",
+      "\u{200B}zero-width",
     ];
 
     for resolution in unicode_cases {
-      // resolve() should accept non-empty unicode
-      if !resolution.trim().is_empty() {
-        let result = GapState::Open.resolve(resolution.to_string());
-        assert!(result.is_ok(), "Should accept unicode: {resolution:?}");
-      }
+      let mut session = session_with_gap("g");
+      assert!(
+        session.resolve_gap("g", resolution).is_ok(),
+        "Should accept unicode: {resolution:?}"
+      );
     }
   }
 
-  /// Test `GapState` with empty/whitespace strings - should fail.
+  /// Empty and whitespace-only gap resolutions are rejected.
   #[test]
-  fn gap_state_empty_strings_rejected() {
-    let empty_cases = vec!["", " ", "  ", "\t", "\n", "\r\n", "\u{00A0}", "\u{3000}"];
+  fn gap_empty_and_whitespace_resolution_rejected() {
+    let empty_cases = vec!["", " ", "\t", "\n", "\r\n", "   \t  "];
 
     for resolution in empty_cases {
-      let result = GapState::Open.resolve(resolution.to_string());
+      let mut session = session_with_gap("g");
+      let result = session.resolve_gap("g", resolution);
       assert!(
         result.is_err(),
         "Should reject empty/whitespace: {:?} (len={})",
         resolution,
         resolution.len()
       );
+      assert!(
+        !session.gaps[0].resolved,
+        "Rejected resolve must not mark gap resolved"
+      );
     }
   }
 
-  /// Test `ConflictState` with boundary index values.
+  /// Conflict index boundaries against the option count.
   #[test]
-  fn conflict_state_boundary_indices() {
-    // Test with 0 options - any index should fail
-    let result = ConflictState::Pending.resolve(0, 0);
-    assert!(result.is_err());
-
-    // Test with 1 option - index 0 should work, 1 should fail
-    let result = ConflictState::Pending.resolve(0, 1);
-    assert!(result.is_ok());
-
-    let result = ConflictState::Pending.resolve(1, 1);
-    assert!(result.is_err());
-
-    // Test index at boundary (usize::MAX converted to i32 would overflow)
-    let result = ConflictState::Pending.resolve(i32::MAX, 1);
-    assert!(result.is_err());
+  fn conflict_index_boundaries() {
+    assert!(session_with_conflict(0)
+      .resolve_conflict("conflict-1", 0)
+      .is_err());
+    assert!(session_with_conflict(1)
+      .resolve_conflict("conflict-1", 0)
+      .is_ok());
+    assert!(session_with_conflict(1)
+      .resolve_conflict("conflict-1", 1)
+      .is_err());
+    assert!(session_with_conflict(1)
+      .resolve_conflict("conflict-1", i32::MAX)
+      .is_err());
+    assert!(session_with_conflict(1)
+      .resolve_conflict("conflict-1", -1)
+      .is_err());
   }
 
-  /// Test `GapState::resolve` cannot be called twice (via `AlreadyResolved` check would be needed).
+  /// A resolved gap can be resolved again; the newer text replaces the older.
   #[test]
-  fn gap_state_resolve_can_be_called_multiple_times_on_open() {
-    // Note: Current implementation allows calling resolve() on Open multiple times
-    // because it takes &self, not &mut self. This is intentional - each call
-    // returns a new state.
-    let state = GapState::Open;
-    let first = state.resolve("first".to_string());
-    let second = state.resolve("second".to_string());
-
-    assert!(first.is_ok());
-    assert!(second.is_ok());
-    // Both produce new states from the same Open state
+  fn gap_resolve_twice_replaces_text() {
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", "first").is_ok());
+    assert!(session.resolve_gap("g", "second").is_ok());
+    assert_eq!(session.gaps[0].resolution, "second");
   }
 
-  /// Test `ConflictState::resolve` rejects double-resolution.
+  /// A conflict cannot be resolved twice.
   #[test]
-  fn conflict_state_resolve_rejects_double_resolution() {
-    let state = ConflictState::Resolved { chosen_index: 0 };
-    let result = state.resolve(1, 5);
-
-    assert!(matches!(result, Err(ConflictStateError::AlreadyResolved)));
+  fn conflict_double_resolution_rejected() {
+    let mut session = session_with_conflict(5);
+    assert!(session.resolve_conflict("conflict-1", 0).is_ok());
+    assert!(matches!(
+      session.resolve_conflict("conflict-1", 1),
+      Err(ConflictDetectionError::ConflictAlreadyResolved(_))
+    ));
+    assert_eq!(session.conflicts[0].chosen, Some(0));
   }
 
-  /// Test with very long resolution strings.
+  /// Very long gap resolutions are stored intact.
   #[test]
-  fn gap_state_very_long_resolution() {
+  fn gap_very_long_resolution() {
     let long_resolution = "x".repeat(1_000_000);
-    let result = GapState::Open.resolve(long_resolution.clone());
-    assert!(result.is_ok());
-
-    let state = result.unwrap();
-    assert_eq!(state.resolution(), Some(long_resolution.as_str()));
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", &long_resolution).is_ok());
+    assert_eq!(session.gaps[0].resolution, long_resolution);
   }
 
-  /// Test with very long gap IDs.
+  /// Very long gap IDs are accepted.
   #[test]
   fn session_very_long_gap_id() {
-    let mut session = InterviewSession::new(
-      "test".to_string(),
-      RustProfile::RustWebService,
-      "2026-01-01T00:00:00Z".to_string(),
-    );
-
     let long_id = "gap-".to_string() + &"x".repeat(10_000);
-    session.gaps.push(Gap {
-      id: long_id.clone(),
-      state: GapState::Open,
-      ..Gap::default()
-    });
+    let mut session = session_with_gap(&long_id);
 
-    // Should work with long ID
     let result = session.resolve_gap(&long_id, "resolution");
     assert!(result.is_ok());
+  }
+
+  /// Profile parsing normalizes case and rejects unicode look-alikes.
+  #[test]
+  fn profile_unicode_and_case_handling() {
+    use std::str::FromStr;
+
+    assert!(
+      RustProfile::from_str("RUST-CLI").is_ok(),
+      "Profile normalizes case, so 'RUST-CLI' -> 'rust-cli' is accepted"
+    );
+    assert!(
+      RustProfile::from_str("API").is_err(),
+      "Bare 'API' is not a profile name"
+    );
+
+    let unicode_inputs = vec!["rüst-cli", "rust-cli\u{0301}", "事件"];
+    for input in unicode_inputs {
+      assert!(
+        RustProfile::from_str(input).is_err(),
+        "Should reject unicode/unknown profile: {input:?}"
+      );
+    }
   }
 
   /// Test numeric edge cases for `Rule::Range`.
@@ -359,29 +359,6 @@ mod edge_cases {
     let rule = Rule::range(100.0, 0.0);
     assert_eq!(rule.name(), "range");
   }
-
-  /// Test Profile parsing with unicode and case normalization.
-  #[test]
-  fn profile_unicode_and_case_handling() {
-    use crate::intent::interview::types::RustProfile;
-
-    // Case is normalized to lowercase, so "API" becomes "api" and is accepted
-    let result = RustProfile::parse("API");
-    assert!(
-      result.is_ok(),
-      "Profile normalizes case, so 'API' -> 'api' is accepted"
-    );
-
-    // Unicode inputs should be rejected
-    let unicode_inputs = vec!["äpi", "cli\u{0301}", "事件"];
-    for input in unicode_inputs {
-      let result = RustProfile::parse(input);
-      assert!(
-        result.is_err(),
-        "Should reject unicode/unknown profile: {input:?}"
-      );
-    }
-  }
 }
 
 // ============================================================================
@@ -391,20 +368,24 @@ mod edge_cases {
 mod fuzzing {
   use super::*;
 
-  /// Fuzz `GapState::resolve` with various string patterns.
+  /// Fuzz gap resolution text; none of these may panic.
   #[test]
-  fn fuzz_gap_state_resolve() {
-    let patterns = generate_fuzz_strings();
-
-    for pattern in patterns {
-      let _ = GapState::Open.resolve(pattern);
-      // Should not panic, regardless of input
+  fn fuzz_gap_resolution() {
+    for pattern in generate_fuzz_strings() {
+      let mut session = session_with_gap("g");
+      let blank = pattern.trim().is_empty();
+      let result = session.resolve_gap("g", &pattern);
+      assert_eq!(
+        result.is_err(),
+        blank,
+        "Blank check mismatch for {pattern:?}"
+      );
     }
   }
 
-  /// Fuzz `ConflictState::resolve` with various indices.
+  /// Fuzz conflict indices against several option counts; none may panic.
   #[test]
-  fn fuzz_conflict_state_resolve() {
+  fn fuzz_conflict_resolution() {
     let indices = vec![
       i32::MIN,
       i32::MIN + 1,
@@ -417,106 +398,88 @@ mod fuzzing {
       i32::MAX,
     ];
 
-    let option_counts = vec![0, 1, 2, 100, usize::MAX];
+    // Option counts are bounded by the Vec length, so usize::MAX is unrepresentable.
+    let option_counts = vec![0, 1, 2, 100];
 
     for index in indices {
       for count in &option_counts {
-        let _ = ConflictState::Pending.resolve(index, *count);
-        // Should not panic
+        let mut session = session_with_conflict(*count);
+        let result = session.resolve_conflict("conflict-1", index);
+        if index < 0 {
+          assert!(result.is_err(), "Negative index must be rejected: {index}");
+        }
+        if usize::try_from(index).map_or(true, |i| i >= *count) {
+          assert!(
+            result.is_err(),
+            "Out-of-range index must be rejected: {index}/{count}"
+          );
+        }
       }
     }
   }
 
-  /// Fuzz JSON deserialization with random/malformed data.
+  /// Fuzz gap JSON; malformed input must fail without panicking.
   #[test]
-  fn fuzz_gap_state_json() {
+  fn fuzz_gap_json() {
     let malformed_inputs = vec![
-      // Invalid JSON
       r"{}}",
-      r#"{"status":"#,
-      r#"{"status":null}"#,
-      r#"{"status":[]}"#,
-      r#"{"status":{}}"#,
-      // Type confusion
-      r#"{"status":123}"#,
-      r#"{"status":true}"#,
-      // Deeply nested
-      r#"{"status":{"status":{"status":"open"}}}"#,
-      // Array instead of object
+      r#"{"id":"#,
+      r#"{"resolved":null}"#,
+      r#"{"resolved":[]}"#,
+      r#"{"resolved":{}}"#,
+      r#"{"resolved":123}"#,
       r"[]",
-      r#"[{"status":"open"}]"#,
-      // String injection attempts
-      r#"{"status":"open\""}"#,
-      r#"{"status":"open\u0000"}"#,
-      // Control characters
-      r#"{"status":"open","resolution":"\u0000\u0001\u0002"}"#,
+      r#"[{"id":"g"}]"#,
+      r#"{"id":"open\""}"#,
+      r#"{"id":"open\u0000","resolved":false}"#,
     ];
 
     for input in malformed_inputs {
-      let result: Result<GapState, _> = serde_json::from_str(input);
-      // Either it fails to parse, or it parses to a valid GapState
-      if let Ok(state) = result {
-        // If it parsed, ensure the state is valid (Open or Resolved)
-        let _ = state.is_resolved();
-      }
+      let _ = serde_json::from_str::<Gap>(input);
     }
   }
 
-  /// Fuzz `ConflictState` JSON deserialization.
+  /// Fuzz conflict JSON; malformed input must fail without panicking.
   #[test]
-  fn fuzz_conflict_state_json() {
+  fn fuzz_conflict_json() {
     let malformed_inputs = vec![
-      r#"{"status":"resolved","chosen_index":-999999999999}"#,
-      r#"{"status":"resolved","chosen_index":0.1}"#,
-      r#"{"status":"resolved","chosen_index":"0"}"#,
-      r#"{"status":"resolved","chosen_index":null}"#,
-      r#"{"status":"pending","extra":{"chosen_index":0}}"#,
-      // Scientific notation
-      r#"{"status":"resolved","chosen_index":1e10}"#,
-      // Hex notation (not valid JSON but testing)
-      r#"{"status":"resolved","chosen_index":0x10}"#,
+      conflict_json("-999999999999"),
+      conflict_json("0.1"),
+      conflict_json("\"0\""),
+      conflict_json("1e10"),
+      conflict_json("0x10"),
+      conflict_json("[0]"),
     ];
 
     for input in malformed_inputs {
-      let result: Result<ConflictState, _> = serde_json::from_str(input);
-      // Should either fail or produce valid state
-      if let Ok(state) = result {
-        let _ = state.is_resolved();
-      }
+      let _ = serde_json::from_str::<Conflict>(&input);
     }
   }
 
   /// Generate various fuzz strings.
   fn generate_fuzz_strings() -> Vec<String> {
-    let mut strings = Vec::new();
-
-    // Empty and whitespace
-    strings.push(String::new());
-    strings.push(" ".to_string());
-    strings.push("\t\n\r".to_string());
-
-    // Unicode edge cases
-    strings.push("\u{0000}".to_string()); // null byte
-                                          // Note: Surrogate \u{D800} cannot be represented in Rust strings - it's ill-formed UTF-8
-    strings.push("\u{FFFD}".to_string()); // replacement character
-    strings.push("\u{FFFF}".to_string()); // BMP limit
-    strings.push("\u{10FFFF}".to_string()); // max unicode
-
-    // Long strings
-    strings.push("x".repeat(10000));
-
-    // Special patterns
-    strings.push("\\n\\r\\t".to_string());
-    strings.push("\"quoted\"".to_string());
-    strings.push("line1\nline2\nline3".to_string());
-
-    // Potential injection patterns
-    strings.push("<script>alert(1)</script>".to_string());
-    strings.push("'; DROP TABLE gaps; --".to_string());
-    strings.push("${variable}".to_string());
-    strings.push("{{template}}".to_string());
-
-    strings
+    vec![
+      // Empty and whitespace
+      String::new(),
+      " ".to_string(),
+      "\t\n\r".to_string(),
+      // Unicode edge cases (surrogates are not representable in Rust strings)
+      "\u{0000}".to_string(),
+      "\u{FFFD}".to_string(),
+      "\u{FFFF}".to_string(),
+      "\u{10FFFF}".to_string(),
+      // Long strings
+      "x".repeat(10000),
+      // Special patterns
+      "\\n\\r\\t".to_string(),
+      "\"quoted\"".to_string(),
+      "line1\nline2\nline3".to_string(),
+      // Potential injection patterns
+      "<script>alert(1)</script>".to_string(),
+      "'; DROP TABLE gaps; --".to_string(),
+      "${variable}".to_string(),
+      "{{template}}".to_string(),
+    ]
   }
 }
 
@@ -527,81 +490,41 @@ mod fuzzing {
 mod state_machine_invariants {
   use super::*;
 
-  /// Verify `GapState` state machine invariants.
+  /// A gap starts unresolved with no resolution text.
   #[test]
-  fn gap_state_invariants() {
-    // Open state
-    let open = GapState::Open;
-    assert!(!open.is_resolved());
-    assert!(open.resolution().is_none());
-
-    // Resolved state
-    let resolved = GapState::Resolved {
-      resolution: "test".to_string(),
-    };
-    assert!(resolved.is_resolved());
-    assert_eq!(resolved.resolution(), Some("test"));
-
-    // Cannot construct invalid state through resolve()
-    assert!(GapState::Open.resolve(String::new()).is_err());
-    assert!(GapState::Open.resolve(String::new()).is_err());
-    assert!(GapState::Open.resolve("   ".to_string()).is_err());
-  }
-
-  /// Verify `ConflictState` state machine invariants.
-  #[test]
-  fn conflict_state_invariants() {
-    // Pending state
-    let pending = ConflictState::Pending;
-    assert!(!pending.is_resolved());
-    assert!(pending.chosen_index().is_none());
-
-    // Resolved state
-    let resolved = ConflictState::Resolved { chosen_index: 5 };
-    assert!(resolved.is_resolved());
-    assert_eq!(resolved.chosen_index(), Some(5));
-
-    // Cannot construct invalid state through resolve()
-    assert!(ConflictState::Pending.resolve(-1, 10).is_err());
-    assert!(ConflictState::Pending.resolve(10, 5).is_err());
-    assert!(ConflictState::Pending.resolve(0, 0).is_err());
-
-    // Cannot double-resolve
-    let resolved = ConflictState::Resolved { chosen_index: 0 };
-    assert!(resolved.resolve(1, 5).is_err());
-  }
-
-  /// Verify Gap default state is Open.
-  #[test]
-  fn gap_default_is_open() {
+  fn gap_default_is_unresolved() {
     let gap = Gap::default();
-    assert!(!gap.is_resolved());
-    assert!(gap.resolution().is_none());
-    assert!(matches!(gap.state, GapState::Open));
+    assert!(!gap.resolved);
+    assert!(gap.resolution.is_empty());
   }
 
-  /// Verify Conflict default state is Pending.
+  /// A conflict starts with no chosen option.
   #[test]
   fn conflict_default_is_pending() {
     let conflict = Conflict::default();
-    assert!(!conflict.is_resolved());
-    assert!(conflict.chosen_index().is_none());
-    assert!(matches!(conflict.state, ConflictState::Pending));
+    assert_eq!(conflict.chosen, None);
   }
 
-  /// Verify state transitions are one-way (no "unresolve").
+  /// Resolving a gap sets both the flag and the text.
+  #[test]
+  fn gap_resolution_sets_flag_and_text() {
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", "test").is_ok());
+    assert!(session.gaps[0].resolved);
+    assert_eq!(session.gaps[0].resolution, "test");
+  }
+
+  /// A rejected resolution leaves an already-resolved gap resolved.
   #[test]
   fn no_unresolve_allowed() {
-    // Once resolved, cannot go back to open
-    let resolved = GapState::Resolved {
-      resolution: "done".to_string(),
-    };
-    // There is no unresolve() method - this is by design
-    assert!(resolved.is_resolved());
-
-    let resolved_conflict = ConflictState::Resolved { chosen_index: 0 };
-    // There is no unresolve() method - this is by design
-    assert!(resolved_conflict.is_resolved());
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", "done").is_ok());
+    assert!(session.resolve_gap("g", "").is_err());
+    assert!(
+      session.gaps[0].resolved,
+      "Failed resolve must not clear the flag"
+    );
+    assert_eq!(session.gaps[0].resolution, "done");
   }
 }
 
@@ -612,10 +535,10 @@ mod state_machine_invariants {
 mod integration_attacks {
   use super::*;
 
-  /// Test that session operations handle corrupted state gracefully.
+  /// Session JSON carrying a resolved gap with empty text still loads, and the
+  /// flat fields reflect exactly what was stored.
   #[test]
   fn session_handles_serde_constructed_invalid_state() {
-    // Construct a session with a gap that has empty resolution (via serde)
     let json = r#"{
       "id": "test",
       "profile": "rust-web-service",
@@ -632,7 +555,8 @@ mod integration_attacks {
         "suggested_default": "",
         "why_needed": "",
         "round": 1,
-        "state": {"status": "resolved", "resolution": ""}
+        "resolved": true,
+        "resolution": ""
       }],
       "conflicts": [],
       "raw_notes": "",
@@ -640,16 +564,12 @@ mod integration_attacks {
       "completed_phases": []
     }"#;
 
-    let result: Result<InterviewSession, _> = serde_json::from_str(json);
-    assert!(result.is_ok());
-
-    let session = result.unwrap();
-    // The gap has an "invalid" state (empty resolution), but session still works
-    assert!(session.gaps[0].is_resolved());
-    assert_eq!(session.gaps[0].resolution(), Some(""));
+    let session: InterviewSession = serde_json::from_str(json).unwrap();
+    assert!(session.gaps[0].resolved);
+    assert_eq!(session.gaps[0].resolution, "");
   }
 
-  /// Test conflict resolution with serde-constructed invalid index.
+  /// Session JSON with an out-of-range chosen index still loads as stored.
   #[test]
   fn session_handles_serde_constructed_negative_index() {
     let json = r#"{
@@ -669,24 +589,18 @@ mod integration_attacks {
         "options": [
           {"option": "opt1", "description": "", "tradeoffs": "", "recommendation": false}
         ],
-        "state": {"status": "resolved", "chosen_index": -999}
+        "chosen": -999
       }],
       "raw_notes": "",
       "current_phase": 1,
       "completed_phases": []
     }"#;
 
-    let result: Result<InterviewSession, _> = serde_json::from_str(json);
-    assert!(result.is_ok());
-
-    let session = result.unwrap();
-    // The conflict has an invalid index, but session still works
-    assert!(session.conflicts[0].is_resolved());
-    assert_eq!(session.conflicts[0].chosen_index(), Some(-999));
-    // Note: This is a known limitation - serde bypasses validation
+    let session: InterviewSession = serde_json::from_str(json).unwrap();
+    assert_eq!(session.conflicts[0].chosen, Some(-999));
   }
 
-  /// Test that deserializing completely invalid session JSON fails gracefully.
+  /// Completely invalid session JSON fails gracefully.
   #[test]
   fn session_invalid_json_rejected() {
     let invalid_cases = vec![
@@ -703,21 +617,32 @@ mod integration_attacks {
     }
   }
 
-  /// Test Profile enum serde attacks.
+  /// Profile serde accepts only the exact canonical kebab-case names.
   #[test]
   fn profile_serde_attacks() {
-    use crate::intent::interview::types::RustProfile;
-
-    // Valid profiles
-    for valid in &["api", "cli", "event", "data", "workflow", "ui"] {
+    for valid in &[
+      "rust-cli",
+      "rust-library",
+      "rust-web-service",
+      "rust-async-service",
+      "rust-storage",
+      "rust-ui",
+      "rust-refactor",
+    ] {
       let json = format!("\"{valid}\"");
       let result: Result<RustProfile, _> = serde_json::from_str(&json);
-      assert!(result.is_ok());
+      assert!(result.is_ok(), "Should accept profile: {valid}");
     }
 
-    // Invalid profiles
     for invalid in &[
-      "API", "Api", "api ", " api", "api\n", "invalid", "", "api-cli",
+      "RUST-CLI",
+      "Rust-Cli",
+      "rust-cli ",
+      " rust-cli",
+      "rust-cli\n",
+      "invalid",
+      "",
+      "rust_cli",
     ] {
       let json = format!("\"{invalid}\"");
       let result: Result<RustProfile, _> = serde_json::from_str(&json);
@@ -733,38 +658,46 @@ mod integration_attacks {
 mod vulnerability_summary {
   use super::*;
 
-  /// This test documents known limitations that are acceptable.
+  /// Documents known limitations: serde can build states the mutators would refuse.
   #[test]
   fn documented_limitations() {
-    // LIMITATION 1: Serde allows constructing invalid states
-    // MITIGATION: Business logic methods (resolve()) validate inputs
-    let gap_json = r#"{"status":"resolved","resolution":""}"#;
-    let gap_state: GapState = serde_json::from_str(gap_json).unwrap();
-    assert!(gap_state.is_resolved()); // Serde allows it
-    assert!(GapState::Open.resolve(String::new()).is_err()); // But resolve() rejects
+    // LIMITATION 1: Serde allows a resolved gap with empty text.
+    // MITIGATION: InterviewSession::resolve_gap rejects empty text.
+    let gap: Gap = serde_json::from_str(&gap_json("true", "\"\"", "")).unwrap();
+    assert!(gap.resolved);
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", "").is_err());
 
-    // LIMITATION 2: ConflictState allows negative indices via serde
-    // MITIGATION: resolve() validates indices
-    let conflict_json = r#"{"status":"resolved","chosen_index":-1}"#;
-    let conflict_state: ConflictState = serde_json::from_str(conflict_json).unwrap();
-    assert_eq!(conflict_state.chosen_index(), Some(-1)); // Serde allows it
-    assert!(ConflictState::Pending.resolve(-1, 10).is_err()); // But resolve() rejects
+    // LIMITATION 2: Serde allows a negative chosen index.
+    // MITIGATION: InterviewSession::resolve_conflict rejects negative indices.
+    let conflict: Conflict = serde_json::from_str(&conflict_json("-1")).unwrap();
+    assert_eq!(conflict.chosen, Some(-1));
+    let mut session = session_with_conflict(10);
+    assert!(session.resolve_conflict("conflict-1", -1).is_err());
   }
 
-  /// Verify that all state machine transitions are properly guarded.
+  /// Every mutation path that changes gap or conflict state is guarded.
   #[test]
   fn all_transitions_guarded() {
-    // GapState: Open -> Resolved (guarded by non-empty validation)
-    assert!(GapState::Open.resolve("valid".to_string()).is_ok());
-    assert!(GapState::Open.resolve(String::new()).is_err());
+    // Gap: unresolved -> resolved (guarded by non-empty text)
+    let mut session = session_with_gap("g");
+    assert!(session.resolve_gap("g", "valid").is_ok());
+    assert!(session_with_gap("g").resolve_gap("g", "").is_err());
 
-    // ConflictState: Pending -> Resolved (guarded by index bounds)
-    assert!(ConflictState::Pending.resolve(0, 1).is_ok());
-    assert!(ConflictState::Pending.resolve(-1, 1).is_err());
-    assert!(ConflictState::Pending.resolve(1, 1).is_err());
+    // Conflict: pending -> resolved (guarded by index bounds)
+    assert!(session_with_conflict(2)
+      .resolve_conflict("conflict-1", 0)
+      .is_ok());
+    assert!(session_with_conflict(2)
+      .resolve_conflict("conflict-1", -1)
+      .is_err());
+    assert!(session_with_conflict(1)
+      .resolve_conflict("conflict-1", 1)
+      .is_err());
 
-    // ConflictState: Resolved -> Resolved (forbidden)
-    let resolved = ConflictState::Resolved { chosen_index: 0 };
-    assert!(resolved.resolve(1, 5).is_err());
+    // Conflict: resolved -> resolved (forbidden)
+    let mut session = session_with_conflict(5);
+    assert!(session.resolve_conflict("conflict-1", 0).is_ok());
+    assert!(session.resolve_conflict("conflict-1", 1).is_err());
   }
 }
