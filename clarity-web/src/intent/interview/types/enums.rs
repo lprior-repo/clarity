@@ -107,6 +107,58 @@ impl InterviewStage {
       Self::Paused => "paused",
     }
   }
+
+  /// Whether the stage may move to `next`. Complete is terminal; Paused may
+  /// resume to any non-complete stage.
+  #[must_use]
+  pub const fn can_transition_to(&self, next: Self) -> bool {
+    match self {
+      Self::Discovery | Self::Paused => !matches!(next, Self::Complete),
+      Self::Refinement => !matches!(next, Self::Discovery),
+      Self::Validation => matches!(next, Self::Validation | Self::Complete | Self::Paused),
+      Self::Complete => matches!(next, Self::Complete),
+    }
+  }
+
+  /// Move to `next` if the transition is allowed.
+  ///
+  /// # Errors
+  /// Returns `InterviewStageError::InvalidTransition` if the transition is not allowed.
+  pub fn transition_to(self, next: Self) -> Result<Self, InterviewStageError> {
+    if self.can_transition_to(next) {
+      Ok(next)
+    } else {
+      Err(InterviewStageError::InvalidTransition {
+        from: self.as_str().to_string(),
+        to: next.as_str().to_string(),
+      })
+    }
+  }
+
+  /// Check if this stage is terminal (Complete).
+  #[must_use]
+  pub const fn is_terminal(&self) -> bool {
+    matches!(self, Self::Complete)
+  }
+
+  /// Check if this stage is active (not Complete or Paused).
+  #[must_use]
+  pub const fn is_active(&self) -> bool {
+    matches!(self, Self::Discovery | Self::Refinement | Self::Validation)
+  }
+
+  /// Check if this stage is paused.
+  #[must_use]
+  pub const fn is_paused(&self) -> bool {
+    matches!(self, Self::Paused)
+  }
+}
+
+/// Errors for interview stage transitions.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InterviewStageError {
+  #[error("invalid stage transition from '{from}' to '{to}'")]
+  InvalidTransition { from: String, to: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
