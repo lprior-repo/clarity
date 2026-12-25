@@ -623,7 +623,7 @@ impl GreatReindexingEngine {
 
   /// Parse "As a X, I want Y, so that Z" format.
   fn parse_as_a_format(text: &str) -> Option<(String, String, String)> {
-    let lower = text.to_lowercase();
+    let lower = text.to_ascii_lowercase();
 
     // Find "as a" or "as an"
     let as_pos = if lower.contains("as a ") {
@@ -665,7 +665,7 @@ impl GreatReindexingEngine {
 
   /// Parse "I want X so that Y" format.
   fn parse_i_want_format(text: &str) -> Option<(String, String)> {
-    let lower = text.to_lowercase();
+    let lower = text.to_ascii_lowercase();
     let want_pos = lower.find("i want")?;
     let so_that_pos = lower.find("so that")?;
 
@@ -1210,5 +1210,15 @@ mod tests {
     assert_eq!(*counts.get(&NodeType::User).unwrap_or(&0), 2);
     assert_eq!(*counts.get(&NodeType::Action).unwrap_or(&0), 1);
     assert_eq!(*counts.get(&NodeType::Motivation).unwrap_or(&0), 0);
+  }
+
+  #[test]
+  fn test_as_a_format_after_length_changing_lowercase_prefix() {
+    let text = "İ As a developer, I want to debug code, so that I can fix bugs faster";
+    let result = GreatReindexingEngine::parse_as_a_format(text);
+    let (user, action, motivation) = result.expect("Should parse valid format");
+    assert_eq!(user, "developer");
+    assert_eq!(action, "to debug code");
+    assert_eq!(motivation, "I can fix bugs faster");
   }
 }
