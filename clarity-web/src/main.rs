@@ -34,6 +34,7 @@ use uuid::Uuid;
   about = "Clarity - Rust planning and interrogation CLI"
 )]
 struct Cli {
+  /// Print one JSON envelope instead of text: results on stdout, errors on stderr.
   #[arg(long, global = true)]
   json: bool,
 
@@ -43,22 +44,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+  /// Run, inspect, revise or export a planning interview.
   Interview {
     #[command(subcommand)]
     command: InterviewCommand,
   },
+  /// Check a session against the planning gates.
   Gates {
     #[command(subcommand)]
     command: GatesCommand,
   },
+  /// Compile a session's answers into a CUE-validated specification.
   Spec {
     #[command(subcommand)]
     command: SpecCommand,
   },
+  /// Generate implementation tasks or file them in Beads.
   Beads {
     #[command(subcommand)]
     command: BeadsCommand,
   },
+  /// Find saved sessions.
   Sessions {
     #[command(subcommand)]
     command: SessionsCommand,
@@ -67,6 +73,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum InterviewCommand {
+  /// Start a session and show the first question.
   Start {
     #[arg(long)]
     profile: RustProfile,
@@ -85,6 +92,7 @@ enum InterviewCommand {
     #[arg(long)]
     expected_seq: u64,
   },
+  /// Show the current question and how to answer it.
   Resume {
     session_id: String,
     #[arg(
@@ -93,24 +101,25 @@ enum InterviewCommand {
     )]
     rebuild_projection: bool,
   },
-  Status {
-    session_id: String,
-  },
+  /// Show progress, gate results and unconfirmed operations.
+  Status { session_id: String },
+  /// Export the session's event log as JSONL without answer text.
   Export {
     session_id: String,
+    /// Include private answer text. Requires --export-consent.
     #[arg(long)]
     raw: bool,
     /// Explicit consent for a raw export; required together with --raw (§8A.2).
     #[arg(long)]
     export_consent: bool,
   },
-  Abort {
-    session_id: String,
-  },
+  /// End a session permanently. Its history is kept.
+  Abort { session_id: String },
 }
 
 #[derive(Subcommand)]
 enum GatesCommand {
+  /// Evaluate the gates. Without --draft this fails until release review exists.
   Run {
     session_id: String,
     /// Check interview coverage, scenario gaps and requirement patterns. Never certifies release readiness.
@@ -121,14 +130,14 @@ enum GatesCommand {
 
 #[derive(Subcommand)]
 enum SpecCommand {
+  /// Compile and validate a private draft from a completed interview.
   Compile { session_id: String },
 }
 
 #[derive(Subcommand)]
 enum BeadsCommand {
-  Generate {
-    session_id: String,
-  },
+  /// Print one validated implementation task without creating an issue.
+  Generate { session_id: String },
   /// Emit validated beads to bd. Requires explicit privacy consent (§1846),
   /// distinct from raw export consent.
   Emit {
@@ -140,6 +149,7 @@ enum BeadsCommand {
 
 #[derive(Clone, Subcommand)]
 enum SessionsCommand {
+  /// List sessions, most recently updated first.
   List {
     #[arg(long, default_value_t = 100)]
     limit: usize,
@@ -176,7 +186,10 @@ struct CliFailure {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-  let cli = Cli::parse();
+  let cli = match Cli::try_parse() {
+    Ok(cli) => cli,
+    Err(error) => return print_parse_error(&error),
+  };
   let json_mode = cli.json;
   let command = command_label(&cli.command);
   let session_id = session_id_of(&cli.command);
@@ -218,6 +231,27 @@ async fn main() -> ExitCode {
     Ok(Err(failure)) => print_failure(&failure, json_mode),
     Err(error) => print_failure(&join_failure(error, command, session_id), json_mode),
   }
+}
+
+/// §6A.1/§6A.2 row 2: argument errors honor `--json` like every other failure.
+/// Help and version requests are not failures and keep their plain output.
+fn print_parse_error(error: &clap::Error) -> ExitCode {
+  let json_mode = std::env::args_os()
+    .skip(1)
+    .take_while(|arg| arg != "--")
+    .any(|arg| arg == "--json");
+  if !error.use_stderr() || !json_mode {
+    let code = u8::try_from(error.exit_code()).unwrap_or(2);
+    return match error.print() {
+      Ok(()) => ExitCode::from(code),
+      Err(_) => ExitCode::FAILURE,
+    };
+  }
+  let text = error.to_string();
+  let message = text.strip_prefix("error: ").unwrap_or(&text).trim_end();
+  let mut failure = usage_failure("clarity", "UsageError", message);
+  failure.remediation = Some("Run clarity --help to see valid commands and options.".into());
+  print_failure(&failure, true)
 }
 
 fn run_cli(cli: Cli, interrupt: &CancellationToken) -> Result<CliOutput, CliFailure> {

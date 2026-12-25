@@ -247,13 +247,15 @@ fn validate_interview_suffix(
           cmd,
           "interview status" | "interview export" | "interview abort" | "interview resume" | REVISE
         ) {
-          return Err(failure(
-            cmd,
-            id,
-            3,
-            "CommandNotAllowedInState",
-            "Session was aborted",
-          ));
+          return Err(
+            InterviewPrompt::from_events(events).with_checkpoint(failure(
+              cmd,
+              id,
+              3,
+              "CommandNotAllowedInState",
+              "Session was aborted",
+            )),
+          );
         }
       }
       artifact if is_loadable_artifact(artifact) => {}
@@ -995,7 +997,8 @@ pub fn list(limit: usize, after: Option<&str>) -> Output {
         "Choose a limit from 1 to 1000 and a cursor returned by sessions list.",
       );
       err.session_id = None;
-      err.remediation = None;
+      err.remediation =
+        Some("Run clarity sessions list without --after to start from the newest session.".into());
       err
     } else {
       storage_failure(CMD, None, e.to_string())
@@ -1274,13 +1277,17 @@ fn require_complete_answers(
 ) -> Result<(), CliFailure> {
   let answered = normal_answers(events).count();
   if answered < QUESTIONS.len() {
-    return Err(failure(
+    let mut error = InterviewPrompt::from_events(events).with_checkpoint(failure(
       cmd,
       id,
       4,
       "GateScoreBelowThreshold",
       "Missing answers. Use interview resume to see the next question.",
     ));
+    error.remediation = Some(format!(
+      "Run clarity interview resume {id} to answer the next question."
+    ));
+    return Err(error);
   }
   let stripped = repair::effective_interview(events);
   let scores = Assessment::from_events(&stripped);
@@ -1299,13 +1306,17 @@ fn require_complete_answers(
         )
     })
   {
-    return Err(failure(
+    let mut error = InterviewPrompt::from_events(events).with_checkpoint(failure(
       cmd,
       id,
       4,
       "GateScoreBelowThreshold",
       "Draft checks failed. Inspect interview status for evidence.",
     ));
+    error.remediation = Some(format!(
+      "Run clarity interview status {id} --json to inspect the failed gates."
+    ));
+    return Err(error);
   }
   Ok(())
 }
@@ -1375,8 +1386,8 @@ fn supported_gates(index: usize) -> Vec<String> {
 
 fn draft_gates<'a>(
   events: &'a [EventEnvelope],
-  scores: &'a Assessment,
-  pme_evidence: &'a PmeEvidence,
+  scores: &Assessment,
+  pme_evidence: &PmeEvidence,
 ) -> Vec<DraftGate<'a>> {
   let answers: Vec<_> = events
     .iter()
@@ -1427,25 +1438,16 @@ fn draft_gates<'a>(
       passed: ears,
       evidence_event_ids: evidence(14, 3),
     },
-    // §12 pme gate: fails closed on missing/invalid PME evidence. When valid,
-    // cite the answers backing the VORP/antithesis/straw-man evidence; when
-    // invalid, the section names are the reviewer-question evidence before
-    // SpecComplete.
+    // §12 pme gate: fails closed on missing/invalid PME evidence. Pass or fail,
+    // cite the answers behind the antithesis/VORP/straw-man evidence. The names
+    // of invalid sections are reported in `pme_evidence.invalid_sections`.
     DraftGate {
       gate_id: "pme",
       passed: pme_evidence.is_valid(),
-      evidence_event_ids: if pme_evidence.invalid_sections().is_empty() {
-        let mut cited = evidence(2, 1);
-        cited.extend(evidence(6, 1));
-        cited.extend(evidence(4, 1));
-        cited
-      } else {
-        pme_evidence
-          .invalid_sections()
-          .into_iter()
-          .map(|s| s as &'a str)
-          .collect()
-      },
+      evidence_event_ids: [2, 6, 4]
+        .into_iter()
+        .flat_map(|index| evidence(index, 1))
+        .collect(),
     },
   ];
   if scores.risks.is_some() {
