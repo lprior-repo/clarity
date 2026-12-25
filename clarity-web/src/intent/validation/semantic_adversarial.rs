@@ -6,6 +6,7 @@
 #![warn(clippy::unwrap_used)]
 #![warn(clippy::expect_used)]
 #![warn(clippy::panic)]
+#![allow(clippy::manual_let_else, clippy::match_wild_err_arm)]
 
 use crate::intent::types::{Behavior, Feature, Spec};
 use crate::intent::validation::semantic::{SemanticError, SemanticValidator};

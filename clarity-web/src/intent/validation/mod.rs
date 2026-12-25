@@ -11,6 +11,8 @@ pub mod interpolation;
 pub mod rule;
 pub mod semantic;
 #[cfg(test)]
+mod semantic_adversarial;
+#[cfg(test)]
 pub mod semantic_bdd_tests;
 pub mod spec_validator;
 
