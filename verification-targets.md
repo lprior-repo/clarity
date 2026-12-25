@@ -146,7 +146,6 @@ snapshot-consistency temporal property. Owned by `tla-plus` once contracts land.
 | `lattice/effects.rs` | ~450 | **V** | P | Effect tracking. **Clippy hotspot** (1 `uninlined_format_args`). |
 | `lattice/gap_detection.rs` | ~360 | **V** + **P** | — | Gap detector. **Clippy hotspot**. |
 | `lattice/conflict_detection.rs` | ~460 | **V** + **P** | — | Conflict detector. |
-| `lattice/quality_dimensions.rs` | ~450 | **V** | P | Dimensions algebra. |
 
 ### 5.5 `clarity-web/src/kirk/`
 
