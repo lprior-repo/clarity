@@ -895,20 +895,35 @@ fn check_earlier_emission(
   let Some((event, local_id)) = earlier else {
     return Ok(());
   };
-  let mut error = failure(
-    EMIT,
-    id,
-    10,
-    "LocalBeadMappingConflict",
-    &format!(
-      "This session was already sent to Beads as {local_id}. The current task is {}, so sending it would create a second issue.",
-      bundle.local_bead_id
-    ),
-  );
+  let confirmed = events.iter().any(|candidate| {
+    matches!(
+      candidate.event_type.as_str(),
+      "BdBeadCreated" | "BdBeadSkippedExisting"
+    ) && candidate.payload["local_bead_id"].as_str() == Some(local_id)
+  });
+  let (message, remediation) = if confirmed {
+    (
+      format!(
+        "This session already has a Beads issue, filed as {local_id}. The current task is {}, so sending it would create a second issue.",
+        bundle.local_bead_id
+      ),
+      "Keep using the existing issue. To replace it, run clarity interview revise, then gates run --draft and spec compile on the new session, and emit that. It files a separate issue, so close the old one."
+        .to_string(),
+    )
+  } else {
+    (
+      format!(
+        "An earlier version of Clarity asked Beads to create {local_id}, and the result was never confirmed. The current task is {}, so sending it could create a second issue.",
+        bundle.local_bead_id
+      ),
+      format!(
+        "Search Beads for {local_id}. If the issue exists, use it. If it does not, retry with the Clarity version that made the request, or run clarity interview revise to start a new session."
+      ),
+    )
+  };
+  let mut error = failure(EMIT, id, 10, "LocalBeadMappingConflict", &message);
   error.evidence_event_ids.push(event.event_id.clone());
-  error.remediation = Some(
-    "Keep using the existing issue. To file the new version, revise the session and emit the revision.".into(),
-  );
+  error.remediation = Some(remediation);
   Err(error)
 }
 
@@ -1418,6 +1433,10 @@ mod tests {
       assert_eq!(error.error_code, "LocalBeadMappingConflict");
       assert_eq!(error.exit_code, 10);
       assert_eq!(error.evidence_event_ids, vec![event.event_id.clone()]);
+      assert_eq!(
+        error.message.contains("never confirmed"),
+        event_type == "BdCreateRequested"
+      );
       event.payload["local_bead_id"] = json!(bundle.local_bead_id);
       assert!(check_earlier_emission("session-a", &bundle, &[event]).is_ok());
     }

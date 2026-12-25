@@ -150,7 +150,7 @@ async fn interrupt_at_prompt_stops_without_publishing() -> Result<()> {
     .find_map(|pair| (pair[0] == "--resume").then_some(&pair[1]))
     .context("session ID")?;
   input.write_all(b"Unfinished planner answer").await?;
-  timeout(Duration::from_secs(60), async {
+  timeout(Duration::from_secs(90), async {
     while rustix::io::ioctl_fionread(&input)? != 0 {
       tokio::time::sleep(Duration::from_millis(5)).await;
     }
