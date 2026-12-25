@@ -770,7 +770,7 @@ impl NfrWizard {
           let total = NfrCategory::all().len();
           let base = 20; // Persona selection is 20%
           let trade_off_progress = (with_rationale * 60) / total; // Trade-offs are 60%
-          (base + trade_off_progress) as u8
+          u8::try_from(base + trade_off_progress).map_or(80, |p| p)
         } else {
           10
         }
@@ -875,6 +875,24 @@ pub fn create_default_gates(persona: PersonaType) -> Vec<QualityGate> {
   clippy::needless_pass_by_value
 )]
 mod tests {
+  #[test]
+  fn test_progress_ordinary_values_unchanged() {
+    let total = NfrCategory::all().len();
+    for done in 0..=total {
+      let mut profile = NfrProfile::new(PersonaType::Startup);
+      for (i, cat) in NfrCategory::all().iter().enumerate() {
+        if let Some(choice) = profile.trade_offs.get_mut(cat) {
+          choice.rationale = (i < done).then(|| "why".to_string());
+        }
+      }
+      let wizard = NfrWizard {
+        profile: Some(profile),
+        state: WizardState::SetTradeOffs,
+      };
+      assert_eq!(usize::from(wizard.progress()), 20 + done * 60 / total);
+    }
+  }
+
   use super::*;
 
   #[test]

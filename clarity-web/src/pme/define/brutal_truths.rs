@@ -121,6 +121,26 @@ pub use crate::domain::assessment::VorpScore;
 // VORP Calculator
 // ============================================================================
 
+/// Risk (0-100) implied by the brutal truth scores.
+fn risk_from_truth_scores(scores: &[(BrutalTruth, f64)]) -> u8 {
+  // Float-to-int `as` saturates; the clamp keeps the result in 0..=100.
+  (100.0 - mean_truth_score(scores) * 100.0).clamp(0.0, 100.0) as u8
+}
+
+/// Mean truth score; an empty list is neutral (0.5), matching the default score.
+fn mean_truth_score(scores: &[(BrutalTruth, f64)]) -> f64 {
+  if scores.is_empty() {
+    0.5
+  } else {
+    scores.iter().map(|(_, s)| s).sum::<f64>() / count_as_f64(scores.len())
+  }
+}
+
+/// A collection length as an `f64` divisor, saturating at `u32::MAX`.
+fn count_as_f64(count: usize) -> f64 {
+  u32::try_from(count).map_or(f64::from(u32::MAX), f64::from)
+}
+
 /// Calculator for VORP scores.
 pub struct VorpCalculator {
   /// Value assessment (0.0-1.0)
@@ -357,14 +377,7 @@ impl PrioritizedItem {
     let vorp_adj = (self.vorp_score.score - 0.5) * 40.0;
 
     // Brutal truths adjustment (average of truth scores)
-    // Empty list is neutral (0.5), matching the default score; otherwise a true mean.
-    let truth_count = self.brutal_truth_scores.len();
-    let truth_avg = if truth_count == 0 {
-      0.5
-    } else {
-      let count = u32::try_from(truth_count).map_or(f64::from(u32::MAX), f64::from);
-      self.brutal_truth_scores.iter().map(|(_, s)| s).sum::<f64>() / count
-    };
+    let truth_avg = mean_truth_score(&self.brutal_truth_scores);
     let truth_adj = (truth_avg - 0.5) * 20.0;
 
     // Risk penalty
@@ -568,9 +581,8 @@ impl BrutalTruthsPrioritizer {
         item = item.with_priority(base_priority);
 
         // Set risk based on brutal truth scores
-        let risk =
-          (100.0 - item.brutal_truth_scores.iter().map(|(_, s)| s).sum::<f64>() * 25.0) as u8;
-        item = item.with_risk(risk.min(100));
+        let risk = risk_from_truth_scores(&item.brutal_truth_scores);
+        item = item.with_risk(risk);
 
         item
       })
@@ -582,12 +594,12 @@ impl BrutalTruthsPrioritizer {
   /// Calculate statistics from prioritized items.
   fn calculate_stats(items: &[PrioritizedItem]) -> BrutalTruthsStats {
     let total = items.len();
-    let avg_priority = items.iter().map(|i| f64::from(i.priority)).sum::<f64>()
-      / f64::from(u8::try_from(total).map_or(1, |v| v));
-    let avg_vorp = items.iter().map(|i| i.vorp_score.score).sum::<f64>()
-      / f64::from(u8::try_from(total).map_or(1, |v| v));
-    let avg_risk = items.iter().map(|i| f64::from(i.risk)).sum::<f64>()
-      / f64::from(u8::try_from(total).map_or(1, |v| v));
+    let avg_priority =
+      items.iter().map(|i| f64::from(i.priority)).sum::<f64>() / count_as_f64(total.max(1));
+    let avg_vorp =
+      items.iter().map(|i| i.vorp_score.score).sum::<f64>() / count_as_f64(total.max(1));
+    let avg_risk =
+      items.iter().map(|i| f64::from(i.risk)).sum::<f64>() / count_as_f64(total.max(1));
 
     BrutalTruthsStats {
       total_items: total,
@@ -608,7 +620,7 @@ impl BrutalTruthsPrioritizer {
           .iter()
           .map(|item| item.get_truth_score(truth))
           .sum::<f64>()
-          / f64::from(u8::try_from(items.len()).map_or(1, |v| v));
+          / count_as_f64(items.len().max(1));
         (truth, avg)
       })
       .collect()
@@ -705,6 +717,47 @@ fn contains_any(text: &str, keywords: &[&str]) -> bool {
   clippy::needless_pass_by_value
 )]
 mod tests {
+  #[test]
+  fn test_risk_uses_real_mean_for_any_score_count() {
+    let scores = |n: usize, s: f64| vec![(BrutalTruth::ScaleIsHard, s); n];
+    assert_eq!(risk_from_truth_scores(&scores(8, 0.5)), 50);
+    assert_eq!(risk_from_truth_scores(&scores(2, 0.8)), 20);
+    assert_eq!(risk_from_truth_scores(&scores(0, 0.0)), 50);
+  }
+
+  #[test]
+  fn test_risk_four_scores_matches_previous_formula() {
+    let values = [0.0, 0.3, 0.5, 0.6, 0.7, 0.8, 1.0];
+    for a in values {
+      for b in values {
+        for c in values {
+          for d in values {
+            let scores: Vec<_> = BrutalTruth::all()
+              .iter()
+              .copied()
+              .zip([a, b, c, d])
+              .collect();
+            let previous = ((100.0 - (a + b + c + d) * 25.0) as u8).min(100);
+            assert_eq!(risk_from_truth_scores(&scores), previous);
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn test_averages_are_correct_beyond_255_items() {
+    let items: Vec<_> = (0..300)
+      .map(|i| PrioritizedItem::new(format!("i{i}"), "t".to_string()).with_priority(40))
+      .collect();
+    let stats = BrutalTruthsPrioritizer::calculate_stats(&items);
+    assert!((stats.avg_priority - 40.0).abs() < 1e-9);
+    assert!((stats.avg_risk - 50.0).abs() < 1e-9);
+    for (_, avg) in BrutalTruthsPrioritizer::calculate_truth_averages(&items) {
+      assert!((avg - 0.5).abs() < 1e-9);
+    }
+  }
+
   use super::*;
 
   #[test]

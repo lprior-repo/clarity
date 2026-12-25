@@ -41,7 +41,6 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -93,20 +92,7 @@ impl TraceId {
   /// Generate a new random trace ID
   #[must_use]
   pub fn generate() -> Self {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let timestamp = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .map_or(0u64, |d| d.as_nanos() as u64);
-
-    // Combine timestamp with some randomness for uniqueness
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&timestamp.to_le_bytes());
-    // Use a counter for the second half
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
-    bytes[8..].copy_from_slice(&counter.to_le_bytes());
-
-    Self(bytes)
+    Self(uuid::Uuid::new_v4().into_bytes())
   }
 
   /// Create from bytes
@@ -164,26 +150,20 @@ impl Default for TraceId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpanId([u8; 8]);
 
-/// Fraction in [0, 1) from the last two decimal digits of epoch nanoseconds.
-fn sample_fraction(nanos: u128) -> f64 {
-  u32::try_from(nanos % 100).map_or(0.0, f64::from) / 100.0
+/// Whether a uniformly random draw falls within the sampling rate.
+fn sample_decision(random: u32, rate: f64) -> bool {
+  // `random / 2^32` lies in [0, 1); every comparison with NaN is false.
+  f64::from(random) / (f64::from(u32::MAX) + 1.0) < rate
 }
 
 impl SpanId {
   /// Generate a new random span ID
   #[must_use]
   pub fn generate() -> Self {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let timestamp = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .map_or(0u64, |d| d.as_nanos() as u64);
-
-    // Mix with counter for uniqueness
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let mixed = timestamp.wrapping_add(counter);
-
-    Self(mixed.to_le_bytes())
+    // XOR of the halves hides the fixed UUID version and variant bits behind
+    // random ones. W3C trace context forbids the all-zero ID.
+    let (high, low) = uuid::Uuid::new_v4().as_u64_pair();
+    Self((high ^ low).max(1).to_le_bytes())
   }
 
   /// Create from bytes
@@ -841,12 +821,9 @@ impl Tracer {
   /// Check if should sample based on sampling rate
   #[must_use]
   pub fn should_sample(&self) -> bool {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .map_or(0u128, |d| d.as_nanos());
-    let sampled = sample_fraction(nanos);
-    sampled < self.config.sampling_rate
+    // The leading 32 bits of a v4 UUID are all random.
+    let (random, ..) = uuid::Uuid::new_v4().as_fields();
+    sample_decision(random, self.config.sampling_rate)
   }
 
   /// Get configuration
@@ -937,6 +914,35 @@ impl TraceSummary {
   clippy::needless_pass_by_value
 )]
 mod tests {
+  #[test]
+  fn test_sample_decision_bounds() {
+    for draw in [0, 1, 99, u32::MAX / 2, u32::MAX - 1, u32::MAX] {
+      assert!(!sample_decision(draw, 0.0), "rate 0 sampled {draw}");
+      assert!(sample_decision(draw, 1.0), "rate 1 skipped {draw}");
+      assert!(!sample_decision(draw, f64::NAN), "NaN sampled {draw}");
+    }
+    assert!(sample_decision(u32::MAX / 4, 0.5));
+    assert!(!sample_decision(u32::MAX / 4 * 3, 0.5));
+  }
+
+  #[test]
+  fn test_span_ids_do_not_share_clock_derived_bytes() {
+    let ids: Vec<SpanId> = (0..1000).map(|_| SpanId::generate()).collect();
+    let high: std::collections::HashSet<u8> = ids.iter().map(|id| id.as_bytes()[7]).collect();
+    assert!(high.len() > 200, "top byte took {} values", high.len());
+    let unique: std::collections::HashSet<SpanId> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len());
+  }
+
+  #[test]
+  fn test_trace_ids_do_not_depend_on_process_counter() {
+    let ids: Vec<TraceId> = (0..1000).map(|_| TraceId::generate()).collect();
+    let tail: std::collections::HashSet<u8> = ids.iter().map(|id| id.as_bytes()[15]).collect();
+    assert!(tail.len() > 200, "last byte took {} values", tail.len());
+    let unique: std::collections::HashSet<TraceId> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len());
+  }
+
   use super::*;
 
   #[test]
@@ -1230,12 +1236,5 @@ mod tests {
 
     assert_eq!(span.trace_id, parent_ctx.trace_id);
     assert_eq!(span.parent_span_id, Some(parent_ctx.span_id));
-  }
-
-  #[test]
-  fn test_sample_fraction_exact_for_current_epoch_nanos() {
-    assert!((sample_fraction(1_700_000_000_000_000_050) - 0.5).abs() < f64::EPSILON);
-    assert!((sample_fraction(1_700_000_000_000_000_000) - 0.0).abs() < f64::EPSILON);
-    assert!((sample_fraction(1_700_000_000_000_000_099) - 0.99).abs() < f64::EPSILON);
   }
 }
