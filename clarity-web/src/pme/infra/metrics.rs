@@ -311,7 +311,7 @@ impl Clone for Counter {
 /// Internal gauge state
 #[derive(Debug)]
 struct GaugeState {
-  /// Store as integer scaled by 10^6 for precision
+  /// IEEE-754 bit pattern of the current `f64` value
   value: AtomicU64,
 }
 
@@ -332,13 +332,23 @@ impl GaugeState {
   }
 
   fn add(&self, val: f64) {
-    let current = self.get();
-    self.set(current + val);
+    self.update(|current| current + val);
   }
 
   fn sub(&self, val: f64) {
-    let current = self.get();
-    self.set(current - val);
+    self.update(|current| current - val);
+  }
+
+  /// Atomically replace the value, retrying if another thread wrote first.
+  fn update(&self, next: impl Fn(f64) -> f64) {
+    // The closure always returns `Some`, so both arms carry only the old bits.
+    match self
+      .value
+      .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |bits| {
+        Some(next(f64::from_bits(bits)).to_bits())
+      }) {
+      Ok(_) | Err(_) => {}
+    }
   }
 }
 
@@ -1013,6 +1023,22 @@ impl RumCollector {
   clippy::needless_pass_by_value
 )]
 mod tests {
+  #[test]
+  fn test_gauge_concurrent_add_sub_loses_no_updates() {
+    let gauge = Gauge::new("concurrent");
+    std::thread::scope(|scope| {
+      for _ in 0..8 {
+        scope.spawn(|| {
+          for _ in 0..20_000 {
+            gauge.add(3.0);
+            gauge.sub(1.0);
+          }
+        });
+      }
+    });
+    assert_eq!(gauge.get(), 320_000.0);
+  }
+
   use super::*;
 
   #[test]

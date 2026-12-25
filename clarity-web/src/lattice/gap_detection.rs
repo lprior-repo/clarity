@@ -339,17 +339,16 @@ impl GapAnalysis {
 }
 
 /// Calculate overall coverage from category scores
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn calculate_overall_coverage(category_coverage: &[(GapCategory, u8)]) -> u8 {
-  if category_coverage.is_empty() {
-    return 0;
-  }
-
-  let total: u32 = category_coverage
+  let total: u64 = category_coverage
     .iter()
-    .map(|(_, score)| u32::from(*score))
+    .map(|(_, score)| u64::from(*score))
     .sum();
-  (total / category_coverage.len() as u32) as u8
+  u64::try_from(category_coverage.len())
+    .ok()
+    .and_then(|count| total.checked_div(count))
+    .and_then(|mean| u8::try_from(mean).ok())
+    .map_or(0, |mean| mean)
 }
 
 /// Generate gap analysis summary
@@ -545,6 +544,16 @@ pub fn generate_requirements_template(analysis: &GapAnalysis) -> String {
   clippy::needless_pass_by_value
 )]
 mod tests {
+  #[test]
+  fn test_overall_coverage_ordinary_scores_unchanged() {
+    let cats = GapCategory::all();
+    let scores: Vec<_> = cats.iter().map(|c| (*c, 100)).collect();
+    assert_eq!(calculate_overall_coverage(&scores), 100);
+    let mixed: Vec<_> = cats.iter().copied().zip([1, 2]).collect();
+    assert_eq!(calculate_overall_coverage(&mixed), 1);
+    assert_eq!(calculate_overall_coverage(&[]), 0);
+  }
+
   use super::*;
 
   #[test]

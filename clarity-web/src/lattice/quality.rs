@@ -241,8 +241,14 @@ pub fn calculate_quality(
   let dimensions = vec![completeness, consistency, testability, clarity, security];
 
   // Overall = average of 5 dimensions
-  let overall =
-    dimensions.iter().map(|d| u32::from(d.score)).sum::<u32>() / dimensions.len() as u32;
+  let count = u32::try_from(dimensions.len())
+    .map_err(|_| QualityError::InvalidScore("too many dimensions".to_string()))?;
+  let overall = dimensions
+    .iter()
+    .map(|d| u32::from(d.score))
+    .sum::<u32>()
+    .checked_div(count)
+    .ok_or_else(|| QualityError::InvalidScore("no dimensions".to_string()))?;
 
   let overall = u8::try_from(overall)
     .map_err(|_| QualityError::InvalidScore("overall calculation overflow".to_string()))?;
@@ -307,6 +313,16 @@ fn calculate_completeness(answers: &[Answer], issues: &mut Vec<QualityIssue>) ->
   })
 }
 
+/// 100 minus the contradiction percentage, floored at 0.
+fn consistency_score(contradictions: usize, total_pairs: usize) -> u8 {
+  let contradiction_ratio = contradictions
+    .saturating_mul(100)
+    .checked_div(total_pairs)
+    .map_or(0, |v| v);
+  let contradiction_ratio = u32::try_from(contradiction_ratio).map_or(u32::MAX, |v| v);
+  u8::try_from(100_u32.saturating_sub(contradiction_ratio)).map_or(0, |v| v)
+}
+
 /// Calculate consistency: detect contradictions
 fn calculate_consistency(answers: &[Answer], issues: &mut Vec<QualityIssue>) -> DimensionScore {
   let total_pairs = answers.len().saturating_sub(1);
@@ -323,11 +339,7 @@ fn calculate_consistency(answers: &[Answer], issues: &mut Vec<QualityIssue>) -> 
 
   // Score based on contradiction ratio
   let score = if total_pairs > 0 {
-    let contradiction_ratio = contradictions
-      .saturating_mul(100)
-      .checked_div(total_pairs)
-      .map_or(0, |v| v);
-    u8::try_from(100_u32.saturating_sub(contradiction_ratio as u32)).map_or(0, |v| v)
+    consistency_score(contradictions, total_pairs)
   } else {
     100
   };
@@ -400,6 +412,28 @@ fn calculate_testability(
   })
 }
 
+/// Clarity score from sentence complexity and jargon counts.
+fn clarity_score(complex_sentences: usize, total_sentences: usize, jargon_count: usize) -> u8 {
+  // Score = 100 - (complex_sentence_ratio + jargon_penalty)
+  let complex_ratio = if total_sentences > 0 {
+    complex_sentences
+      .saturating_mul(100)
+      .checked_div(total_sentences)
+      .map_or(0, |v| v)
+  } else {
+    0
+  };
+
+  let jargon_penalty = jargon_count.saturating_mul(5).min(50);
+
+  u8::try_from(
+    100_u32
+      .saturating_sub(u32::try_from(complex_ratio).map_or(u32::MAX, |v| v))
+      .saturating_sub(u32::try_from(jargon_penalty).map_or(u32::MAX, |v| v)),
+  )
+  .map_or(0, |v| v)
+}
+
 /// Calculate clarity: sentence complexity and jargon density
 fn calculate_clarity(answers: &[Answer], issues: &mut Vec<QualityIssue>) -> DimensionScore {
   let jargon_terms = [
@@ -440,24 +474,7 @@ fn calculate_clarity(answers: &[Answer], issues: &mut Vec<QualityIssue>) -> Dime
     },
   );
 
-  // Score = 100 - (complex_sentence_ratio + jargon_penalty)
-  let complex_ratio = if total_sentences > 0 {
-    complex_sentences
-      .saturating_mul(100)
-      .checked_div(total_sentences)
-      .map_or(0, |v| v)
-  } else {
-    0
-  };
-
-  let jargon_penalty = (jargon_count * 5).min(50);
-
-  let score = u8::try_from(
-    100_u32
-      .saturating_sub(complex_ratio as u32)
-      .saturating_sub(jargon_penalty as u32),
-  )
-  .map_or(0, |v| v);
+  let score = clarity_score(complex_sentences, total_sentences, jargon_count);
 
   if complex_sentences > 0 {
     issues.push(QualityIssue::new(
@@ -577,6 +594,25 @@ fn calculate_security(answers: &[Answer], issues: &mut Vec<QualityIssue>) -> Dim
   clippy::suspicious_else_formatting
 )]
 mod tests {
+  #[test]
+  fn test_consistency_score_does_not_wrap_large_ratios() {
+    assert_eq!(consistency_score(0, 4), 100);
+    assert_eq!(consistency_score(1, 3), 67);
+    assert_eq!(consistency_score(5, 4), 0);
+    // A ratio of 100 * 2^32 truncates to 0 in a u32.
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(consistency_score(1 << 32, 1), 0);
+  }
+
+  #[test]
+  fn test_clarity_score_does_not_wrap_large_ratios() {
+    assert_eq!(clarity_score(0, 0, 0), 100);
+    assert_eq!(clarity_score(1, 3, 2), 57);
+    assert_eq!(clarity_score(0, 1, 100), 50);
+    assert_eq!(clarity_score(0, 1, usize::MAX), 50);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(clarity_score(1 << 32, 1, 0), 0);
+  }
 
   use super::*;
 
