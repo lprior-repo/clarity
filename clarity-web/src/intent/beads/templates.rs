@@ -805,7 +805,7 @@ fn write_metadata_sections(output: &mut String, beads: &[BeadTemplate]) {
     beads.iter().map(|b| b.profile_type.as_str()).collect();
   for profile in profiles {
     let count = beads.iter().filter(|b| b.profile_type == profile).count();
-    let _ = writeln!(output, "    {profile}: {count}");
+    let _ = writeln!(output, "    \"{}\": {count}", escape_cue_string(profile));
   }
   let _ = writeln!(output, "}}\n");
 
@@ -816,7 +816,7 @@ fn write_metadata_sections(output: &mut String, beads: &[BeadTemplate]) {
     beads.iter().map(|b| b.issue_type.as_str()).collect();
   for issue_type in types {
     let count = beads.iter().filter(|b| b.issue_type == issue_type).count();
-    let _ = writeln!(output, "    {issue_type}: {count}");
+    let _ = writeln!(output, "    \"{}\": {count}", escape_cue_string(issue_type));
   }
   let _ = writeln!(output, "}}\n");
 
@@ -839,7 +839,7 @@ fn write_metadata_sections(output: &mut String, beads: &[BeadTemplate]) {
     }
   }
   for label in all_labels {
-    let _ = writeln!(output, "    \"{label}\": true");
+    let _ = writeln!(output, "    \"{}\": true", escape_cue_string(label));
   }
   let _ = writeln!(output, "}}\n");
 
@@ -884,8 +884,16 @@ fn write_bead_records(output: &mut String, beads: &[BeadTemplate]) -> Result<(),
     );
 
     let _ = writeln!(output, "        // Section 8: Classification");
-    let _ = writeln!(output, "        profile_type: \"{}\"", bead.profile_type);
-    let _ = writeln!(output, "        issue_type: \"{}\"", bead.issue_type);
+    let _ = writeln!(
+      output,
+      "        profile_type: \"{}\"",
+      escape_cue_string(&bead.profile_type)
+    );
+    let _ = writeln!(
+      output,
+      "        issue_type: \"{}\"",
+      escape_cue_string(&bead.issue_type)
+    );
     let _ = writeln!(output, "        priority: {}", bead.priority);
 
     let _ = writeln!(output, "        // Section 9: Labels");
@@ -1582,6 +1590,50 @@ mod tests {
     assert!(cue.contains("\\\"quoted\\\""));
     assert!(cue.contains("\\n"));
     assert!(cue.contains("test\\\\label"));
+  }
+
+  #[test]
+  fn test_beads_to_enhanced_cue_escapes_classification_and_label_index() {
+    let beads = vec![BeadTemplate {
+      title: "Title".to_string(),
+      description: "Desc".to_string(),
+      profile_type: "odd \"profile\"".to_string(),
+      priority: 3,
+      issue_type: "bad\"type".to_string(),
+      labels: vec!["lab\"el".to_string()],
+      ai_hints: String::new(),
+      acceptance_criteria: vec![],
+      dependencies: vec![],
+    }];
+
+    let cue = beads_to_enhanced_cue(&beads).expect("cue");
+    assert!(
+      cue.contains("profile_type: \"odd \\\"profile\\\"\""),
+      "{cue}"
+    );
+    assert!(cue.contains("issue_type: \"bad\\\"type\""), "{cue}");
+    assert!(cue.contains("\"lab\\\"el\": true"), "{cue}");
+    assert!(cue.contains("\"odd \\\"profile\\\"\": 1"), "{cue}");
+    assert!(cue.contains("\"bad\\\"type\": 1"), "{cue}");
+  }
+
+  #[test]
+  fn test_beads_to_enhanced_cue_quotes_hyphenated_section_keys() {
+    let beads = vec![BeadTemplate {
+      title: "Title".to_string(),
+      description: "Desc".to_string(),
+      profile_type: "rust-web-service".to_string(),
+      priority: 3,
+      issue_type: "task".to_string(),
+      labels: vec![],
+      ai_hints: String::new(),
+      acceptance_criteria: vec![],
+      dependencies: vec![],
+    }];
+
+    let cue = beads_to_enhanced_cue(&beads).expect("cue");
+    assert!(cue.contains("\"rust-web-service\": 1"), "{cue}");
+    assert!(!cue.contains("    rust-web-service: 1"), "{cue}");
   }
 
   #[test]
