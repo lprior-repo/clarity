@@ -734,6 +734,29 @@ async fn dogfood_private_planning_across_processes() -> Result<()> {
   verify_pages(&db).await
 }
 
+/// Put a `cue` first on PATH that rejects only the enhanced bead definition and
+/// passes everything else to the real one. Returns the PATH to use.
+async fn reject_bead_schema(dir: &Path) -> Result<String> {
+  use std::os::unix::fs::PermissionsExt;
+  tokio::fs::create_dir(dir).await?;
+  let found = Command::new("sh")
+    .args(["-c", "command -v cue"])
+    .output()
+    .await?;
+  let real = String::from_utf8(found.stdout)?;
+  let shim = dir.join("cue");
+  tokio::fs::write(
+    &shim,
+    format!(
+      "#!/bin/sh\ncase \"$*\" in *'#ClarityEnhancedBead'*) echo 'rejected by test' >&2; exit 1;; esac\nexec '{}' \"$@\"\n",
+      real.trim()
+    ),
+  )
+  .await?;
+  tokio::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).await?;
+  Ok(format!("{}:{}", dir.display(), std::env::var("PATH")?))
+}
+
 #[tokio::test]
 async fn compile_does_not_complete_when_cue_rejects_the_enhanced_bead() -> Result<()> {
   let tmp = tempfile::tempdir()?;
@@ -742,11 +765,16 @@ async fn compile_does_not_complete_when_cue_rejects_the_enhanced_bead() -> Resul
     .ok(&["interview", "start", "--profile", "rust-cli"])
     .await?;
   let sid = field(&start, "/session_id")?;
-  let mut requirements = REQUIREMENTS;
-  requirements[1] = "The CLI shall display the next question.";
-  fill_with_requirements(&db, sid, VALUE, requirements).await?;
+  fill(&db, sid).await?;
   let before = db.ok(&["interview", "status", sid]).await?;
-  let rejected = fail_code(&db, &["spec", "compile", sid], 5, "SchemaValidationFailed").await?;
+  let path = reject_bead_schema(&tmp.path().join("cue shim")).await?;
+  let rejected = db
+    .run_with(&["spec", "compile", sid], "", 5, &[("PATH", &path)])
+    .await?;
+  assert_eq!(
+    field(&rejected, "/error/error_code")?,
+    "SchemaValidationFailed"
+  );
   assert!(field(&rejected, "/error/message")?.contains("enhanced bead failed CUE validation"));
   assert_eq!(rejected["state"], before["state"]);
   assert_eq!(rejected["last_seq"], before["last_seq"]);
@@ -765,6 +793,29 @@ async fn compile_does_not_complete_when_cue_rejects_the_enhanced_bead() -> Resul
     db.ok(&["interview", "status", sid]).await?["state"],
     before["state"]
   );
+  Ok(())
+}
+
+/// A requirement without its condition used to be saved, then failed schema
+/// validation after the last question. It must be refused at the prompt.
+#[tokio::test]
+async fn requirements_without_a_condition_are_refused_at_the_prompt() -> Result<()> {
+  let tmp = tempfile::tempdir()?;
+  let db = Workspace(tmp.path());
+  let start = db
+    .ok(&["interview", "start", "--profile", "rust-cli"])
+    .await?;
+  let sid = field(&start, "/session_id")?;
+  fill(&db, sid).await?;
+  let head = sequence(&db.ok(&["interview", "status", sid]).await?)?;
+  for (question, answer) in [
+    (16, "The CLI shall display the next question."),
+    (17, "The CLI shall not report success."),
+    (17, "If saving fails, the CLI shall report an error."),
+  ] {
+    let rejected = db.revise(sid, (question, head), answer, 2).await?;
+    assert_eq!(field(&rejected, "/error/error_code")?, "InvalidAnswer");
+  }
   Ok(())
 }
 

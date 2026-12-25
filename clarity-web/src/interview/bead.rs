@@ -24,6 +24,8 @@ const PRIMARY_TEST: &str = "test_primary_scenario";
 const EVENT_TEST: &str = "test_event_requirement";
 const UNWANTED_TEST: &str = "test_unwanted_behavior_is_prevented";
 const EDGE_TEST: &str = "test_recorded_edge_case";
+const DISCOVERY_TEST: &str = "test_behavior_is_discoverable";
+const DROP_OFF_TEST: &str = "test_recorded_drop_off_point";
 const INVARIANT_TEST: &str = "test_invariant_holds";
 
 struct Scenario<'a> {
@@ -197,20 +199,28 @@ impl<'a> Requirements<'a> {
   }
 
   fn tests(&self, s: &Scenario<'_>) -> Value {
+    let with_condition = |condition: &str| {
+      format!("The setup and action of {PRIMARY_TEST}, changed so that this is true: {condition}")
+    };
     json!({
       "happy_paths":[
         {"name":PRIMARY_TEST,"given":format!("The situation before the change: {}",s.problem),
-          "when":s.trigger,"then":[s.outcome,s.invariant],"real_input":null,"expected_output":s.outcome},
-        {"name":EVENT_TEST,"given":format!("A fixture where this condition can occur: {}",self.event.condition),
-          "when":self.trigger(),"then":[s.event],"real_input":null,"expected_output":null}],
-      "error_paths":[{"name":UNWANTED_TEST,
-        "given":format!("A fixture where this condition is true: {}",self.unwanted.condition),
+          "when":s.trigger,"then":[s.outcome,format!("Feedback to the user: {}",s.feedback)],
+          "real_input":null,"expected_output":s.outcome},
+        {"name":EVENT_TEST,"given":with_condition(self.event.condition),
+          "when":self.trigger(),"then":[s.event],"real_input":null,"expected_output":null},
+        {"name":DISCOVERY_TEST,"given":"A user who does not know the new behavior exists.",
+          "when":"The user follows the discovery path in `then`.","then":[s.discovery],
+          "real_input":null,"expected_output":null}],
+      "error_paths":[{"name":UNWANTED_TEST,"given":with_condition(self.unwanted.condition),
         "when":self.failure(),"then":[s.unwanted],"real_input":null,"expected_output":null}],
-      "edge_cases":[{"name":EDGE_TEST,"scenario":s.edge,
-        "input":"Not chosen yet. Pick a fixture that reproduces the scenario.",
-        "expected":"The handling described in the scenario. If it names none, ask before implementing."}],
+      "edge_cases":[
+        {"name":EDGE_TEST,"scenario":s.edge,"input":"A fixture that puts the system in this scenario.",
+          "expected":"Exactly the handling stated in the scenario."},
+        {"name":DROP_OFF_TEST,"scenario":s.drop_off,"input":"A fixture large or slow enough to reach this point.",
+          "expected":"The recovery stated in the scenario works."}],
       "contract_tests":[{"name":INVARIANT_TEST,"verifies":s.invariant,
-        "test":"Assert this after every acceptance and edge-case test."}]
+        "test":"Check it for the primary scenario, then for the same action repeated and run twice at once."}]
     })
   }
 }
@@ -231,7 +241,7 @@ fn failure_modes(s: &Scenario<'_>) -> Vec<Value> {
     .map(|risk| {
       json!({"symptom":risk,"likely_cause":"Risk recorded in the interview. Not confirmed in the code yet.",
         "where_to_look":[],
-        "fix_pattern":"Decide during research how the change avoids this, then cover the decision with a test."})
+        "fix_pattern":"Choose a mitigation during research and test it."})
     })
     .collect()
 }
@@ -251,16 +261,11 @@ fn profile_guidance(profile: &str) -> Option<&'static str> {
 }
 
 fn hints(s: &Scenario<'_>) -> Value {
-  let mut actions = vec![
-    s.solution.to_owned(),
-    format!("Make it discoverable: {}", s.discovery),
-    format!("Give the user this feedback: {}", s.feedback),
-    format!("Handle this drop-off point: {}", s.drop_off),
-  ];
+  let mut actions = vec![s.solution.to_owned()];
   actions.extend(profile_guidance(s.profile).map(str::to_owned));
   json!({
     "do":actions,
-    "do_not":[format!("Out of scope: {}",s.out_of_scope),s.unwanted,
+    "do_not":[format!("Do not build anything out of scope: {}",s.out_of_scope),
       "Do not invent files, commands or APIs. Read the repository first."],
     "constitution":["The recorded requirements win over convenience. Report a conflict instead of reinterpreting them."]
   })
@@ -289,7 +294,7 @@ fn phase(tasks: &[(&str, &str)]) -> Value {
 
 fn workflow(s: &Scenario<'_>) -> Value {
   let tests_first = format!(
-    "Write {PRIMARY_TEST}, {EVENT_TEST}, {UNWANTED_TEST}, {EDGE_TEST} and {INVARIANT_TEST}."
+    "Write {PRIMARY_TEST}, {EVENT_TEST}, {DISCOVERY_TEST}, {UNWANTED_TEST}, {EDGE_TEST}, {DROP_OFF_TEST} and {INVARIANT_TEST}."
   );
   let by_hand = format!("Run the primary scenario by hand: {}", s.trigger);
   let full_check = format!("Run {CI}, or the project's own full check.");
@@ -298,7 +303,9 @@ fn workflow(s: &Scenario<'_>) -> Value {
       ("Reproduce the problem described in background.problem.","The current behavior is recorded in progress.md."),
       ("Find the source files, test files and commands this repository uses.","They are listed in progress.md. If there is no Moon workspace, the project's own commands replace moon_commands."),
       ("Answer research_requirements.research_questions from the code.","Each answer cites a file, or is raised with the owner.")]),
-    "phase_1_tests_first":phase(&[(&tests_first,"Each test fails because the behavior is missing, not because of a setup error.")]),
+    "phase_1_tests_first":phase(&[
+      (&tests_first,"Each test fails because the behavior is missing, not because of a setup error."),
+      ("List every separate behavior, option and limit named in this task, including background.value and failure_modes. Add a test for each one the named tests miss.","No behavior named in this task is untested.")]),
     "phase_2_implementation":phase(&[(s.solution,"All tests from phase 1 pass.")]),
     "phase_3_integration":phase(&[(&by_hand,s.outcome)]),
     "phase_4_verification":phase(&[(&full_check,"It exits 0 and git diff shows only changes this task needs.")])
@@ -308,8 +315,10 @@ fn workflow(s: &Scenario<'_>) -> Value {
 fn checklist() -> Value {
   json!({
     "tests":["[ ] All acceptance tests written and passing","[ ] All error path tests written and passing",
-      "[ ] E2E pipeline test passing with real data","[ ] No mocks or fake data in any test"],
-    "code":["[ ] Implementation uses Result<T, Error> throughout","[ ] Zero unwrap() or expect() calls","[ ] No panics or new unsafe code in production paths"],
+      "[ ] E2E pipeline test passing with real data","[ ] No mocks or fake data in any test",
+      "[ ] Seeded temporary fixtures count as real data. Mocked behavior does not."],
+    "code":["[ ] Implementation uses Result<T, Error> throughout","[ ] Zero unwrap() or expect() calls","[ ] No panics or new unsafe code in production paths",
+      "[ ] Code rules checked on the production code this task adds or changes"],
     "ci":["[ ] moon run :ci passes, or the project's own full check if it has no Moon workspace"]
   })
 }
@@ -317,12 +326,15 @@ fn checklist() -> Value {
 fn review(s: &Scenario<'_>) -> Value {
   json!({
     "clarification_status":"HAS_OPEN_QUESTIONS",
-    "open_clarifications":[{"question":"[NEEDS CLARIFICATION: Which source files, permissions and test fixtures apply to this change?]",
-      "context":s.scope,"options":["Confirm the proposed scope","Revise the task boundary"],
+    "open_clarifications":[{"question":"[NEEDS CLARIFICATION: Which source files and test fixtures apply, and does the change need access or permissions?]",
+      "context":s.scope,"options":["The repository answers this","The owner must decide"],
       "default_if_unresolved":"Find files and fixtures in the repository. Hold implementation only if permissions or scope stay unclear."}],
     "assumptions":[{"assumption":"Priority 2 and two hours are placeholders, not estimates from the interview. Authentication requirements await confirmation.",
       "validation_method":"Confirm ownership, access requirements and effort before scheduling.",
-      "risk_if_wrong":"The estimate or access contract may be incorrect."}]
+      "risk_if_wrong":"The estimate or access contract may be incorrect."},
+      {"assumption":"The repository is a Moon workspace with test and ci tasks.",
+      "validation_method":"Look for a .moon directory. If there is none, use the project's own commands wherever this task names Moon.",
+      "risk_if_wrong":"The named commands will not run."}]
   })
 }
 
@@ -348,7 +360,7 @@ fn payload(s: &Scenario<'_>, ids: &[&str]) -> Option<Value> {
       "research_questions":[{"question":"Which existing behavior must remain unchanged?","answered":false},
         {"question":"What concrete inputs exercise each test, and what error or observable state proves the failure handling?","answered":false},
         {"question":format!("Is the handling of this edge case complete? {}",s.edge),"answered":false},
-        {"question":"Which test covers each risk in failure_modes?","answered":false}],
+        {"question":"What should happen in cases the answers do not cover: a missing target, any other state, partial success, repeated and concurrent runs?","answered":false}],
       "research_complete_when":["The problem is reproduced and every research question is answered or raised with the owner."]},
     "inversions":{"integration_failures":[{"failure":req.failure(),"prevention":s.unwanted,"test_for_it":UNWANTED_TEST}]},
     "acceptance_tests":req.tests(s),
