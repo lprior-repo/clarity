@@ -767,7 +767,9 @@ async fn compile_does_not_complete_when_cue_rejects_the_enhanced_bead() -> Resul
   let sid = field(&start, "/session_id")?;
   fill(&db, sid).await?;
   let before = db.ok(&["interview", "status", sid]).await?;
-  let path = reject_bead_schema(&tmp.path().join("cue shim")).await?;
+  // Outside the database root, where the CLI clears execute permissions.
+  let shims = tempfile::tempdir()?;
+  let path = reject_bead_schema(&shims.path().join("cue shim")).await?;
   let rejected = db
     .run_with(&["spec", "compile", sid], "", 5, &[("PATH", &path)])
     .await?;
