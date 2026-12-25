@@ -640,7 +640,7 @@ pub fn to_toml(file: &AnswerFile) -> Result<String, AnswerFileError> {
   for key in sorted_keys {
     if let Some(answer) = file.answers.get(key) {
       let _ = writeln!(output, "[{key}]");
-      let _ = writeln!(output, "answer = {:?}", answer.answer);
+      let _ = writeln!(output, "answer = {}", toml_basic_string(&answer.answer));
 
       if let Some(conf) = answer.confidence {
         let _ = writeln!(output, "confidence = {conf}");
@@ -648,7 +648,7 @@ pub fn to_toml(file: &AnswerFile) -> Result<String, AnswerFileError> {
 
       if let Some(ref notes) = answer.notes {
         if !notes.is_empty() {
-          let _ = writeln!(output, "notes = {notes:?}");
+          let _ = writeln!(output, "notes = {}", toml_basic_string(notes));
         }
       }
 
@@ -657,6 +657,29 @@ pub fn to_toml(file: &AnswerFile) -> Result<String, AnswerFileError> {
   }
 
   Ok(output)
+}
+
+/// Quote a string as a TOML basic string.
+///
+/// Rust's `Debug` format is not TOML: it emits `\u{1b}` where TOML needs `\u001B`.
+fn toml_basic_string(value: &str) -> String {
+  let mut quoted = String::with_capacity(value.len() + 2);
+  quoted.push('"');
+  for ch in value.chars() {
+    match ch {
+      '"' => quoted.push_str("\\\""),
+      '\\' => quoted.push_str("\\\\"),
+      '\n' => quoted.push_str("\\n"),
+      '\r' => quoted.push_str("\\r"),
+      '\t' => quoted.push_str("\\t"),
+      c if u32::from(c) < 0x20 || u32::from(c) == 0x7f => {
+        let _ = write!(quoted, "\\u{:04X}", u32::from(c));
+      }
+      c => quoted.push(c),
+    }
+  }
+  quoted.push('"');
+  quoted
 }
 
 /// Serialize an answer file to JSON format.
@@ -1418,5 +1441,23 @@ answer = "yes"
     assert!(answer.answer.is_empty());
     assert!(answer.confidence.is_none());
     assert!(answer.notes.is_none());
+  }
+
+  #[test]
+  fn to_toml_round_trips_control_characters_in_strings() {
+    // Rust's Debug escapes control characters as \u{1b}, which TOML rejects.
+    let mut answers = HashMap::new();
+    answers.insert(
+      "q-control".to_string(),
+      ParsedAnswer {
+        answer: "bell\u{7}esc\u{1b}quote\"back\\slash".to_string(),
+        confidence: Some(0.5),
+        notes: Some("del\u{7f}note".to_string()),
+      },
+    );
+    let file = AnswerFile { answers };
+    let toml = to_toml(&file).expect("serialize");
+    let parsed = parse_toml(&toml).expect("TOML output must parse back");
+    assert_eq!(parsed, file, "{toml}");
   }
 }
