@@ -535,6 +535,11 @@ pub fn validate_iso8601(input: &str) -> Result<(), FormatError> {
     return Err(Iso8601Error::Empty.into());
   }
 
+  // Every ISO 8601 field is ASCII, and the helpers below slice by byte offset.
+  if !input.is_ascii() {
+    return Err(Iso8601Error::InvalidFormat.into());
+  }
+
   // Determine format: date-only, time-only, or combined
   let has_date = input.len() >= 10 && input.chars().nth(4) == Some('-');
   let has_time = input.contains(':');
@@ -1144,5 +1149,16 @@ mod tests {
     assert!(!is_valid_hex("ghij"));
     assert!(!is_valid_hex("xyz"));
     assert!(!is_valid_hex("0x123"));
+  }
+
+  #[test]
+  fn test_iso8601_rejects_multibyte_input_without_panicking() {
+    // Byte offsets 4 and 7 fall inside the 3-byte euro sign.
+    assert!(validate_iso8601("ab\u{20ac}c-01-01").is_err());
+    // Time slicing at byte offset 2 lands inside the euro sign.
+    assert!(validate_iso8601("a\u{20ac}:00:00").is_err());
+    // Datetime slicing at byte offset 10 lands inside the euro sign.
+    assert!(validate_iso8601("2024-01-0\u{20ac}T10:00:00").is_err());
+    assert!(validate_iso8601("\u{00e9}\u{00e9}\u{00e9}\u{00e9}-01-01").is_err());
   }
 }
