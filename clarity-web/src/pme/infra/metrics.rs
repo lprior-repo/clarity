@@ -315,8 +315,6 @@ struct GaugeState {
   value: AtomicU64,
 }
 
-const GAUGE_SCALE: f64 = 1_000_000.0;
-
 impl GaugeState {
   fn new() -> Self {
     Self {
@@ -325,14 +323,12 @@ impl GaugeState {
   }
 
   fn set(&self, val: f64) {
-    let scaled = (val * GAUGE_SCALE) as i64;
-    // Use two's complement representation for negative values
-    self.value.store(scaled as u64, Ordering::SeqCst);
+    // Store the exact IEEE-754 bit pattern: no scaling, no saturation.
+    self.value.store(val.to_bits(), Ordering::SeqCst);
   }
 
   fn get(&self) -> f64 {
-    let scaled = self.value.load(Ordering::SeqCst) as i64;
-    scaled as f64 / GAUGE_SCALE
+    f64::from_bits(self.value.load(Ordering::SeqCst))
   }
 
   fn add(&self, val: f64) {
@@ -1091,6 +1087,13 @@ mod tests {
 
     gauge.sub(3.0);
     assert!((gauge.get() - 12.0).abs() < 0.001);
+  }
+
+  #[test]
+  fn test_gauge_large_value_not_saturated() {
+    let gauge = Gauge::new("big");
+    gauge.set(1.0e13);
+    assert!((gauge.get() - 1.0e13).abs() < 1.0);
   }
 
   #[test]
