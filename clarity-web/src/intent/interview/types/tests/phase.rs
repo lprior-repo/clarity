@@ -12,7 +12,7 @@
   clippy::match_wild_err_arm,
   clippy::match_like_matches_macro
 )]
-//! Comprehensive unit tests for phase management in InterviewSession.
+//! Comprehensive unit tests for phase management in `InterviewSession`.
 //!
 //! Tests cover:
 //! - Phase transitions
