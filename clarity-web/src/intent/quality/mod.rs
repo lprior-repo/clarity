@@ -11,6 +11,8 @@ pub mod effects;
 pub mod improver;
 pub mod linter;
 #[cfg(test)]
+pub mod linter_adversarial;
+#[cfg(test)]
 pub mod linter_bdd_tests;
 
 // Re-export main types for convenience
