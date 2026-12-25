@@ -27,17 +27,8 @@ fn is_expired(timestamp: &str) -> bool {
 }
 
 fn evict_expired_entries(history: &mut FeedbackHistory) {
-  let expired: Vec<_> = history
-    .iter()
-    .filter(|entry| is_expired(&entry.timestamp))
-    .cloned()
-    .collect();
-
-  for entry in expired {
-    if let Some(idx) = history.iter().position(|e| e.timestamp == entry.timestamp) {
-      let _ = history.remove(idx);
-    }
-  }
+  // Expiry depends only on the timestamp, so retaining unexpired entries removes exactly the expired ones.
+  history.retain(|entry| !is_expired(&entry.timestamp));
 }
 
 fn remove_oldest_entry(store: &mut FeedbackStore) {
@@ -86,8 +77,41 @@ pub(super) fn read_feedback_history(bead_id: &str) -> Result<Vec<BeadFeedback>, 
 
 #[cfg(test)]
 pub fn clear_feedback_store() {
-  let _ = FEEDBACK_STORE
+  clear_shared_store(&FEEDBACK_STORE);
+}
+
+#[cfg(test)]
+fn clear_shared_store(shared: &SharedFeedbackStore) {
+  // A poisoned lock still guards valid data; recover it so clearing never silently no-ops.
+  let mut store = shared
     .write()
-    .map(|mut store| store.clear())
-    .map_err(|_| ());
+    .unwrap_or_else(std::sync::PoisonError::into_inner);
+  store.clear();
+}
+
+#[cfg(test)]
+mod poison_tests {
+  use super::*;
+
+  #[test]
+  fn clear_shared_store_recovers_from_poisoned_lock() {
+    let shared: SharedFeedbackStore = Arc::new(RwLock::new(HashMap::new()));
+    if let Ok(mut s) = shared.write() {
+      s.insert("x".to_string(), VecDeque::new());
+    }
+    let poisoner = Arc::clone(&shared);
+    let joined = std::thread::spawn(move || {
+      let _guard = poisoner.write();
+      panic!("poison the local store lock");
+    })
+    .join();
+    assert!(joined.is_err());
+    assert!(shared.is_poisoned());
+    clear_shared_store(&shared);
+    let len = shared
+      .read()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .len();
+    assert_eq!(len, 0);
+  }
 }

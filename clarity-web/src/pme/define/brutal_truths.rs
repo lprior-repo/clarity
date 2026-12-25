@@ -357,8 +357,14 @@ impl PrioritizedItem {
     let vorp_adj = (self.vorp_score.score - 0.5) * 40.0;
 
     // Brutal truths adjustment (average of truth scores)
-    let truth_avg = self.brutal_truth_scores.iter().map(|(_, s)| s).sum::<f64>()
-      / f64::from(u8::try_from(self.brutal_truth_scores.len()).map_or(4, |v| v));
+    // Empty list is neutral (0.5), matching the default score; otherwise a true mean.
+    let truth_count = self.brutal_truth_scores.len();
+    let truth_avg = if truth_count == 0 {
+      0.5
+    } else {
+      let count = u32::try_from(truth_count).map_or(f64::from(u32::MAX), f64::from);
+      self.brutal_truth_scores.iter().map(|(_, s)| s).sum::<f64>() / count
+    };
     let truth_adj = (truth_avg - 0.5) * 20.0;
 
     // Risk penalty
@@ -732,6 +738,37 @@ mod tests {
     assert_eq!(score.obvious_score, 0.7);
     assert_eq!(score.real_score, 0.9);
     assert_eq!(score.possible_score, 0.6);
+  }
+
+  #[test]
+  fn test_adjusted_priority_empty_truths_is_neutral() {
+    let mut empty = PrioritizedItem::new("a".to_string(), "t".to_string());
+    empty.brutal_truth_scores = Vec::new();
+    let mut neutral = empty.clone();
+    neutral.brutal_truth_scores = BrutalTruth::all().iter().map(|&t| (t, 0.5)).collect();
+    assert_eq!(
+      empty.calculate_adjusted_priority(),
+      neutral.calculate_adjusted_priority()
+    );
+  }
+
+  #[test]
+  fn test_adjusted_priority_many_truths_average_is_exact() {
+    // 0.75 is exact in binary, so the true mean is exactly 0.75: truth_adj = +5.
+    // With the old divide-by-4 fallback, 400 entries would average to ~75 and clamp to 100.
+    let mut four = PrioritizedItem::new("a".to_string(), "t".to_string());
+    four.priority = 50;
+    four.risk = 0;
+    four.brutal_truth_scores = BrutalTruth::all().iter().map(|&t| (t, 0.75)).collect();
+    let mut many = four.clone();
+    many.brutal_truth_scores = (0..100)
+      .flat_map(|_| BrutalTruth::all())
+      .map(|t| (t, 0.75))
+      .collect();
+    assert_eq!(
+      four.calculate_adjusted_priority(),
+      many.calculate_adjusted_priority()
+    );
   }
 
   #[test]

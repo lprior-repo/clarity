@@ -164,6 +164,11 @@ impl Default for TraceId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpanId([u8; 8]);
 
+/// Fraction in [0, 1) from the last two decimal digits of epoch nanoseconds.
+fn sample_fraction(nanos: u128) -> f64 {
+  u32::try_from(nanos % 100).map_or(0.0, f64::from) / 100.0
+}
+
 impl SpanId {
   /// Generate a new random span ID
   #[must_use]
@@ -840,7 +845,7 @@ impl Tracer {
     let nanos = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .map_or(0u128, |d| d.as_nanos());
-    let sampled = (nanos as f64 % 100.0) / 100.0;
+    let sampled = sample_fraction(nanos);
     sampled < self.config.sampling_rate
   }
 
@@ -1225,5 +1230,12 @@ mod tests {
 
     assert_eq!(span.trace_id, parent_ctx.trace_id);
     assert_eq!(span.parent_span_id, Some(parent_ctx.span_id));
+  }
+
+  #[test]
+  fn test_sample_fraction_exact_for_current_epoch_nanos() {
+    assert!((sample_fraction(1_700_000_000_000_000_050) - 0.5).abs() < f64::EPSILON);
+    assert!((sample_fraction(1_700_000_000_000_000_000) - 0.0).abs() < f64::EPSILON);
+    assert!((sample_fraction(1_700_000_000_000_000_099) - 0.99).abs() < f64::EPSILON);
   }
 }
