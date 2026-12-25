@@ -265,7 +265,7 @@ pub fn trace_effects_with_patterns(solution: &str, patterns: &[CausalPattern]) -
 
 /// Parse a single sentence for causal relationships
 fn parse_sentence(sentence: &str, patterns: &[CausalPattern]) -> Option<Effect> {
-  let lower = sentence.to_lowercase();
+  let lower = sentence.to_ascii_lowercase();
 
   patterns.iter().find_map(|pattern| {
     let pos = lower.find(&pattern.keyword)?;
@@ -631,5 +631,13 @@ mod tests {
       result.is_ok(),
       "Valid deep chain should not fail: {result:?}"
     );
+  }
+
+  #[test]
+  fn test_causal_sentence_with_length_changing_chars_does_not_panic() {
+    // Empty outcome after the keyword. Offsets from the lowercased copy overshoot
+    // the original sentence, so slicing it used to panic.
+    let effects = trace_effects("İİİİİ causes");
+    assert!(effects.effects.is_empty());
   }
 }

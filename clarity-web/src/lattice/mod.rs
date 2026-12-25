@@ -18,6 +18,8 @@ pub mod effects;
 pub mod gap_detection;
 pub mod inversion;
 pub mod premortem;
+#[cfg(test)]
+mod premortem_demo;
 pub mod quality;
 
 pub use compact::{

@@ -179,7 +179,7 @@ fn parse_requirement_patterns(input: &str) -> Result<EarsRequirement, EarsError>
 fn parse_ubiquitous(input: &str) -> Option<EarsRequirement> {
   const PATTERN: &str = "the system shall";
 
-  let lower = input.to_lowercase();
+  let lower = input.to_ascii_lowercase();
 
   lower.find(PATTERN).and_then(|start| {
     let actor = "system".to_string();
@@ -198,7 +198,7 @@ fn parse_state_driven(input: &str) -> Option<EarsRequirement> {
   const TRIGGER_PREFIX: &str = "when";
   const SYSTEM_PATTERN: &str = ", the system shall";
 
-  let lower = input.to_lowercase();
+  let lower = input.to_ascii_lowercase();
 
   lower.find(TRIGGER_PREFIX).and_then(|trigger_start| {
     // Find the system pattern in the lowercase string
@@ -228,7 +228,7 @@ fn parse_event_driven(input: &str) -> Option<EarsRequirement> {
   const TRIGGER_PREFIX: &str = "during";
   const SYSTEM_PATTERN: &str = ", the system shall";
 
-  let lower = input.to_lowercase();
+  let lower = input.to_ascii_lowercase();
 
   lower.find(TRIGGER_PREFIX).and_then(|trigger_start| {
     // Find the system pattern in the lowercase string
@@ -258,7 +258,7 @@ fn parse_unwanted(input: &str) -> Option<EarsRequirement> {
   const CONDITION_PREFIX: &str = "if";
   const NEGATION_PATTERN: &str = ", the system shall not";
 
-  let lower = input.to_lowercase();
+  let lower = input.to_ascii_lowercase();
 
   lower.find(CONDITION_PREFIX).and_then(|condition_start| {
     // Find the negation pattern in the lowercase string
@@ -288,7 +288,7 @@ fn parse_optional(input: &str) -> Option<EarsRequirement> {
   const CONDITION_PREFIX: &str = "where";
   const SYSTEM_PATTERN: &str = ", the system shall";
 
-  let lower = input.to_lowercase();
+  let lower = input.to_ascii_lowercase();
 
   lower.find(CONDITION_PREFIX).and_then(|condition_start| {
     // Find the system pattern in the lowercase string
@@ -772,5 +772,19 @@ During system startup, the system shall initialize all services";
         action: "use HTTPS".to_string(),
       }
     );
+  }
+
+  #[test]
+  fn test_state_driven_with_length_changing_lowercase_chars_does_not_panic() {
+    // 'İ' lowercases to three bytes, so offsets taken from the lowercased copy
+    // overshoot the original input and slicing it panicked.
+    let result = parse_requirement("When İİİİ, the system shall");
+    assert!(result.is_err(), "empty action must not parse: {result:?}");
+  }
+
+  #[test]
+  fn test_optional_with_length_changing_lowercase_chars_does_not_panic() {
+    let result = parse_requirement("Where İİİİ, the system shall");
+    assert!(result.is_err(), "empty action must not parse: {result:?}");
   }
 }

@@ -790,11 +790,16 @@ impl TestDataGenerator {
   /// Generate a random i64 in range
   #[must_use]
   pub fn next_i64_in_range(&mut self, min: i64, max: i64) -> i64 {
-    let range = (max - min + 1) as u64;
-    if range == 0 {
+    if max < min {
       return min;
     }
-    min + i64::try_from(self.next_u64() % range).map_or(0, |v| v)
+    // abs_diff cannot overflow, so full-span ranges such as i64::MIN..=i64::MAX work.
+    let span = max.abs_diff(min);
+    let offset = match span.checked_add(1) {
+      Some(range) => self.next_u64() % range,
+      None => self.next_u64(),
+    };
+    min.wrapping_add_unsigned(offset)
   }
 
   /// Generate a random f64 in range [0, 1)
@@ -1321,5 +1326,25 @@ mod tests {
     assert_eq!(summary1.passed, 1);
     assert_eq!(summary1.failed, 1);
     assert_eq!(summary1.duration_ms, 30);
+  }
+
+  #[test]
+  fn test_next_i64_in_range_full_i64_span_does_not_overflow() {
+    let mut gen = TestDataGenerator::new(42);
+    for _ in 0..100 {
+      let v = gen.next_i64_in_range(i64::MIN, i64::MAX);
+      assert!((i64::MIN..=i64::MAX).contains(&v));
+    }
+  }
+
+  #[test]
+  fn test_next_i64_in_range_stays_within_bounds() {
+    let mut gen = TestDataGenerator::new(7);
+    for _ in 0..500 {
+      let v = gen.next_i64_in_range(-3, 3);
+      assert!((-3..=3).contains(&v), "out of bounds: {v}");
+    }
+    assert_eq!(gen.next_i64_in_range(5, 5), 5);
+    assert_eq!(gen.next_i64_in_range(5, 3), 5);
   }
 }
